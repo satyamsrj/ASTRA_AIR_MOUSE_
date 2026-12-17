@@ -1,0 +1,16 @@
+# MAVROS plugin list for the real drone (3 Dec 2026): mavros's px4_pluginlists.yaml WITHOUT
+# distance_sensor in the blacklist, so the MTF-01P's range (PX4 DISTANCE_SENSOR) reaches
+# /mavros/distance_sensor/hrlv_ez4_pub -> rangefinder_node.py -> /tfmini/range. Stock px4.launch
+# blacklists it, and hw_bringup.sh stopped at "TFmini rangefinder not publishing".
+plugin_blacklist:
+# common
+- safety_area
+# extras
+- image_pub
+- vibration
+- rangefinder
+- wheel_odometry
+
+
+plugin_whitelist: []
+#- 'sys_*'

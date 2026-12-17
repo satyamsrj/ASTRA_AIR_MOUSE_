@@ -1,0 +1,16 @@
+# Clocks at maximum and the fan on at every boot (guide 5.1, 5.3): without it the Orin starts in
+# its default DVFS state and FAST-LIO can fall below 9 Hz. Set the power mode once with nvpmodel
+# (MAXN SUPER, or the highest the board offers); it persists across reboots.
+#   sudo cp catkin_ws/src/nidar_hardware/systemd/nidar-clocks.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now nidar-clocks
+[Unit]
+Description=Jetson clocks at maximum, fan on (NIDAR)
+After=nvpmodel.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/jetson_clocks --fan
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
