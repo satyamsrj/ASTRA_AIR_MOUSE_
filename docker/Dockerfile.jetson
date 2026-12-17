@@ -1,0 +1,104 @@
+############################################################
+# NIDAR ONBOARD image for the Jetson Orin Nano (arm64): the flight stack, built in.
+#
+# PLANNING_DOCS/jetson_orin_hardware_implementation_guide_2026-10-23.md, section 5.
+# Built ON THE JETSON from a repo checkout by scripts/jetson_onboard.sh image, which assembles
+# the build context (docker/jetson/make_context.sh): the catkin sources minus the simulator-only
+# packages and the GCS, plus the few simulation files the config generator edits.
+#
+# What runs here: MAVROS, the Livox Mid-360 driver + re-stamp, FAST-LIO2 (flow aid), the vision
+# relay, the flight envelope guard, FUEL, the mission tree, the detector node, the 2D
+# map and the onboard mission commander. No Gazebo, no PX4 SITL, no GUI.
+#
+# ROS Noetic needs an Ubuntu 20.04 userspace; JetPack 6 is Ubuntu 22.04, hence the container.
+# The image needs no CUDA. The detector's forward pass runs either here on the CPU (NCNN,
+# perception.device: cpu) or on the GPU in the HOST's TensorRT (device: trt,
+# nidar_hardware/scripts/trt_detector_server.py), which JetPack 6 only ships for 22.04.
+#
+# Configuration is NOT baked in: the host directory ~/nidar_onboard/config is mounted over
+# catkin_ws/src/nidar_config/config (scripts/jetson_onboard.sh init-config seeds it from this
+# image), so measured mounts and addresses survive image updates. Logs: ~/nidar_onboard/logs.
+############################################################
+ARG BASE_IMAGE=ros:noetic-ros-base-focal
+FROM ${BASE_IMAGE}
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV TZ=Etc/UTC
+SHELL ["/bin/bash", "-c"]
+
+############################################################
+# ROS apt source. The key shipped in older ros:noetic images has expired; drop whatever source
+# the base has BEFORE the first apt update, then add the current key.
+############################################################
+RUN rm -f /etc/apt/sources.list.d/ros1*.list /etc/apt/sources.list.d/ros-latest.list && \
+    apt-get update && apt-get install -y --no-install-recommends \
+        curl gnupg2 lsb-release ca-certificates && \
+    curl -sSL https://raw.githubusercontent.com/ros/rosdistro/master/ros.asc \
+        | gpg --dearmor -o /usr/share/keyrings/ros-archive-keyring.gpg && \
+    echo "deb [signed-by=/usr/share/keyrings/ros-archive-keyring.gpg] http://packages.ros.org/ros/ubuntu focal main" \
+        > /etc/apt/sources.list.d/ros1.list && \
+    rm -rf /var/lib/apt/lists/*
+
+############################################################
+# ROS + MAVROS + what the onboard packages build and run against
+############################################################
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ros-noetic-ros-base ros-noetic-mavros ros-noetic-mavros-extras ros-noetic-mavros-msgs \
+        ros-noetic-tf ros-noetic-tf2-ros ros-noetic-tf2-eigen ros-noetic-tf2-geometry-msgs \
+        ros-noetic-pcl-ros ros-noetic-pcl-conversions ros-noetic-cv-bridge \
+        ros-noetic-image-transport ros-noetic-robot-state-publisher ros-noetic-visualization-msgs \
+        ros-noetic-nav-msgs ros-noetic-std-srvs ros-noetic-topic-tools ros-noetic-rosbag \
+        python3-catkin-tools python3-osrf-pycommon python3-pip python3-yaml python3-serial \
+        build-essential cmake git pkg-config \
+        libeigen3-dev libpcl-dev libopencv-dev libgoogle-glog-dev libgflags-dev \
+        libarmadillo-dev libdw-dev libsuitesparse-dev libyaml-cpp-dev libnlopt-dev \
+        libnlopt-cxx-dev libapr1-dev \
+        geographiclib-tools iputils-ping iproute2 net-tools psmisc htop nano v4l-utils sudo \
+    && rm -rf /var/lib/apt/lists/*
+
+# MAVROS aborts at start without the EGM96 geoid grid.
+RUN geographiclib-get-geoids egm96-5
+
+############################################################
+# Livox-SDK2 for the vendored livox_ros_driver2 (Mid-360). Pinned to the commit the workspace was
+# built and tested against (docker/Dockerfile, catkin_ws/src/livox_ros_driver2/VENDORED.md).
+############################################################
+RUN git clone https://github.com/Livox-SDK/Livox-SDK2.git /tmp/Livox-SDK2 && \
+    cd /tmp/Livox-SDK2 && git checkout c0796f04c143143899c87a773d9f6b7136453c0b && \
+    mkdir -p build && cd build && cmake .. -DCMAKE_BUILD_TYPE=Release && \
+    make -j"$(nproc)" && make install && ldconfig && rm -rf /tmp/Livox-SDK2
+
+############################################################
+# Python: the mission tree (py_trees) and the detector runtime, at the dev container's versions.
+# focal's pip 20.0 cannot read manylinux_2_28 wheel tags and would build ncnn from source, so pip
+# is upgraded first. ncnn 1.0.20260526 is the newest release with a glibc aarch64 wheel for
+# Python 3.8; the exported model was checked against it (YOLO26S_DRONE_PERSON_V1/README.txt).
+# torch is the plain PyPI aarch64 CPU build (ultralytics imports it; NCNN does the inference).
+############################################################
+RUN python3 -m pip install --no-cache-dir --upgrade "pip<25" && \
+    python3 -m pip install --no-cache-dir --only-binary=torch,torchvision,ncnn,numpy,opencv-python \
+        numpy==1.24.4 torch==2.2.2 torchvision==0.17.2 ncnn==1.0.20260526 \
+        opencv-python==5.0.0.93 ultralytics==8.4.171 py_trees==2.2.3
+
+############################################################
+# The NIDAR workspace (context from docker/jetson/make_context.sh), built in Release
+############################################################
+ARG USERNAME=nidar
+ARG USER_UID=1000
+ARG USER_GID=1000
+ARG PKG_JOBS=2
+ARG MAKE_JOBS=3
+RUN groupadd --gid ${USER_GID} ${USERNAME} && \
+    useradd -m -s /bin/bash --uid ${USER_UID} --gid ${USER_GID} -G dialout,video ${USERNAME} && \
+    echo "${USERNAME} ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers
+COPY --chown=${USER_UID}:${USER_GID} nidar/ /opt/nidar/
+USER ${USERNAME}
+RUN PKG_JOBS=${PKG_JOBS} MAKE_JOBS=${MAKE_JOBS} /opt/nidar/build/build_workspace.sh /opt/nidar/catkin_ws && \
+    mkdir -p /opt/nidar/logs
+
+ENV NIDAR_ROOT=/opt/nidar
+WORKDIR /opt/nidar
+RUN echo "source /opt/ros/noetic/setup.bash" >> ~/.bashrc && \
+    echo "source /opt/nidar/catkin_ws/devel/setup.bash" >> ~/.bashrc
+LABEL org.opencontainers.image.title="nidar-onboard"
+CMD ["sleep", "infinity"]
