@@ -1,0 +1,32 @@
+# NIDAR competition limits (machine-readable). Source: competition rules pasted by the user on
+# 2026-11-22 (verbatim text in context/competition_rules.md). Read by
+# catkin_ws/src/nidar_config/scripts/verify_competition_specs.py. Change a limit here ONLY if the
+# rules change; record the change in the verification log of competition_rules.md.
+
+drone:                              # rules section 2
+  max_auw_kg: 10.0                  # all-up weight incl. batteries, sensors, comms, payload
+  prop_guards_required: true        # guards must fully protect the propeller operating area
+  commercial_rtf_airframe_allowed: false   # no market-ready / ready-to-fly complete airframes
+
+arena:                              # rules section 3
+  max_footprint_m: [15.0, 15.0]     # total maze size
+  min_corridor_width_m: 1.0         # uniform clear width at least 1 m
+  min_height_clearance_m: 2.4384    # 8 ft, corridors and all rooms, at all times
+  room_size_m: [2.0, 2.0]           # standard room l x b
+  modular_grid: true                # corridor widths and grid dimensions uniform
+  entry_equals_exit: true           # same designated entry and exit point
+  top: net                          # covered with a net (GPS-denied)
+
+mission:                            # rules section 4
+  setup_time_max_s: 300
+
+# The REAL drone as declared by the user. Update when the build changes, then re-run the verifier.
+# null = not yet stated (the verifier reports it as UNKNOWN, never as a pass).
+real_drone:
+  name: NIDAR custom quad
+  airframe: "custom build: 4x T-Motor F100 2810 1350KV, Hobbywing XRotor 40A, 7in tri-blade, 500 mm tip-to-tip"
+  commercial_rtf_airframe: false    # user-stated custom build (29 Oct 2026)
+  auw_kg_max: 3.5                   # user-stated 3.0-3.5 kg (29 Oct 2026)
+  prop_circle_radius_m: 0.2435      # 0.487 m prop circle (frame decision 22 Nov 2026)
+  prop_guards_fitted: null          # REQUIRED by the rules; not yet stated
+  guard_outer_radius_m: null        # outer radius incl. guards; needed for the corridor fit
