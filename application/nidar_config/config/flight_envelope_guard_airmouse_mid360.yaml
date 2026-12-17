@@ -1,0 +1,12 @@
+# GENERATED for vehicle airmouse_mid360 by apply_mission_config.py (nidar.vehicle_profiles.airmouse_mid360).
+# Loaded ON TOP of flight_envelope_guard.yaml when this vehicle flies (test_takeoff.sh,
+# nidar_mapping.launch, nidar_fuel_upstream_airmouse_mid360.launch). Holds only the keys that differ.
+flight_envelope_guard:
+  spawn_world_x: -6.95329
+  spawn_world_y: -8.41986
+  spawn_world_z: 0.19173
+  body_offset_in_base: [0.08014, 0.02329, 0.06073]
+  clearance_center_on_base: true
+  clearance_hard_m: 0.4
+  clearance_z_max_m: 0.254
+  clearance_z_min_m: -0.196
