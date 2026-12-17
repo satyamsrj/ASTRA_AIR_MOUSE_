@@ -3,6 +3,7 @@ FAST_LIO
 /home/developer/NIDAR/catkin_ws/devel/.private/fast_lio/lib/python3/dist-packages/fast_lio/msg/_Pose6D.py /home/developer/NIDAR/catkin_ws/devel/lib/python3/dist-packages/fast_lio/msg/_Pose6D.py
 /home/developer/NIDAR/catkin_ws/devel/.private/fast_lio/lib/python3/dist-packages/fast_lio/msg/__init__.py /home/developer/NIDAR/catkin_ws/devel/lib/python3/dist-packages/fast_lio/msg/__init__.py
 /home/developer/NIDAR/catkin_ws/devel/.private/fast_lio/lib/pkgconfig/fast_lio.pc /home/developer/NIDAR/catkin_ws/devel/lib/pkgconfig/fast_lio.pc
+/home/developer/NIDAR/catkin_ws/devel/.private/fast_lio/lib/fast_lio/test_xyzirt_abs /home/developer/NIDAR/catkin_ws/devel/lib/fast_lio/test_xyzirt_abs
 /home/developer/NIDAR/catkin_ws/devel/.private/fast_lio/lib/fast_lio/fastlio_mapping /home/developer/NIDAR/catkin_ws/devel/lib/fast_lio/fastlio_mapping
 /home/developer/NIDAR/catkin_ws/devel/.private/fast_lio/share/common-lisp/ros/fast_lio/msg/Pose6D.lisp /home/developer/NIDAR/catkin_ws/devel/share/common-lisp/ros/fast_lio/msg/Pose6D.lisp
 /home/developer/NIDAR/catkin_ws/devel/.private/fast_lio/share/common-lisp/ros/fast_lio/msg/fast_lio-msg.asd /home/developer/NIDAR/catkin_ws/devel/share/common-lisp/ros/fast_lio/msg/fast_lio-msg.asd

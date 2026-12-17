@@ -1,0 +1,7 @@
+nidar_livox_sim
+/home/developer/NIDAR/catkin_ws/devel/.private/nidar_livox_sim/lib/libnidar_mid360_points.so /home/developer/NIDAR/catkin_ws/devel/lib/libnidar_mid360_points.so
+/home/developer/NIDAR/catkin_ws/devel/.private/nidar_livox_sim/lib/libnidar_spin_lidar_points.so /home/developer/NIDAR/catkin_ws/devel/lib/libnidar_spin_lidar_points.so
+/home/developer/NIDAR/catkin_ws/devel/.private/nidar_livox_sim/lib/libnidar_mid360_imu.so /home/developer/NIDAR/catkin_ws/devel/lib/libnidar_mid360_imu.so
+/home/developer/NIDAR/catkin_ws/devel/.private/nidar_livox_sim/lib/pkgconfig/nidar_livox_sim.pc /home/developer/NIDAR/catkin_ws/devel/lib/pkgconfig/nidar_livox_sim.pc
+/home/developer/NIDAR/catkin_ws/devel/.private/nidar_livox_sim/share/nidar_livox_sim/cmake/nidar_livox_simConfig.cmake /home/developer/NIDAR/catkin_ws/devel/share/nidar_livox_sim/cmake/nidar_livox_simConfig.cmake
+/home/developer/NIDAR/catkin_ws/devel/.private/nidar_livox_sim/share/nidar_livox_sim/cmake/nidar_livox_simConfig-version.cmake /home/developer/NIDAR/catkin_ws/devel/share/nidar_livox_sim/cmake/nidar_livox_simConfig-version.cmake
