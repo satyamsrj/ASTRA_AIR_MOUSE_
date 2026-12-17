@@ -25,7 +25,7 @@ DETECTORS (any one fires):
 All timing is WALL clock. Sim time is precisely what stops being trustworthy in the case this
 exists to catch, so no rospy.Timer and no rospy.sleep anywhere in this file.
 """
-import argparse, math, os, re, subprocess, sys, threading, time
+import argparse, math, os, re, signal, subprocess, sys, threading, time
 
 import rospy
 from mavros_msgs.msg import State, StatusText
@@ -44,10 +44,15 @@ FATAL_TEXT = re.compile(
 # /Fast_LIO/odometry and the next run looks like a SLAM divergence.
 KILLALL = ['rosmaster', 'rosout', 'roslaunch', 'gzserver', 'gzclient', 'px4',
            'mavros_node', 'rostopic', 'px4-simulator_mavlink']
+# mission_telemetry_logger.py goes LAST: it is test_takeoff.sh's foreground step, so killing it
+# ends that script, whose exit path SIGTERMs this watchdog. Killed early, it cut the teardown
+# short and left survivor_detector.py (and its GPU memory) running after every mission.
 PKILL_F = ['flight_envelope_guard.py', 'relay_odometry.py', 'exploration_node', 'traj_server',
            'waypoint_generator', 'fast_lio', 'FAST_LIO', 'cpu_repin_loop.sh', 'rviz',
-           'mission_telemetry_logger.py', 'entry_detection_module.py',
-           'robot_state_publisher', 'static_transform_publisher']
+           'mission_manager.py', 'entry_detection_module.py', 'mission_bt_node.py',
+           'robot_state_publisher', 'static_transform_publisher',
+           'survivor_detector.py', 'coverage_reporter.py', 'map_2d_slicer.py', 'lidar_map_2d.py',
+           'grid_visualizer.py', 'topic_tools/throttle', 'mission_telemetry_logger.py']
 
 
 class Watchdog(object):
@@ -132,6 +137,11 @@ class Watchdog(object):
         rospy.logwarn('[watchdog] FIRED: %s', reason)
 
     def respond(self):
+        # Once fired, finish packing AND tearing down even if test_takeoff.sh's exit path signals
+        # us: killed part-way, the run was left with the whole simulation up, or with an orphaned
+        # survivor_detector.py, depending on how far the teardown had got.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
         stamp = time.strftime('%Y-%m-%d %H:%M:%S')
         print('\n' + '=' * 74)
         print('[watchdog] %s  ENDING RUN: %s' % (stamp, self.reason))

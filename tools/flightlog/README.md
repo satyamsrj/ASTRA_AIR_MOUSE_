@@ -45,7 +45,11 @@ groundtruth.npz    true pose/velocity/attitude/rates in WORLD ENU, + status/fail
 planner.npz        frontier diagnostics parsed from fuel.log
 events.jsonl       FSM transitions, plan failures, mode changes, PX4 messages — sorted by time
 summary.json       headline metrics
-raw/               fuel.log.gz + the .ulg, so nothing is unrecoverable
+raw/               fuel.log.gz + the .ulg, so nothing is unrecoverable; survivor_detector.jsonl.gz
+                   (per-tick survivor detector log, format in schema.py DETECTION_LOG) when the
+                   detector ran during this run (pack.py --det-log, default /tmp/survivor_detector.jsonl)
+                   mission.log.gz = the mission launch stdout with all "[BT] ..." notes (DWELL, CAMERA SWEEP,
+                   stuck escapes, return reasons; pack.py --mission-log, default /tmp/mission.log, schema.MISSION_LOG)
 ```
 
 Typical size is a few MB plus the archived `.ulg`. The map is stored as a dense voxel grid

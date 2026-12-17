@@ -299,7 +299,8 @@ def summarise(run):
         s['events'] = kinds
         txt = ' '.join(e.get('text', '') for e in ev)
         s['flight_terminated'] = ('Attitude failure' in txt) or ('triggering terminate' in txt)
-        s['exploration_completed'] = any(e.get('kind') == 'exploration_completed' for e in ev)
+        s['exploration_completed'] = any(e.get('kind') == 'exploration_completed' and e.get('value', True)
+                                      for e in ev)
 
     m = R.get('manifest', {}).get('map')
     if m:
