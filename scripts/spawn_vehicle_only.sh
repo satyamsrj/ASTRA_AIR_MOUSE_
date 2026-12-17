@@ -25,7 +25,7 @@ source "$ROOT_DIR/scripts/setup_env.sh"
 # Default to the REAL pad pose from mission_config, not the world origin: the origin sits
 # inside the arena mesh, so a vehicle spawned there rests on arena geometry and can settle
 # tilted, which looks exactly like a model-stability bug but is not one.
-CFG="$ROOT_DIR/catkin_ws/src/nidar_mission/config/mission_config.yaml"
+CFG="$ROOT_DIR/catkin_ws/src/nidar_config/config/mission_config.yaml"
 SPAWN_X=$(python3 -c "import yaml;c=yaml.safe_load(open(\"$CFG\"))['nidar'];print(c['launch_pad']['center']['x'])" 2>/dev/null || echo 0.0)
 SPAWN_Y=$(python3 -c "import yaml;c=yaml.safe_load(open(\"$CFG\"))['nidar'];print(c['launch_pad']['center']['y'])" 2>/dev/null || echo -9.5)
 ZDEF=$(python3 -c "import yaml;c=yaml.safe_load(open(\"$CFG\"))['nidar'];print(round(c['launch_pad']['thickness']+c['vehicle']['belly_clearance'],3))" 2>/dev/null || echo 0.25)
@@ -39,7 +39,7 @@ echo "Checking SDF well-formedness first (catches the '--in-a-comment' mistake b
 python3 - "$ROOT_DIR" "$MODEL" <<'EOF'
 import sys, os, xml.etree.ElementTree as ET
 root = sys.argv[1]
-sdf = os.path.join(root, 'simulation', 'PX4-Autopilot-v1.14.3', 'Tools', 'simulation',
+sdf = os.path.join(root, 'simulation', 'PX4-Autopilot-v' + os.environ.get('PX4_SIM_VERSION', '1.16.2'), 'Tools', 'simulation',
                     'gazebo-classic', 'sitl_gazebo-classic', 'models', sys.argv[2],
                     sys.argv[2] + '.sdf')
 try:
@@ -57,7 +57,7 @@ python3 "$ROOT_DIR/scripts/check_mount_geometry.py"
 echo ""
 echo "Starting bare Gazebo (world: nidar_competition.world, for the pad as a size reference)..."
 roslaunch gazebo_ros empty_world.launch \
-    world_name:="$ROOT_DIR/nidar_competition.world" \
+    world_name:="$ROOT_DIR/catkin_ws/src/nidar_sim/worlds/nidar_competition.world" \
     gui:="$GUI" paused:=false use_sim_time:=true &
 GZPID=$!
 
@@ -69,7 +69,7 @@ done
 
 echo "Spawning $MODEL at (${SPAWN_X}, ${SPAWN_Y}, ${Z}) - the real pad pose..."
 rosrun gazebo_ros spawn_model -sdf \
-    -file "$ROOT_DIR/simulation/PX4-Autopilot-v1.14.3/Tools/simulation/gazebo-classic/sitl_gazebo-classic/models/$MODEL/$MODEL.sdf" \
+    -file "$ROOT_DIR/simulation/PX4-Autopilot-v${PX4_SIM_VERSION:-1.16.2}/Tools/simulation/gazebo-classic/sitl_gazebo-classic/models/$MODEL/$MODEL.sdf" \
     -model "$MODEL" -x "$SPAWN_X" -y "$SPAWN_Y" -z "$Z"
 
 echo ""

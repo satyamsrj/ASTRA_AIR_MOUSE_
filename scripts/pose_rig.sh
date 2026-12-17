@@ -22,8 +22,8 @@ set -e
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$ROOT_DIR/scripts/setup_env.sh"
 
-MODELS="$ROOT_DIR/simulation/PX4-Autopilot-v1.14.3/Tools/simulation/gazebo-classic/sitl_gazebo-classic/models"
-CFG="$ROOT_DIR/catkin_ws/src/nidar_mission/config/mission_config.yaml"
+MODELS="$ROOT_DIR/simulation/PX4-Autopilot-v${PX4_SIM_VERSION:-1.16.2}/Tools/simulation/gazebo-classic/sitl_gazebo-classic/models"
+CFG="$ROOT_DIR/catkin_ws/src/nidar_config/config/mission_config.yaml"
 SPAWN_X=$(python3 -c "import yaml;c=yaml.safe_load(open(\"$CFG\"))['nidar'];print(c['launch_pad']['center']['x'])" 2>/dev/null || echo 0.0)
 SPAWN_Y=$(python3 -c "import yaml;c=yaml.safe_load(open(\"$CFG\"))['nidar'];print(c['launch_pad']['center']['y'])" 2>/dev/null || echo -9.5)
 # Sit the frame at its natural resting height so the numbers you read match flight.
@@ -35,7 +35,7 @@ import sys, os, xml.etree.ElementTree as ET
 models, root = sys.argv[1], sys.argv[2]
 files = [os.path.join(models, n, n + '.sdf') for n in
          ('x500', 'x500_vlp16', 'rig_frame', 'rig_velodyne', 'rig_tfmini', 'rig_camera')]
-files.append(os.path.join(root, 'simulation', 'custom_models', 'tfmini_lidar', 'model.sdf'))
+files.append(os.path.join(root, 'catkin_ws', 'src', 'nidar_sim', 'models', 'tfmini_lidar', 'model.sdf'))
 bad = False
 for f in files:
     if not os.path.exists(f):
@@ -52,7 +52,7 @@ EOF
 echo ""
 echo "Starting Gazebo with the GUI..."
 roslaunch gazebo_ros empty_world.launch \
-    world_name:="$ROOT_DIR/nidar_competition.world" \
+    world_name:="$ROOT_DIR/catkin_ws/src/nidar_sim/worlds/nidar_competition.world" \
     gui:=true paused:=false use_sim_time:=true &
 GZPID=$!
 

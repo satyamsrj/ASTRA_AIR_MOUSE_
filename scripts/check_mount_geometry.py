@@ -14,13 +14,15 @@ import re
 import sys
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-SDF = os.path.join(REPO, 'simulation', 'PX4-Autopilot-v1.14.3', 'Tools', 'simulation',
+# Selected by scripts/setup_env.sh; see PX4_SIM_VERSION there.
+PX4_TREE = 'PX4-Autopilot-v' + os.environ.get('PX4_SIM_VERSION', '1.16.2')
+SDF = os.path.join(REPO, 'simulation', PX4_TREE, 'Tools', 'simulation',
                     'gazebo-classic', 'sitl_gazebo-classic', 'models', 'iris_vlp16_cam',
                     'iris_vlp16_cam.sdf')
 
 BASE_LINK_BOTTOM = -0.055  # iris base_link collision: 0.47 x 0.47 x 0.11 box, centred -> -0.055
 RNG_FLOOR = 0.10           # TFmini's own minimum valid range (model.sdf <range><min>)
-CAMERA_STL = os.path.join(REPO, 'simulation', 'PX4-Autopilot-v1.14.3', 'Tools', 'simulation',
+CAMERA_STL = os.path.join(REPO, 'simulation', PX4_TREE, 'Tools', 'simulation',
                           'gazebo-classic', 'sitl_gazebo-classic', 'models', 'iris_vlp16_cam',
                           'meshes', 'siyi_a8_mini.stl')
 
@@ -158,7 +160,7 @@ def main():
     print("Belly clearance needed in mission_config.yaml (vehicle.belly_clearance):")
     if legs and lens:
         print("  >= %.4f m (the deepest point below base_link, i.e. the feet)" % (-foot))
-    print("Run  python3 catkin_ws/src/nidar_mission/scripts/apply_mission_config.py\n"
+    print("Run  python3 catkin_ws/src/nidar_config/scripts/apply_mission_config.py\n"
           "after changing belly_clearance, to push spawn_world_z out to every consumer.")
     return 0
 

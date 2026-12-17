@@ -14,7 +14,7 @@ import sys, os, glob, struct, math, re
 import numpy as np
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-STL = os.path.join(REPO, 'simulation', 'custom_models', 'arina_nidar', 'meshes', 'arina_nidar.stl')
+STL = os.path.join(REPO, 'catkin_ws', 'src', 'nidar_sim', 'models', 'arina_nidar', 'meshes', 'arina_nidar.stl')
 ARENA_M2 = 158.0
 CRUISE_Z = 1.75          # height the wall cross-section is taken at
 SPAWN_XY = (0.0, -9.5)   # launch pad centre, world ENU
@@ -55,9 +55,11 @@ def clearance_fn(A, B):
     return f
 
 
+# Selected by scripts/setup_env.sh; see PX4_SIM_VERSION there.
+PX4_TREE = 'PX4-Autopilot-v' + os.environ.get('PX4_SIM_VERSION', '1.16.2')
 def collision_radius():
     """Read the vehicle's real prop-tip radius out of the SDF rather than trusting a constant."""
-    p = os.path.join(REPO, 'simulation', 'PX4-Autopilot-v1.14.3', 'Tools', 'simulation',
+    p = os.path.join(REPO, 'simulation', PX4_TREE, 'Tools', 'simulation',
                      'gazebo-classic', 'sitl_gazebo-classic', 'models', 'x500', 'x500.sdf')
     s = open(p).read()
     arm = r = 0.0

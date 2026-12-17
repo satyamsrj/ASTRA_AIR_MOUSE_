@@ -25,9 +25,11 @@ from sensor_msgs.msg import Image, PointCloud2, Range
 import sensor_msgs.point_cloud2 as pc2
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-SDF = os.path.join(REPO, 'simulation/PX4-Autopilot-v1.14.3/Tools/simulation/gazebo-classic/'
+# Selected by scripts/setup_env.sh; see PX4_SIM_VERSION there.
+PX4_TREE = 'PX4-Autopilot-v' + os.environ.get('PX4_SIM_VERSION', '1.16.2')
+SDF = os.path.join(REPO, 'simulation', PX4_TREE, 'Tools/simulation/gazebo-classic/'
                          'sitl_gazebo-classic/models/x500_vlp16/x500_vlp16.sdf')
-FASTLIO = os.path.join(REPO, 'config/fast_lio/nidar_sim.yaml')
+FASTLIO = os.path.join(REPO, 'catkin_ws/src/nidar_slam/config/fast_lio/nidar_sim.yaml')
 
 # x500 prop geometry, read off x500.sdf / the prop meshes
 HUB_R = math.hypot(0.174, 0.174)
@@ -119,7 +121,7 @@ def main():
     br, bp, by = quat_rpy(base.orientation)
     tilt = math.degrees(math.hypot(br, bp))
     cfg = yaml.safe_load(open(os.path.join(REPO,
-          'catkin_ws/src/nidar_mission/config/mission_config.yaml')))['nidar']
+          'catkin_ws/src/nidar_config/config/mission_config.yaml')))['nidar']
     pad_top = cfg['launch_pad']['thickness']
     rest = base.position.z - pad_top
     print("  base_link z %.4f  rest above pad %.4f  roll %+.3f deg  pitch %+.3f deg"
@@ -134,7 +136,7 @@ def main():
     tr, tp, ty = quat_rpy(tf_link.orientation)
     # the beam is the sensor's +X after the sensor's own pose; recompose it here
     sens = sdf_pose(text.split('model://tfmini_lidar')[0] +
-                    open(os.path.join(REPO, 'simulation/custom_models/tfmini_lidar/model.sdf')).read(),
+                    open(os.path.join(REPO, 'catkin_ws/src/nidar_sim/models/tfmini_lidar/model.sdf')).read(),
                     '<sensor name="tfmini_lidar"') or [0, 0, 0, 0, 0, 0]
     R = mul(rpy_to_mat(tr, tp, ty), rpy_to_mat(*sens[3:6]))
     beam = [R[0][0], R[1][0], R[2][0]]
@@ -198,22 +200,17 @@ def main():
           "%d returns inside the prop annulus" % self_hits)
 
     print("\n" + "=" * 78)
-    print("6. LIDAR CALIBRATION  (Hector SLAM 2D / RPLiDAR extrinsic calibration)")
+    print("6. LIDAR CALIBRATION  (FAST-LIO extrinsic vs the SDF it describes)")
     print("=" * 78)
-    if os.path.exists(FASTLIO):
-        fl = yaml.safe_load(open(FASTLIO))
-        T = fl['mapping']['extrinsic_T']
-        Rm = fl['mapping']['extrinsic_R']
-    else:
-        # Default Hector SLAM / RPLiDAR A2 planar mounting (+12 cm above base_link)
-        T = [0.0, 0.0, 0.12]
-        Rm = [1, 0, 0, 0, 1, 0, 0, 0, 1]
+    fl = yaml.safe_load(open(FASTLIO))
+    T = fl['mapping']['extrinsic_T']
+    Rm = fl['mapping']['extrinsic_R']
     sdf_T = lidar_pose[:3]
     dT = max(abs(a - b) for a, b in zip(T, sdf_T))
     print("  SDF velodyne_link pose  [%.4f, %.4f, %.4f]  rpy %.4f %.4f %.4f"
           % tuple(lidar_pose))
-    print("  SLAM extrinsic_T        %s" % T)
-    print("  SLAM extrinsic_R        %s" % Rm)
+    print("  FAST-LIO extrinsic_T    %s" % T)
+    print("  FAST-LIO extrinsic_R    %s" % Rm)
     check("extrinsic_T", dT < 1e-3, "max component error %.4f m" % dT)
     ident = [1, 0, 0, 0, 1, 0, 0, 0, 1]
     rot_ok = max(abs(a - b) for a, b in zip(Rm, ident)) < 1e-6
