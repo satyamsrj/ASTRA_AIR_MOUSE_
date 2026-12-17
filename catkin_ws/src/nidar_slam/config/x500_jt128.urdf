@@ -1,0 +1,20 @@
+<?xml version="1.0"?>
+<!-- TF for the x500_jt128 vehicle (2026-10-23). FAST-LIO publishes camera_init -> body, where body
+     is the LiDAR's built-in IMU, so base_link hangs off body by MINUS the IMU's position in
+     base_link. The LiDAR hangs upside down under the belly. GENERATED (apply_mission_config.py,
+     nidar.lidar_jt128): body -> base_link, and base_link -> lidar_frame (mount x y height, roll pitch). -->
+<robot name="x500_jt128">
+  <link name="body"/>
+  <joint name="body_to_base_link_joint" type="fixed">
+    <parent link="body"/>
+    <child link="base_link"/>
+    <origin xyz="0.1 0 0.085" rpy="0 0 0"/>
+  </joint>
+  <link name="base_link"/>
+  <link name="lidar_frame"/>
+  <joint name="lidar_joint" type="fixed">
+    <parent link="base_link"/>
+    <child link="lidar_frame"/>
+    <origin xyz="-0.1 0 -0.12" rpy="3.14159 0 0"/>
+  </joint>
+</robot>

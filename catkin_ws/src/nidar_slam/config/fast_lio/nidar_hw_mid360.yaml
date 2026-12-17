@@ -1,0 +1,15 @@
+# FAST-LIO overrides for the REAL drone (Livox Mid-360S, pitched 20 deg front DOWN, as in the
+# simulation; 2026-11-02). nidar_mapping.launch loads nidar_sim_mid360.yaml first and this file on
+# top of it when lio_config_override:= is set (hw_bringup.sh does), so only the keys below change.
+# Everything mount-derived (extrinsics, blind, tfmini offset, camera_init_world_z) stays in the sim
+# file, which apply_mission_config.py regenerates from mission_config.yaml nidar.lidar_mid360:
+# measure the mount once and edit it there; nothing here has to follow it.
+publish:
+    # Nobody on the drone subscribes /path (flight_path_publisher.py builds /flight_path from the
+    # odometry), so it costs serialisation for nothing. FAST-LIO is 24% of one Jetson core
+    # (2026-11-02 live). /cloud_registered feeds FUEL, the 2D map and the tree.
+    # 2026-11-12: /cloud_registered_body ON. flight_envelope_guard's wall-clearance guard reads it
+    # (scan in the drone's own frame, independent of map and pose). Rollback:
+    # PLANNING_DOCS/wall_strike_fix_changelog_2026-11-12.md
+    path_en: false
+    scan_bodyframe_pub_en: true

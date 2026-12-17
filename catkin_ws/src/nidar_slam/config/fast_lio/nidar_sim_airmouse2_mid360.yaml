@@ -1,0 +1,101 @@
+# GENERATED for vehicle airmouse2_mid360 by apply_mission_config.py (nidar.vehicle_profiles.airmouse2_mid360)
+# from nidar_sim_mid360.yaml; do not edit, edit mission_config.yaml.
+# FAST-LIO for the x500_mid360 vehicle: Livox Mid-360S with its built-in IMU (2026-10-04).
+# Loaded by nidar_mapping.launch when vehicle:=x500_mid360 (nidar_sim.yaml is the VLP-16 one).
+# The sim publishes exactly what livox_ros_driver2 publishes on the real drone, so this file is
+# also the starting point for the hardware config (hardware_transition_plan section 2).
+# GENERATED VALUES (apply_mission_config.py, from nidar.lidar_mid360): blind, det_range,
+# tfmini_mount_offset, camera_init_world_z. Edit mission_config.yaml, not these.
+common:
+    lid_topic:  "/livox/lidar"
+    imu_topic:  "/livox/imu"
+    # Both streams carry the sensor's own clock (sim time here), as on hardware where the LiDAR
+    # and its IMU share one clock. Nothing to synchronise.
+    time_sync_en: false
+    time_offset_lidar_to_imu: 0.0
+
+preprocess:
+    lidar_type: 1                # Livox CustomMsg (livox_ros_driver2)
+    scan_line: 4                 # Mid-360: 4 laser lines
+    # Mid-360S data closer than 0.2 m is reference-only (plan section 2). The standoff and
+    # sensor body are inside this; the -7 deg lowest ray clears the props (x500_mid360.sdf).
+    blind: 0.2
+
+mapping:
+    acc_cov: 0.1
+    gyr_cov: 0.1
+    b_acc_cov: 0.0001
+    b_gyr_cov: 0.0001
+    fov_degree: 360
+    det_range: 40                # datasheet 40 m @10% reflectivity
+    # ---- ALTITUDE DATUM (see nidar_sim.yaml for the derivation) ----------------------------
+    # FAST-LIO's body is now the Mid-360 IMU, 0.07788 m above base_link (mount 0.122 - 0.04412),
+    # so both datums carry that height:
+    #   tfmini_mount_offset = lens-to-body height = 0.0573 + 0.07788
+    #   camera_init_world_z = body height at spawn = 0.26 + 0.07788
+    tfmini_mount_offset: 0.04448
+    camera_init_world_z: 0.12448
+    tfmini_range_min: 0.02
+    tfmini_range_max: 8
+    # Indoor matching (2026-10-22): off / upstream values until A/B-tested on recorded passes
+    # through the wall-stub room (doc run5_run10_root_cause_and_fix_plan_2026-10-22.md 3.5).
+    backface_reject: true     # 2026-10-22 replay A/B: best on all 3 recordings      # reject matches to the far face of thin walls
+    backface_min_votes: 3       # of the 5 neighbours seen from the other side
+    match_max_sqdist: 5.0       # m^2: 5th neighbour's squared distance limit (upstream 5)
+    extrinsic_est_en: false
+    # LiDAR origin in the IMU frame: the Mid-360 factory extrinsic (FAST-LIO's mid360.yaml).
+    # The simulated IMU (nidar_mid360_imu) sits at exactly minus this from the optical origin.
+    extrinsic_T: [ 0.00475, -0.02329, 0.04522 ]
+    extrinsic_R: [0.939693, 0, 0.34202,
+                  0, 1, 0,
+                  -0.34202, 0, 0.939693]
+    # IMU axes -> body axes (laserMapping.cpp imu_cbk). The housing pitch on its mount; identity when
+    # upright. GENERATED with extrinsic_T/extrinsic_R from nidar.lidar_mid360.mount_pitch_deg.
+    imu_to_body_R: [0.939693, 0, 0.34202,
+                  0, 1, 0,
+                  -0.34202, 0, 0.939693]
+
+# Downward optical-flow aid (laserMapping.cpp, flowCb / prepare_flow_rows). enable is GENERATED
+# from nidar.flow_sensor.enabled by apply_mission_config.py; the input is flow_velocity.py's
+# body velocity. Each scan gets x/y rows: posterior(k-1) + R * v_flow * dt, sigma (v_sigma * dt).
+# Body axes are FAST-LIO's (level) body axes, also with a tilted LiDAR: imu_to_body_R rotates the
+# IMU into them, and flow_velocity.py reports in base_link axes, which they equal.
+flow:
+    enable: true
+    topic: "/flow/velocity"
+    # m/s floor on the per-scan velocity sigma. Flow everywhere (degen_only false) was tried at
+    # 0.03 and 0.10 on 2026-10-14: the flow itself is good (vs Gazebo truth: bias ~0, 0.03-0.06 m/s
+    # rms, scale 1.00-1.02) but its errors are correlated, so it fought the LiDAR where the LiDAR
+    # was strong; 3/5 and 2/5 runs drifted > 1 m (tilt only: 1/6). With degen_only it is fused
+    # only where the LiDAR is weak, so it can be firm there again.
+    sigma_min: 0.03
+    # Fuse flow only along horizontal directions the matched LiDAR points barely constrain:
+    # eigenvalue of sum(n_xy n_xy^T) below degen_info_min, in LiDAR-point units (FAST-LIO matches
+    # 65-90 points per scan here). laserMapping.cpp h_share_model.
+    degen_only: true
+    degen_info_min: 10.0
+    # Consistency gate (2026-10-22, run 20261022_085611): when FAST-LIO's velocity and the
+    # flow's disagree by more than fc_dv_on (smoothed over fc_tau) for fc_hold_s, the LiDAR is
+    # distrusted along the disputed horizontal axis and the flow holds it, until the scans'
+    # own preferred correction on that axis stays under fc_release_m for fc_release_s.
+    consistency_gate: false   # 2026-10-22 replay A/B: worse on 2 of 3 recordings; kept off
+    fc_dv_on: 0.30          # m/s (healthy LIO-vs-flow peaks at ~0.33 m/s with tau 0.5 s)
+    fc_hold_s: 0.3
+    fc_tau: 0.5
+    fc_release_m: 0.05
+    fc_release_s: 1.0
+    fc_max_s: 20.0
+    fc_cooldown_s: 10.0
+    fc_window_s: 3.0        # slow-slip trigger: disagreement integrated over this window ...
+    fc_disp_on: 0.25        # ... above this many metres (<= 0 disables)
+    max_gap: 0.30            # s: a longer gap between scans is not bridged
+    max_lag: 0.20            # s: flow arrives after the scan; the newest sample may be this old
+
+publish:
+    path_en:  true
+    scan_publish_en:  true
+    dense_publish_en: true
+    scan_bodyframe_pub_en: true
+
+pcd_save:
+    pcd_save_en: false
