@@ -1,0 +1,20 @@
+<?xml version="1.0"?>
+<package format="2">
+  <name>nidar_livox_sim</name>
+  <version>0.1.0</version>
+  <description>
+    SIM-ONLY Livox Mid-360 / Mid-360S for Gazebo Classic: the real non-repeating scan pattern,
+    datasheet noise, real per-point timing, and the built-in IMU with rotor vibration, published
+    exactly as livox_ros_driver2 publishes them (CustomMsg on /livox/lidar, Imu on /livox/imu),
+    so FAST-LIO runs the hardware code path in simulation.
+  </description>
+  <maintainer email="singhayush5062@gmail.com">Ayush Singh</maintainer>
+  <license>MIT</license>
+  <buildtool_depend>catkin</buildtool_depend>
+  <depend>roscpp</depend>
+  <depend>roslib</depend>
+  <depend>sensor_msgs</depend>
+  <depend>livox_ros_driver2</depend>
+  <depend>gazebo_ros</depend>
+  <depend>gazebo_dev</depend>
+</package>
