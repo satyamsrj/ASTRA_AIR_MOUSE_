@@ -1,0 +1,11 @@
+# GENERATED for vehicle f450_mid360 by apply_mission_config.py (nidar.vehicle_profiles.f450_mid360).
+# Loaded ON TOP of flight_envelope_guard.yaml when this vehicle flies (test_takeoff.sh,
+# nidar_mapping.launch, nidar_fuel_upstream_f450_mid360.launch). Holds only the keys that differ.
+flight_envelope_guard:
+  spawn_world_x: -6.95329
+  spawn_world_y: -8.47175
+  spawn_world_z: 0.32578
+  body_offset_in_base: [0.02825, 0.02329, 0.14078]
+  clearance_hard_m: 0.4
+  clearance_z_max_m: 0.174
+  clearance_z_min_m: -0.276
