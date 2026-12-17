@@ -35,9 +35,30 @@ host_test.txt
 /nidar_airmouse.tar.gz
 /ros_workspace.tar.gz
 
+# YOLO weights auto-downloaded by scripts/test_gpu_inference.py when run from repo root
+/yolov8n.pt
+
+# Survivor detection model download zip is throwaway; extracted contents under
+# catkin_ws/src/nidar_perception/models/detection/ are what runtime loads and ARE committed.
+/PERSON_DETECTION_MODEL_V*.zip
+/yolo26s_drone_person_v*.zip
+catkin_ws/src/nidar_perception/models/detection/**/__pycache__/
+
 
 
 # Claude Code graphify analysis cache - regenerable, never commit
 graphify-out/
 graphify/
 PLANNING_DOCS/archive/
+
+# PX4 1.16.2 simulation tree: cloned and patched by simulation/px4_1162_overlay/setup.sh
+simulation/PX4-Autopilot-v1.16.2/
+
+# 22 Nov 2026: zipped simulation run data for Google Drive (large, never commit)
+simulation_data/
+
+# simulation outputs for download (27 Nov 2026), never committed
+/SIMULATION_LOGS/
+
+# 29 Nov 2026: 50 MB full CAD (no git-lfs); sim uses the 5 MB airmouse.stl in px4_1162_overlay
+assets/cad/AirMouse.STL

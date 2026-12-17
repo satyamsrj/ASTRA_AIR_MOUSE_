@@ -17,6 +17,7 @@
   "C_Cpp.files.exclude": {
     "**/.git": true,
     "simulation/PX4-Autopilot-v1.14.3/**": true,
+    "simulation/PX4-Autopilot-v1.16.2/**": true,
     "catkin_ws/build/**": true,
     "catkin_ws/devel/**": true,
     "FAST_LIO/**": true,
@@ -33,6 +34,8 @@
     "**/.git/objects/**": true,
     "**/.git/subtree-cache/**": true,
     "simulation/PX4-Autopilot-v1.14.3/build/**": true,
+    "simulation/PX4-Autopilot-v1.16.2/build/**": true,
+    "simulation/PX4-Autopilot-v1.16.2/Tools/**": true,
     "simulation/PX4-Autopilot-v1.14.3/Tools/**": true,
     "catkin_ws/build/**": true,
     "catkin_ws/devel/**": true,
@@ -57,50 +60,5 @@
     "logs/**": true,
     "**/__pycache__/**": true
   },
-  "search.followSymlinks": false,
-  "ros.distro": "humble",
-  "ROS2.distro": "humble",
-  "python.autoComplete.extraPaths": [
-    "${workspaceFolder}/scripts",
-    "${workspaceFolder}/hardware/phase1/scripts",
-    "${workspaceFolder}/hardware/phase2/scripts",
-    "${workspaceFolder}/hardware/phase3/scripts",
-    "${workspaceFolder}/hardware/phase4/scripts",
-    "${workspaceFolder}/catkin_ws/src/nidar_mission/scripts",
-    "/home/satyam/ros2_ws/install/my_robot_controller/lib/python3.10/site-packages",
-    "/opt/ros/humble/lib/python3.10/site-packages",
-    "/opt/ros/humble/local/lib/python3.10/dist-packages"
-  ],
-  "python.analysis.extraPaths": [
-    "${workspaceFolder}/scripts",
-    "${workspaceFolder}/hardware/phase1/scripts",
-    "${workspaceFolder}/hardware/phase2/scripts",
-    "${workspaceFolder}/hardware/phase3/scripts",
-    "${workspaceFolder}/hardware/phase4/scripts",
-    "${workspaceFolder}/catkin_ws/src/nidar_mission/scripts",
-    "/home/satyam/ros2_ws/install/my_robot_controller/lib/python3.10/site-packages",
-    "/opt/ros/humble/lib/python3.10/site-packages",
-    "/opt/ros/humble/local/lib/python3.10/dist-packages"
-  ],
-  "python.analysis.diagnosticSeverityOverrides": {
-    "reportMissingImports": "none",
-    "reportMissingModuleSource": "none"
-  },
-  "markdownlint.config": {
-    "default": true,
-    "MD009": false,
-    "MD012": false,
-    "MD013": false,
-    "MD022": false,
-    "MD024": false,
-    "MD025": false,
-    "MD029": false,
-    "MD031": false,
-    "MD032": false,
-    "MD033": false,
-    "MD034": false,
-    "MD036": false,
-    "MD040": false,
-    "MD041": false
-  }
+  "search.followSymlinks": false
 }

@@ -26,25 +26,72 @@ Before setting up the environment, ensure your host system meets the following s
   ```
 * **Graphics Drivers:** OpenGL 3.3+ hardware acceleration (NVIDIA proprietary drivers or Intel/AMD Mesa drivers).
 
-### 4. Recommended Hardware Specifications
+### 4. GPU Access for Onboard Inference (optional, for YOLO detection work)
+* **NVIDIA Driver:** Host driver `>= 525` (CUDA 12.1 compatible; the image ships a self-contained CUDA 12.1 PyTorch build, no host CUDA toolkit needed).
+* **NVIDIA Container Toolkit:** Required so Docker can pass the GPU through to the container:
+  ```bash
+  distribution=$(. /etc/os-release; echo $ID$VERSION_ID)
+  curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey | sudo gpg --dearmor -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg
+  curl -s -L https://nvidia.github.io/libnvidia-container/$distribution/libnvidia-container.list | \
+    sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' | \
+    sudo tee /etc/apt/sources.list.d/nvidia-container-toolkit.list
+  sudo apt-get update && sudo apt-get install -y nvidia-container-toolkit
+  sudo nvidia-ctk runtime configure --runtime=docker
+  sudo systemctl restart docker
+  ```
+* **Verify:** `docker info | grep -i nvidia` should list the `nvidia` runtime. `scripts/docker_dev_start.sh` and `./run.sh` auto-detect this and add `--gpus all` when launching the container; they fall back to CPU-only with a warning if not found.
+* **Test trial:** once inside the container, run `python3 scripts/test_gpu_inference.py` to confirm the container sees the GPU and can run a real YOLOv8 forward pass on it.
+
+### 5. Recommended Hardware Specifications
 * **CPU:** Quad-core 2.5GHz+ processor (8+ threads recommended for concurrent SITL, SLAM, and FUEL planning loops).
 * **RAM:** Minimum **8 GB** (16 GB recommended for parallel `catkin build` compilation).
 * **Disk Storage:** **25 GB** free storage space (for Docker image, PX4 SITL build targets, and ROS workspace build files).
 
 ---
 
-## Quickstart & Team Onboarding (3-Step Setup)
+## Quickstart: Single-Command Execution
 
-To ensure consistency across different hardware and operating systems, the entire compilation and simulation environment is dockerized. Any teammate can launch an exact replica of the verified baseline in three commands:
+The compilation, container lifecycle, simulation, Web GCS, and hardware verification checks are unified under a **single master executable runner** (`./run.sh` / `python run.py`):
 
-### Step 1: Clone the Repository
-Clone this repository with all submodules to your host machine:
 ```bash
+# Clone the repository with all submodules
 git clone --recurse-submodules https://github.com/singhayush5062-star/ASTRA_AIR_MOUSE_.git
 cd ASTRA_AIR_MOUSE_
+
+# Single command to build and run the full autonomous mission:
+./run.sh
 ```
 
-### Step 2: Launch the Automated Dev Container
+> **Cross-Platform Compatibility:**
+> * **Linux / macOS:** Run `./run.sh` (or `bash run.sh`).
+> * **Windows:** Run `python run.py` (or `./run.sh` in Git Bash / WSL2).
+
+### What the Single Command Does Autonomously
+
+1. **Host Display & GPU Authorization:** Configures host X11 display socket forwarding (`xhost +local:docker`) and passes `--gpus all` if NVIDIA Container Toolkit is present.
+2. **Docker Container Management:** Detects whether you are running on host or inside container; builds `ros-noetic-workspace` if missing, and starts/attaches to the persistent `ros_workspace` container.
+3. **Automated PX4 Firmware Build:** Checks if PX4 SITL (`v1.16.2` by default, or `PX4_SIM_VERSION=1.14.3`) is compiled; runs `./catkin_ws/src/nidar_platform/scripts/build_px4.sh` if missing.
+4. **Automated Catkin Build:** Checks whether `catkin_ws/devel/setup.bash` exists; runs `catkin build` automatically if uncompiled.
+5. **Environment Sourcing & Launch:** Sources `./scripts/setup_env.sh` and launches `./scripts/test_takeoff.sh` (delegating to `nidar_bringup/scripts/test_takeoff.sh`).
+
+### Command Matrix & Execution Options
+
+| Command | Execution Mode | Description |
+|---|---|---|
+| `./run.sh` *(or `python run.py`)* | **Full Mission (GUI)** | Auto-builds all targets and executes the complete autonomous flight mission with Gazebo GUI. |
+| `./run.sh headless` | **Headless Mission** | Executes full simulation headlessly (no Gazebo GUI). Saves significant CPU/RAM; recommended for CI and laptops. |
+| `./run.sh rviz` | **Mission + RViz** | Launches simulation with RViz 3D point cloud, real-time occupancy grid, and B-spline trajectory visualization. |
+| `./run.sh gcs` | **Web GCS UI** | Starts the FastAPI backend + React Web GCS on `http://localhost:8000` (`nidar_gcs/scripts/start_gcs.sh`). |
+| `./run.sh hardware` | **Hardware Verification** | Runs Jetson/FC G2 check (`scripts/g2_check.sh`) if `nidar_onboard` container is running, else runs `nidar_hardware/test/test_hw_nodes.py` unit tests and pre-flight parity checks. |
+| `./run.sh build` | **Build Only** | Pre-compiles the PX4 SITL target and Catkin workspace without launching simulation. |
+| `./run.sh clean` | **Process Cleanup** | Stops all simulation, ROS, Gazebo, PX4, FAST-LIO, and FUEL processes via `nidar_bringup/scripts/stop_sim.sh`. |
+| `./run.sh help` | **Help Reference** | Displays CLI usage syntax, flags, and quick examples. |
+
+---
+
+## Alternative: Step-by-Step Manual Container Workflow (Optional)
+
+### Step 1: Launch the Automated Dev Container
 Run the included Docker dev starter script. This will automatically set up host X11 socket authorization, build the ROS Noetic + Livox-SDK + FUEL container image if needed, and create/attach a persistent development container named `ros_workspace`:
 ```bash
 chmod +x scripts/docker_dev_start.sh
@@ -56,11 +103,11 @@ chmod +x scripts/docker_dev_start.sh
 > docker start ros_workspace && docker exec -it ros_workspace /bin/bash
 > ```
 
-### Step 3: Build & Run Simulation
+### Step 2: Build & Run Simulation
 Inside the Docker interactive shell, execute the build scripts to compile the PX4 firmware and ROS packages:
 ```bash
 # 1. Compile PX4 SITL target
-./scripts/build_px4.sh
+./catkin_ws/src/nidar_platform/scripts/build_px4.sh
 
 # 2. Compile custom ROS packages (FAST-LIO2, FUEL, Drivers)
 cd catkin_ws && catkin build
@@ -70,57 +117,106 @@ source devel/setup.bash && cd ~/NIDAR
 ./scripts/test_takeoff.sh true
 ```
 
+### Run it from the web GCS instead
+
+```bash
+catkin_ws/src/nidar_gcs/scripts/setup_gcs.sh   # once per machine: backend deps, Node, UI build
+catkin_ws/src/nidar_gcs/scripts/start_gcs.sh   # then open http://localhost:8000 -> SIMULATION -> START
+```
+
+START/PAUSE/RESET drive the same orchestrator; telemetry, mission phase, live 2D map, camera with
+detections, survivors and health are live in the UI. See [`catkin_ws/src/nidar_gcs/README.md`](catkin_ws/src/nidar_gcs/README.md).
+
+---
+
+## Jetson Onboard Hardware Deployment
+
+For physical hardware deployment on the NVIDIA Jetson Orin companion computer (`nidar_hardware`, `docker/Dockerfile.jetson`, `fc_params/`):
+
+```bash
+# On the Jetson host:
+./scripts/jetson_onboard.sh bringup   # Launch hardware drivers + mission stack in nidar_onboard container
+./scripts/g2_check.sh                 # Read-only Gate G2 verification (FC <-> Jetson link, rates, EKF2_EV_CTRL)
+
+# Offline pure-logic unit tests (no ROS or hardware required):
+python3 catkin_ws/src/nidar_hardware/test/test_hw_nodes.py
+```
+
+See [`catkin_ws/src/nidar_hardware/README.md`](catkin_ws/src/nidar_hardware/README.md) and [`PLANNING_DOCS/jetson_orin_hardware_implementation_guide_2026-10-23.md`](PLANNING_DOCS/jetson_orin_hardware_implementation_guide_2026-10-23.md).
+
 ---
 
 ## Repository Structure
 
-Regenerated 2026-09-04 from the actual runtime call graph of `scripts/test_takeoff.sh`, not from
-directory listings. Every path below is loaded or executed by a live run; see
-`PLANNING_DOCS/repo_cleanup_and_mind_map_2026-09-03.md` for the full trace.
+Split into one catkin package per subsystem (see [`PLANNING_DOCS/package_split_production_ready_2026-09-11.md`](PLANNING_DOCS/package_split_production_ready_2026-09-11.md)). Every path below is loaded or executed by a live `scripts/test_takeoff.sh` or Jetson bringup run; [`catkin_ws/src/nidar_bringup/README.md`](catkin_ws/src/nidar_bringup/README.md) lists the bring-up order.
 
 ```directory
-NIDAR/
-├── docker/Dockerfile              # Ubuntu 20.04 + ROS Noetic + MAVROS + Livox-SDK + FUEL toolchain
-├── nidar_competition.world        # Gazebo world loaded by test_takeoff.sh (-> model://nidar_arena)
-├── catkin_ws/src/
-│   ├── FAST_LIO/                  # LiDAR-inertial SLAM; publishes /Fast_LIO/odometry (Z pinned to TFmini)
-│   ├── fuel/                      # FUEL exploration planner (exploration_manager, plan_manage,
-│   │                              #   bspline_opt, plan_env, path_searching, active_perception, ...)
-│   ├── ikd-Tree/                  # Incremental k-d tree used by FAST-LIO
-│   ├── livox_ros_driver/          # Livox LiDAR ROS driver
-│   ├── velodyne_simulator/        # Gazebo VLP-16 plugin + meshes
-│   └── PX4-Autopilot/             # NOT firmware: 12-file shim carrying velodyne_vlp16 meshes for rospack
-├── config/
-│   ├── fast_lio/nidar_sim.yaml    # FAST-LIO tuning
-│   ├── iris_vlp16.urdf            # robot_description for TF
-│   ├── nidar_lidar.rviz           # RViz profile (only loaded when RVIZ=1)
-│   └── flight_envelope_guard.yaml # Safety envelope: XY bounds, Z band, range/vision watchdogs
-├── launch/
-│   ├── fast_lio/nidar_mapping.launch
-│   └── nidar_fuel_upstream.launch # FUEL stack + traj_server + waypoint_generator
-├── scripts/                       # 8 live scripts, all reachable from test_takeoff.sh
-│   ├── test_takeoff.sh            # End-to-end mission entry point (GUI arg; RVIZ=1 for RViz)
+ASTRA_AIR_MOUSE_/
+├── run.sh                         # Master single-command runner (Host Docker + Simulation + GCS + Checks)
+├── run.py                         # Cross-platform single-command runner (Linux, WSL, macOS, Windows)
+├── TASK_STATUS.md                 # Active integration & flight-readiness tracker
+├── docker/
+│   ├── Dockerfile                 # Ubuntu 20.04 + ROS Noetic + MAVROS + Livox-SDK + FUEL + CUDA PyTorch
+│   └── Dockerfile.jetson          # Jetson Orin onboard deployment image
+├── scripts/
+│   ├── test_takeoff.sh            # Entry point: thin wrapper -> nidar_bringup/scripts/test_takeoff.sh
 │   ├── setup_env.sh               # ROS/Gazebo/PX4 env + model & plugin paths
-│   ├── relay_odometry.py          # /Fast_LIO/odometry -> /mavros/vision_pose/pose
-│   ├── flight_envelope_guard.py   # /planning/pos_cmd -> MAVROS setpoints + safety envelope
-│   ├── cpu_repin_loop.sh          # Re-pins worker threads spawned after initial affinity set
-│   ├── mission_telemetry_logger.py
-│   ├── docker_dev_start.sh
-│   └── build_px4.sh
+│   ├── docker_dev_start.sh        # Interactive Docker dev container launcher (with GPU detection)
+│   ├── jetson_onboard.sh          # Jetson onboard container lifecycle & hardware bringup
+│   ├── g2_check.sh                # Read-only G2 FC-to-Jetson readiness check
+│   └── ...                        # dev/diagnostic tools (test_gpu_inference, pose_rig, verify_*)
+├── fc_params/
+│   └── nidar_fc_load.params       # Physical flight controller parameter load set
+├── tools/
+│   ├── flightlog/                 # flight recorder, crash watchdog, run-bundle packer
+│   └── lio_replay/                # FAST-LIO & planner offline replay/scoring tools
+├── catkin_ws/src/
+│   ├── nidar_msgs/                # Survivor.msg, SurvivorArray.msg (message-only)
+│   ├── nidar_config/              # SINGLE SOURCE OF TRUTH: mission_config.yaml, hardware.yaml,
+│   │                              #   arena_grid.yaml, flight_envelope_guard.yaml + generators
+│   ├── nidar_sim/                 # SIM ONLY: worlds/nidar_competition.world, models/ (arena, pad,
+│   │                              #   tfmini, VLP-16), launch/nidar_sim.launch (Gazebo + PX4 + MAVROS)
+│   ├── nidar_platform/            # relay_odometry.py (FAST-LIO -> EKF2), build_px4.sh
+│   ├── nidar_slam/                # nidar_mapping.launch, FAST-LIO config, URDF, RViz profile
+│   ├── nidar_planner/             # nidar_fuel_upstream.launch (FUEL + traj_server)
+│   ├── nidar_safety/              # flight_envelope_guard.py (setpoint validation)
+│   ├── nidar_mission/             # mission_manager.py (node: entry_detection_module), coverage
+│   │                              #   reporter, telemetry logger
+│   ├── nidar_mission_bt/          # Behavior-tree mission execution node
+│   ├── nidar_perception/          # camera TF chain, survivor_detector.py, detection model weights
+│   ├── nidar_map2d/               # /map_2d slicer, grid overlay + survivor tags, view_map2d.sh
+│   ├── nidar_qa/                  # verify_fix_parity.sh (pre-flight gate), analyze_exploration.py
+│   ├── nidar_bringup/             # test_takeoff.sh orchestrator, stop_sim.sh, hw_bringup.sh,
+│   │                              #   mission_only.launch, cpu_repin_loop.sh
+│   ├── nidar_hardware/            # Physical drone nodes (rangefinder, camera, TRT detector, commander)
+│   ├── nidar_gcs/                 # web GCS: React UI + FastAPI backend + ROS bridge (start_gcs.sh)
+│   ├── nidar_livox_sim/           # Livox simulation bridge
+│   ├── FAST_LIO/                  # LiDAR-inertial SLAM; publishes /Fast_LIO/odometry
+│   ├── fuel/                      # FUEL exploration planner (+ uav_simulator/Utils/quadrotor_msgs)
+│   ├── ikd-Tree/                  # Incremental k-d tree used by FAST-LIO
+│   ├── livox_ros_driver2/         # Livox Mid-360 ROS driver (SDK2)
+│   └── velodyne_simulator/        # Gazebo VLP-16 plugin + meshes
 ├── simulation/
-│   ├── custom_models/
-│   │   ├── iris_vlp16/            # NOTE: not the spawned model -- see the header in that file
-│   │   ├── tfmini_lidar/          # Downward TFmini rangefinder (fixed-altitude 2D flight)
-│   │   ├── velodyne_vlp16/
-│   │   └── nidar_arena/           # Arena mesh loaded by nidar_competition.world
-│   └── PX4-Autopilot-v1.14.3/     # Vendored PX4 firmware (96% of tracked files; see cleanup plan Sec 4.4)
-│       └── .../models/iris_vlp16/iris_vlp16.sdf   # <- the model Gazebo ACTUALLY spawns
+│   ├── *.STL                      # CAD sources for the arena, pad, camera and TFmini meshes
+│   ├── PX4-Autopilot-v1.16.2/     # Default SITL tree, same firmware as the FC. Not committed: created by
+│   │                              #   px4_1162_overlay/setup.sh (build_px4.sh runs it on first use)
+│   ├── px4_1162_overlay/          # Our changes to upstream 1.16.2 (airframes 1025-1028, launch, IMU patch)
+│   └── PX4-Autopilot-v1.14.3/     # Vendored PX4 1.14.3, kept selectable: PX4_SIM_VERSION=1.14.3
+│       └── .../models/x500_vlp16/x500_vlp16.sdf   # <- the model Gazebo ACTUALLY spawns (copied into 1.16.2)
+├── assets/                        # CAD & world assets
+├── context/                       # System architecture & competition specs context docs
+├── reports/                       # GPU offload & Jetson optimization plans
 └── PLANNING_DOCS/                 # Active engineering plans; archive/ holds resolved ones
 ```
 
 ## Key Technical Profiles
+* **PX4 version:** the simulation runs PX4 **1.16.2** by default, the FC's firmware (since 9 Nov 2026).
+  `export PX4_SIM_VERSION=1.14.3` before `source scripts/setup_env.sh` selects the old tree. First use of
+  1.16.2 on a fresh clone: `simulation/px4_1162_overlay/setup.sh` (downloads about 1 GB), then
+  `catkin_ws/src/nidar_platform/scripts/build_px4.sh`. Migration results:
+  [`PLANNING_DOCS/px4_1162_migration_benchmark_2026-11-06.md`](PLANNING_DOCS/px4_1162_migration_benchmark_2026-11-06.md).
 * **EKF External Vision Fusion:** PX4 ROMFS defaults are hard-coded (`EKF2_EV_CTRL = 11`) to enable robust GPS-denied state estimation driven by `/Fast_LIO/odometry`, with `EKF2_BARO_CTRL = 1` fusing barometric height as a cross-check.
-* **Exploration Safety Bounds:** Maximum exploration velocity is capped at **$0.6\text{ m/s}$** (`max_vel` in `launch/nidar_fuel_upstream.launch`), with safety clearances optimized for narrow indoor corridors and warehouse obstacles.
+* **Exploration Safety Bounds:** Maximum exploration velocity is capped at **$0.6\text{ m/s}$** (`max_vel` in `catkin_ws/src/nidar_planner/launch/nidar_fuel_upstream.launch`, rendered from `nidar_config`), with safety clearances optimized for narrow indoor corridors and warehouse obstacles.
 
 ---
 
@@ -136,12 +232,11 @@ NIDAR/
   ```
 * **Auto-Healing:** `./scripts/setup_env.sh` automatically detects if `catkin_ws/devel/setup.bash` is missing and triggers `catkin build` to repair workspace linking.
 
-### `Makefile:39: *** YOU HAVE TO USE GIT TO DOWNLOAD THIS REPOSITORY. ABORTING.` (during `./scripts/build_px4.sh`)
+### `Makefile:39: *** YOU HAVE TO USE GIT TO DOWNLOAD THIS REPOSITORY. ABORTING.` (during `build_px4.sh`)
 * **Cause:** `simulation/PX4-Autopilot-v1.14.3` is vendored into this repository as plain files rather than
   a git submodule, so a fresh clone has no `.git` there — but PX4's own build system requires one (both at
   its root, and inside a couple of nested paths its version-header generator checks, e.g.
   `src/modules/mavlink/mavlink`).
-* **Auto-Healing:** `./scripts/build_px4.sh` automatically detects and bootstraps a minimal, self-contained
+* **Auto-Healing:** `catkin_ws/src/nidar_platform/scripts/build_px4.sh` automatically detects and bootstraps a minimal, self-contained
   local git repo in each place PX4's build tooling needs one — no action required, this runs automatically
   on every invocation and is a no-op once already bootstrapped.
-
