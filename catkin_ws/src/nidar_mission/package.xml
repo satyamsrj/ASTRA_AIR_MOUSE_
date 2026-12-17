@@ -24,4 +24,17 @@
   <!-- PositionCommand, the message /planning/pos_cmd carries -->
   <depend>quadrotor_msgs</depend>
   <depend>tf</depend>
+  <!-- Survivor.msg / SurvivorArray.msg for the Phase 4 detector -->
+  <depend>nidar_msgs</depend>
+  <!-- mission_config.yaml + arena_grid.yaml, loaded by nidar_mission.launch -->
+  <exec_depend>nidar_config</exec_depend>
+  <!-- launch/nidar_mission.launch includes the behavior-tree manager, but nidar_mission_bt is NOT
+       declared here: it already exec_depends on this package (it imports the entry detector), and
+       that cycle deadlocks catkin_tools (a full `catkin build` stopped with "Set of
+       coroutines/Futures is empty", 2026-10-25). Both build in any workspace build. -->
+
+  <!-- Camera frames + tf lookups for the 3D localisation -->
+  <exec_depend>cv_bridge</exec_depend>
+  <exec_depend>image_transport</exec_depend>
+  <exec_depend>tf2_ros</exec_depend>
 </package>

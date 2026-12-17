@@ -10,18 +10,20 @@ find_package(catkin REQUIRED COMPONENTS
   visualization_msgs
   mavros_msgs
   quadrotor_msgs
+  nidar_msgs
 )
 
 catkin_package(
-  CATKIN_DEPENDS rospy std_msgs geometry_msgs nav_msgs sensor_msgs visualization_msgs mavros_msgs quadrotor_msgs
+  CATKIN_DEPENDS rospy std_msgs geometry_msgs nav_msgs sensor_msgs visualization_msgs mavros_msgs quadrotor_msgs nidar_msgs
 )
 
 catkin_install_python(PROGRAMS
-  scripts/entry_detection_module.py
-  scripts/apply_mission_config.py
+  scripts/mission_manager.py
+  scripts/mission_telemetry_logger.py
+  scripts/coverage_reporter.py
   DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
 )
 
-install(DIRECTORY config launch
+install(DIRECTORY launch
   DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}
 )
