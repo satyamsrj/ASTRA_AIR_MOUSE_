@@ -129,6 +129,54 @@ detections, survivors and health are live in the UI. See [`catkin_ws/src/nidar_g
 
 ---
 
+## OffGrid GCS (`v1.0.0`) — Desktop App Setup & Installation (Windows & Linux)
+
+The GCS is packaged as the **OffGrid GCS** Electron desktop application in [`application/`](application/README.md) (and [`catkin_ws/src/nidar_gcs/desktop/`](catkin_ws/src/nidar_gcs/desktop/package.json)). It spawns the FastAPI backend on an ephemeral loopback port (`127.0.0.1:<port>`), serves the offline React UI, and connects directly to telemetry radios (`pymavlink`), RTSP cameras (`best.onnx`), and—on Ubuntu/ROS hosts—the ROS bridge & simulation stack.
+
+### Option A: Windows 10 / 11 Setup & Build
+*Supports Hardware Telemetry Radio (`COM*` / UDP / TCP), RTSP Camera + YOLO ONNX inference, and `GCS_MOCK=True` natively (for Gazebo/ROS simulation on Windows, use Docker via `python run.py gcs`).*
+
+```bat
+:: 1. Install Python runtime dependencies (Python 3.10+)
+pip install -r application\backend\requirements-runtime.txt
+pip install onnxruntime opencv-python-headless numpy
+
+:: 2. Install Electron dependencies & launch OffGrid GCS (Node.js 20+/22+)
+cd application\desktop
+npm install
+npm run dev
+
+:: 3. (Optional) Build Windows installer (OffGrid GCS Setup 1.0.0.exe) -> application\dist\
+npm run dist:win
+```
+Once built, launch `application\dist\win-unpacked\OffGrid GCS.exe` or double-click [`application/launch_gcs.bat`](application/launch_gcs.bat).
+
+### Option B: Linux (Ubuntu 20.04 / 22.04) Setup & Build
+*Supports all features natively: Simulation (`START` / `PAUSE` / `RESET`), Jetson Wi-Fi ROS bridge, Telemetry Radio MAVLink, and RTSP/ONNX Vision.*
+
+```bash
+# 1. Source ROS Noetic & Catkin workspace (required for Simulation & Jetson Wi-Fi ROS)
+source /opt/ros/noetic/setup.bash
+source catkin_ws/devel/setup.bash
+
+# 2. Install Python runtime dependencies (requires Python 3.8+ and Node.js 20+/22+)
+python3 -m pip install -r application/backend/requirements-runtime.txt
+
+# 3. Launch OffGrid GCS desktop app (installs desktop npm deps automatically on first run)
+./application/launch_gcs.sh
+
+# 4. (Optional) Build Linux .AppImage & .deb installers -> application/dist/
+cd application/desktop && npm install && npm run dist:linux
+```
+
+### Option C: Run Desktop App from `catkin_ws/src/nidar_gcs/desktop/` (Developer Mode)
+```bash
+cd catkin_ws/src/nidar_gcs/frontend && npm ci && npm run build
+cd ../desktop && npm install && npm run dev
+```
+
+---
+
 ## Jetson Onboard Hardware Deployment
 
 For physical hardware deployment on the NVIDIA Jetson Orin companion computer (`nidar_hardware`, `docker/Dockerfile.jetson`, `fc_params/`):
@@ -189,13 +237,14 @@ ASTRA_AIR_MOUSE_/
 │   ├── nidar_bringup/             # test_takeoff.sh orchestrator, stop_sim.sh, hw_bringup.sh,
 │   │                              #   mission_only.launch, cpu_repin_loop.sh
 │   ├── nidar_hardware/            # Physical drone nodes (rangefinder, camera, TRT detector, commander)
-│   ├── nidar_gcs/                 # web GCS: React UI + FastAPI backend + ROS bridge (start_gcs.sh)
+│   ├── nidar_gcs/                 # OffGrid GCS: React UI + FastAPI backend + Electron desktop shell
 │   ├── nidar_livox_sim/           # Livox simulation bridge
 │   ├── FAST_LIO/                  # LiDAR-inertial SLAM; publishes /Fast_LIO/odometry
 │   ├── fuel/                      # FUEL exploration planner (+ uav_simulator/Utils/quadrotor_msgs)
 │   ├── ikd-Tree/                  # Incremental k-d tree used by FAST-LIO
 │   ├── livox_ros_driver2/         # Livox Mid-360 ROS driver (SDK2)
 │   └── velodyne_simulator/        # Gazebo VLP-16 plugin + meshes
+├── application/                   # Standalone OffGrid GCS v1.0.0 desktop app bundle (Win & Linux)
 ├── simulation/
 │   ├── *.STL                      # CAD sources for the arena, pad, camera and TFmini meshes
 │   ├── PX4-Autopilot-v1.16.2/     # Default SITL tree, same firmware as the FC. Not committed: created by
