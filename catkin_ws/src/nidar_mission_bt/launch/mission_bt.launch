@@ -1,0 +1,11 @@
+<launch>
+  <!-- Behavior-tree mission manager. shadow:=true (Phase 2): beside the EDM, commanding nothing;
+       shadow:=false (Phase 3): flies the mission. Chosen by nidar_mission.launch mission_engine.
+       Shadow details:
+       ticks beside the EDM, publishes /mission/bt_phase and /mission/bt_status, commands nothing.
+       Reads /nidar/... loaded by nidar_mission.launch. -->
+  <arg name="shadow" default="true"/>
+  <node pkg="nidar_mission_bt" type="mission_bt_node.py" name="mission_bt" output="screen">
+    <param name="shadow" value="$(arg shadow)"/>
+  </node>
+</launch>

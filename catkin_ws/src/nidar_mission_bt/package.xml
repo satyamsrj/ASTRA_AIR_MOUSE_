@@ -1,0 +1,29 @@
+<?xml version="1.0"?>
+<package format="2">
+  <name>nidar_mission_bt</name>
+  <version>0.1.0</version>
+  <description>
+    Behavior-tree mission manager (py_trees) for the NIDAR AirMouse mission. Phase 2: runs in
+    shadow mode beside nidar_mission's mission_manager.py, commanding nothing, and compares its
+    phase with /edm/mission_state. See PLANNING_DOCS/NIDAR_AirMouse_BT_Mission_Manager_Implementation.md.
+  </description>
+  <maintainer email="singhayush5062@gmail.com">Ayush Singh</maintainer>
+  <license>Proprietary</license>
+
+  <buildtool_depend>catkin</buildtool_depend>
+  <build_depend>rospy</build_depend>
+
+  <exec_depend>rospy</exec_depend>
+  <exec_depend>std_msgs</exec_depend>
+  <exec_depend>nav_msgs</exec_depend>
+  <exec_depend>geometry_msgs</exec_depend>
+  <exec_depend>sensor_msgs</exec_depend>
+  <exec_depend>mavros_msgs</exec_depend>
+  <exec_depend>tf</exec_depend>
+  <exec_depend>rospkg</exec_depend>
+  <exec_depend>quadrotor_msgs</exec_depend>
+  <!-- imports MultiCueEntryDetector from nidar_mission/scripts/mission_manager.py -->
+  <exec_depend>nidar_mission</exec_depend>
+  <exec_depend>nidar_config</exec_depend>
+  <!-- py_trees 2.2.3 from pip (docker/Dockerfile); no Noetic deb exists. -->
+</package>
