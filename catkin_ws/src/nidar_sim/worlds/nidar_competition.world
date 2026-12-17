@@ -1,0 +1,178 @@
+<?xml version="1.0" ?>
+<!-- GENERATED FILE - do not edit by hand.
+     Rendered from catkin_ws/src/nidar_config/config/mission_config.yaml by nidar_config/scripts/apply_mission_config.py.
+     Change the arena or pad there and re-run the generator. -->
+<sdf version="1.6">
+  <world name="nidar_competition">
+
+    <include>
+      <uri>model://sun</uri>
+    </include>
+
+    <!-- Textured indoor floor (nidar_sim/models/venue_floor): same plane and contact as ground_plane;
+         the downward optical-flow camera reads zero quality over a flat grey plane. -->
+    <include>
+      <uri>model://venue_floor</uri>
+    </include>
+
+    <include>
+      <name>maze15</name>
+      <uri>model://maze15</uri>
+      <pose>0.0 0.0 0.0 0.0 0.0 0.0</pose>
+    </include>
+
+    <!-- The pad model self-centres (its own origin is the pad centre), so this pose is
+         simply launch_pad.center from mission_config.yaml. -->
+    <include>
+      <name>launch_pad</name>
+      <uri>model://launch_pad</uri>
+      <pose>-6.93 -8.5 0 0 0 0</pose>
+    </include>
+
+    <model name="survivor_1">
+      <static>true</static>
+      <pose>-4.74 -4.269 0 0 0 0.0</pose>
+      <link name="body">
+        <visual name="visual">
+          <pose>0 0 0.0 0 0 0</pose>
+          <geometry>
+            <mesh>
+              <uri>model://survivor_seated/meshes/survivor_seated.dae</uri>
+              <scale>0.9 0.9 0.9</scale>
+            </mesh>
+          </geometry>
+        </visual>
+        <collision name="collision">
+          <pose>0 0 0.25 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>0.3 0.3 0.5</size>
+            </box>
+          </geometry>
+        </collision>
+      </link>
+    </model>
+    <model name="survivor_2">
+      <static>true</static>
+      <pose>0.6 -5.969 0 0 0 0.0</pose>
+      <link name="body">
+        <visual name="visual">
+          <pose>0 0 0.0 0 0 0</pose>
+          <geometry>
+            <mesh>
+              <uri>model://survivor_seated/meshes/survivor_seated.dae</uri>
+              <scale>0.9 0.9 0.9</scale>
+            </mesh>
+          </geometry>
+        </visual>
+        <collision name="collision">
+          <pose>0 0 0.25 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>0.3 0.3 0.5</size>
+            </box>
+          </geometry>
+        </collision>
+      </link>
+    </model>
+    <model name="survivor_3">
+      <static>true</static>
+      <pose>3.727 -4.74 0 0 0 0.0</pose>
+      <link name="body">
+        <visual name="visual">
+          <pose>0 0 0.0 0 0 0</pose>
+          <geometry>
+            <mesh>
+              <uri>model://survivor_seated/meshes/survivor_seated.dae</uri>
+              <scale>0.9 0.9 0.9</scale>
+            </mesh>
+          </geometry>
+        </visual>
+        <collision name="collision">
+          <pose>0 0 0.25 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>0.3 0.3 0.5</size>
+            </box>
+          </geometry>
+        </collision>
+      </link>
+    </model>
+    <model name="survivor_4">
+      <static>true</static>
+      <pose>-4.74 2.008 0 0 0 0.0</pose>
+      <link name="body">
+        <visual name="visual">
+          <pose>0 0 0.0 0 0 0</pose>
+          <geometry>
+            <mesh>
+              <uri>model://survivor_seated/meshes/survivor_seated.dae</uri>
+              <scale>0.9 0.9 0.9</scale>
+            </mesh>
+          </geometry>
+        </visual>
+        <collision name="collision">
+          <pose>0 0 0.25 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>0.3 0.3 0.5</size>
+            </box>
+          </geometry>
+        </collision>
+      </link>
+    </model>
+    <model name="survivor_5">
+      <static>true</static>
+      <pose>-0.408 0.508 0 0 0 0.0</pose>
+      <link name="body">
+        <visual name="visual">
+          <pose>0 0 0.0 0 0 0</pose>
+          <geometry>
+            <mesh>
+              <uri>model://survivor_seated/meshes/survivor_seated.dae</uri>
+              <scale>0.9 0.9 0.9</scale>
+            </mesh>
+          </geometry>
+        </visual>
+        <collision name="collision">
+          <pose>0 0 0.25 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>0.3 0.3 0.5</size>
+            </box>
+          </geometry>
+        </collision>
+      </link>
+    </model>
+    <model name="survivor_6">
+      <static>true</static>
+      <pose>5.842 2.1 0 0 0 0.0</pose>
+      <link name="body">
+        <visual name="visual">
+          <pose>0 0 0.0 0 0 0</pose>
+          <geometry>
+            <mesh>
+              <uri>model://survivor_seated/meshes/survivor_seated.dae</uri>
+              <scale>0.9 0.9 0.9</scale>
+            </mesh>
+          </geometry>
+        </visual>
+        <collision name="collision">
+          <pose>0 0 0.25 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>0.3 0.3 0.5</size>
+            </box>
+          </geometry>
+        </collision>
+      </link>
+    </model>
+
+    <physics name="default_physics" default="true" type="ode">
+      <max_step_size>0.004</max_step_size>
+      <real_time_factor>1.0</real_time_factor>
+      <real_time_update_rate>250</real_time_update_rate>
+    </physics>
+
+  </world>
+</sdf>

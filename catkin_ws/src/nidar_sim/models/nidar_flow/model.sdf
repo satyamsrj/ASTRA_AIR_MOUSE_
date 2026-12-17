@@ -1,0 +1,86 @@
+<?xml version="1.0" ?>
+<!--
+  Downward optical-flow sensor (2026-10-08). PX4's own px4flow simulation, unchanged in
+  behaviour: a 64 x 64 greyscale camera rendered at 100 Hz, OpenCV flow integrated to 20 Hz with
+  the sensor's own gyro, published on ~/<scoped link>/opticalFlow, which gazebo_mavlink_interface
+  forwards to PX4 as HIL_OPTICAL_FLOW (distance filled from the TFmini there). PX4 then streams it
+  to the companion as OPTICAL_FLOW_RAD, the same path a real flow sensor on the flight
+  controller takes.
+
+  Differences from PX4's models/px4flow:
+    * mass 0.01 kg, not 0.05: the real class of sensor (ARK Flow / MTF-01 / PMW3901 boards)
+      weighs 5-15 g, and 40 g extra would shift the hover throughput the airframe is tuned for;
+    * the frustum is not drawn in the GUI.
+
+  NAMING IS LOAD-BEARING. gazebo_mavlink_interface subscribes to
+  ~/<vehicle>/px4flow/link/opticalFlow, so the vehicle must include this model under the name
+  "px4flow"; the plugin's gyro topic resolves from the same scoped name.
+-->
+<sdf version="1.5">
+  <model name="nidar_flow">
+    <link name="link">
+      <!-- Points the camera (which looks along its link's +X) straight down. -->
+      <pose>0 0 0 -1.5707963259 1.5707963259 0</pose>
+      <inertial>
+        <mass>0.01</mass>
+        <inertia>
+          <ixx>8.3e-07</ixx>
+          <iyy>1.0e-07</iyy>
+          <izz>7.7e-07</izz>
+        </inertia>
+      </inertial>
+      <visual name="visual">
+        <geometry>
+          <box>
+            <size>0.005 0.03 0.01</size>
+          </box>
+        </geometry>
+        <material>
+          <script>
+            <name>Gazebo/DarkGrey</name>
+            <uri>file://media/materials/scripts/gazebo.material</uri>
+          </script>
+        </material>
+      </visual>
+      <sensor name="px4flow" type="imu">
+        <pose>0 0 0 0 -1.5707963259 3.1415926518</pose>
+        <always_on>1</always_on>
+        <update_rate>200</update_rate>
+      </sensor>
+      <!-- 752x480 MT9V034 class image sensor, 64x64 pixels used (the plugin requires 64x64). -->
+      <sensor name="px4flow" type="camera">
+        <always_on>true</always_on>
+        <update_rate>100</update_rate>
+        <visualize>false</visualize>
+        <topic>/px4flow</topic>
+        <camera>
+          <horizontal_fov>0.25</horizontal_fov>
+          <lens>
+            <type>gnomonical</type>
+            <scale_to_hfov>false</scale_to_hfov>
+          </lens>
+          <image>
+            <width>64</width>
+            <height>64</height>
+            <format>L8</format>
+          </image>
+          <clip>
+            <near>0.05</near>
+            <far>100</far>
+          </clip>
+          <noise>
+            <type>gaussian</type>
+            <mean>0.0</mean>
+            <stddev>0.001</stddev>
+          </noise>
+        </camera>
+        <plugin name="opticalflow_plugin" filename="libgazebo_opticalflow_plugin.so">
+          <robotNamespace></robotNamespace>
+          <outputRate>20</outputRate>
+          <hasGyro>true</hasGyro>
+          <gyroTopic>/px4flow/imu</gyroTopic>
+        </plugin>
+      </sensor>
+    </link>
+  </model>
+</sdf>

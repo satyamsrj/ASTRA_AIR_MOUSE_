@@ -1,0 +1,64 @@
+<?xml version="1.0" ?>
+<sdf version="1.5">
+  <model name="arina_v3_tough">
+    <static>true</static>
+    <link name="link">
+      <!-- The source mesh (arina.version3_tough.stl, 29 Oct 2026) is authored in METRES, but off
+           centre: raw extents x -11.678 .. 3.322, y -8.487 .. 6.513, z -0.2 .. 2.0 (a 0.2 m slab
+           with its top at z = 0, walls 2.0 m above it). The mesh pose below re-centres the
+           15 x 15 m footprint on the world origin and lifts the slab top to z = 0.10, the same
+           floor height as arina_nidar, so the pad, the spawn and the landing heights carry over.
+           Measured after placement: walls 2.10 m above the ground plane, 32.1 m2 of wall
+           footprint, 192.9 m2 of free floor, median clearance 0.36 m at the 1.4 m cruise slice
+           (arina_nidar: 0.48 m).
+           ENTRANCE: a single 1.90 m opening in the south wall (y = -7.5) spanning
+           x = -0.95 .. +0.95, centred on x = 0, as in arina_nidar. -->
+      <collision name="collision">
+        <pose>4.1776315 0.98684216 0.10 0 0 0</pose>
+        <geometry>
+          <mesh>
+            <uri>model://arina_v3_tough/meshes/arina_v3_tough.stl</uri>
+          </mesh>
+        </geometry>
+        <surface>
+          <!-- Explicit 1.0/1.0, as on arina_nidar: high friction made the vehicle plant itself on
+               wall contact. See PLANNING_DOCS/guard_state_validation_and_wall_stuck_fix_2026-09-04.md Sec 2a. -->
+          <friction>
+            <ode>
+              <mu>1.0</mu>
+              <mu2>1.0</mu2>
+            </ode>
+          </friction>
+        </surface>
+      </collision>
+      <visual name="visual">
+        <cast_shadows>false</cast_shadows>
+        <pose>4.1776315 0.98684216 0.10 0 0 0</pose>
+        <geometry>
+          <mesh>
+            <uri>model://arina_v3_tough/meshes/arina_v3_tough.stl</uri>
+          </mesh>
+        </geometry>
+      </visual>
+      <!-- Visual only, as on arina_nidar: textured concrete on the slab top, 1 mm up, so the
+           downward optical-flow sensor has features. No collision. -->
+      <visual name="floor_texture">
+        <cast_shadows>false</cast_shadows>
+        <pose>0 0 0.101 0 0 0</pose>
+        <geometry>
+          <plane>
+            <normal>0 0 1</normal>
+            <size>15 15</size>
+          </plane>
+        </geometry>
+        <material>
+          <script>
+            <uri>model://venue_floor/materials/scripts</uri>
+            <uri>model://venue_floor/materials/textures</uri>
+            <name>NIDAR/VenueFloorArena</name>
+          </script>
+        </material>
+      </visual>
+    </link>
+  </model>
+</sdf>

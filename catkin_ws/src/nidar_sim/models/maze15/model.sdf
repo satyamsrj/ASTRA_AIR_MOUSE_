@@ -1,0 +1,68 @@
+<?xml version="1.0" ?>
+<sdf version="1.5">
+  <model name="maze15">
+    <static>true</static>
+    <link name="link">
+      <!-- Source: "Arena 15x15m New.STL" (user, 26 Nov 2026), binary, 984 facets, MILLIMETRES,
+           Y UP, raw extents x 0..15000, y 0..2538.4, z 0..15000. meshes/maze15.stl is that mesh
+           converted once (PLANNING_DOCS/patches/2026-11-26_maze15/convert_stl.py): scaled to metres
+           and rotated +90 deg about X, (x, y, z)mm -> (x, -z, y)/1000, so it is Z up with extents
+           x 0..15, y -15..0, z 0..2.5384. A 0.20 m floor slab (top at mesh z 0.20) carries
+           50 mm walls on a 1 m grid; wall tops at mesh z 2.5384.
+           The link pose re-centres the 15 x 15 m footprint on the world origin and lowers the
+           slab top to z = 0.10, the floor height of arina_nidar / arina_v3_tough (pad, spawn and
+           landing heights carry over). Walls then stand 2.338 m above the slab top (2.438 m
+           above the world ground plane).
+           ENTRANCE: a single opening in the south wall (y = -7.5) between the west outer wall's
+           inner face (x = -7.45) and the end of the south wall (x = -6.50): 0.95 m clear,
+           centred on x = -6.975. It is at the SW CORNER, not at x = 0 like the other arenas. -->
+      <pose>-7.5 7.5 -0.10 0 0 0</pose>
+      <collision name="collision">
+        <geometry>
+          <mesh>
+            <uri>model://maze15/meshes/maze15.stl</uri>
+            <scale>1 1 1</scale>
+          </mesh>
+        </geometry>
+        <surface>
+          <!-- Explicit 1.0/1.0, as on arina_nidar: high friction made the vehicle plant itself on
+               wall contact. See PLANNING_DOCS/guard_state_validation_and_wall_stuck_fix_2026-09-04.md Sec 2a. -->
+          <friction>
+            <ode>
+              <mu>1.0</mu>
+              <mu2>1.0</mu2>
+            </ode>
+          </friction>
+        </surface>
+      </collision>
+      <visual name="visual">
+        <cast_shadows>false</cast_shadows>
+        <geometry>
+          <mesh>
+            <uri>model://maze15/meshes/maze15.stl</uri>
+            <scale>1 1 1</scale>
+          </mesh>
+        </geometry>
+      </visual>
+      <!-- Visual only, as on arina_nidar: textured concrete on the slab top, 1 mm up (world
+           z 0.101), so the downward optical-flow sensor has features. No collision. -->
+      <visual name="floor_texture">
+        <cast_shadows>false</cast_shadows>
+        <pose>7.5 -7.5 0.201 0 0 0</pose>
+        <geometry>
+          <plane>
+            <normal>0 0 1</normal>
+            <size>15 15</size>
+          </plane>
+        </geometry>
+        <material>
+          <script>
+            <uri>model://venue_floor/materials/scripts</uri>
+            <uri>model://venue_floor/materials/textures</uri>
+            <name>NIDAR/VenueFloorArena</name>
+          </script>
+        </material>
+      </visual>
+    </link>
+  </model>
+</sdf>

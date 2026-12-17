@@ -1,0 +1,51 @@
+<?xml version="1.0" ?>
+<!--
+  Indoor venue floor (2026-10-08). Same plane, size and contact as Gazebo's ground_plane (the
+  LiDAR, TFmini and landing see exactly what they saw before); only the look differs. The flat grey
+  plane has no texture at all, which a real hall floor never is, and a downward optical-flow
+  sensor reports zero quality over it. The texture is generated (concrete: mottling, aggregate,
+  grain; tileable), 1024 px per 2 m repeat, i.e. ~2 mm per texel; from cruise height the flow
+  camera's 0.25 rad view covers ~0.38 m of it.
+-->
+<sdf version="1.5">
+  <model name="venue_floor">
+    <static>true</static>
+    <link name="link">
+      <collision name="collision">
+        <geometry>
+          <plane>
+            <normal>0 0 1</normal>
+            <size>100 100</size>
+          </plane>
+        </geometry>
+        <surface>
+          <contact>
+            <collide_bitmask>0xffff</collide_bitmask>
+          </contact>
+          <friction>
+            <ode>
+              <mu>100</mu>
+              <mu2>50</mu2>
+            </ode>
+          </friction>
+        </surface>
+      </collision>
+      <visual name="visual">
+        <cast_shadows>false</cast_shadows>
+        <geometry>
+          <plane>
+            <normal>0 0 1</normal>
+            <size>100 100</size>
+          </plane>
+        </geometry>
+        <material>
+          <script>
+            <uri>model://venue_floor/materials/scripts</uri>
+            <uri>model://venue_floor/materials/textures</uri>
+            <name>NIDAR/VenueFloor</name>
+          </script>
+        </material>
+      </visual>
+    </link>
+  </model>
+</sdf>

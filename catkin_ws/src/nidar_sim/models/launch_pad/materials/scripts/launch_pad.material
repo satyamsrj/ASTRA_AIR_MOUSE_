@@ -1,0 +1,22 @@
+// Landing mat (2026-11-22): yellow with a printed H, border and multi-scale speckle. A real landing
+// mat has markings; the solid Gazebo/Yellow pad gave the downward optical-flow camera zero quality,
+// so FAST-LIO lost its flow aid exactly during the final alignment and descent (run 20261122_213032).
+// One image over the 1.5 x 1.5 m top plane (launch_pad model.sdf, visual "mat_texture").
+material NIDAR/LaunchPadMat
+{
+  receive_shadows on
+  technique
+  {
+    pass
+    {
+      ambient 0.7 0.7 0.7 1.0
+      diffuse 0.9 0.9 0.9 1.0
+      texture_unit
+      {
+        texture launch_pad_mat.jpg
+        filtering anisotropic
+        max_anisotropy 16
+      }
+    }
+  }
+}

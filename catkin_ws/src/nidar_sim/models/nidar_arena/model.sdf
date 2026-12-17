@@ -1,0 +1,66 @@
+<?xml version="1.0" ?>
+<sdf version="1.5">
+  <model name="nidar_arena">
+    <static>true</static>
+    <link name="link">
+      <pose>0 0 0 0 0 0</pose>
+      <collision name="collision">
+        <geometry>
+          <mesh>
+            <uri>model://nidar_arena/meshes/mapdraw.stl</uri>
+            <scale>1 1 1</scale>
+          </mesh>
+        </geometry>
+        <surface>
+          <!-- mu/mu2 were 100/50, roughly two orders of magnitude above any real material
+               (typical concrete-on-rubber is ~0.6-1.0; ODE/SDF's own unset default is 1.0, which
+               is what the vehicle's own collision surfaces use). At that friction, any contact
+               between the vehicle's collision box and a wall resists tangential sliding almost
+               completely instead of letting the vehicle deflect and continue past: motor thrust
+               fights the contact instead of the vehicle sliding along the wall, which reads as the
+               drone getting physically stuck to the wall on contact. Set to ODE's own default
+               (1.0) rather than removing the override, so the value stays visible and intentional
+               rather than reverting to "whatever the engine happens to default to". See
+               PLANNING_DOCS/guard_state_validation_and_wall_stuck_fix_2026-09-04.md Sec 4. -->
+          <friction>
+            <ode>
+              <mu>1.0</mu>
+              <mu2>1.0</mu2>
+            </ode>
+          </friction>
+        </surface>
+      </collision>
+      <visual name="visual">
+        <cast_shadows>false</cast_shadows>
+        <geometry>
+          <mesh>
+            <uri>model://nidar_arena/meshes/mapdraw.stl</uri>
+            <scale>1 1 1</scale>
+          </mesh>
+        </geometry>
+      </visual>
+      <!-- 2026-11-22 fix A: the mesh has a flat untextured floor (269.5 m2 at z=0) over the
+           textured venue_floor, so the downward optical-flow camera saw plain grey and gave
+           garbage flow -> false "localisation diverged" SAFETY landings (runs 20261122_103104,
+           103414, 113252; FAST-LIO error <= 0.13 m in all three). Same textured plane as
+           arina_nidar / arina_v3_tough, 1 mm above this arena's floor. Visual only. -->
+      <visual name="floor_texture">
+        <cast_shadows>false</cast_shadows>
+        <pose>0 0 0.001 0 0 0</pose>
+        <geometry>
+          <plane>
+            <normal>0 0 1</normal>
+            <size>15 15</size>
+          </plane>
+        </geometry>
+        <material>
+          <script>
+            <uri>model://venue_floor/materials/scripts</uri>
+            <uri>model://venue_floor/materials/textures</uri>
+            <name>NIDAR/VenueFloorArena</name>
+          </script>
+        </material>
+      </visual>
+    </link>
+  </model>
+</sdf>

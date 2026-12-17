@@ -1,0 +1,43 @@
+// Indoor venue floor: concrete-like, tileable, 2 m per repeat on the 100 m plane (scale 0.02).
+material NIDAR/VenueFloor
+{
+  receive_shadows on
+  technique
+  {
+    pass
+    {
+      ambient 0.6 0.6 0.6 1.0
+      diffuse 0.8 0.8 0.8 1.0
+      texture_unit
+      {
+        texture venue_floor.jpg
+        scale 0.02 0.02
+        filtering anisotropic
+        max_anisotropy 16
+      }
+    }
+  }
+}
+
+// The same floor on the arena's own 15 x 15 m base slab (arina_nidar model.sdf, floor_texture):
+// still 2 m per repeat (scale 2/15). The slab is a plain STL, which carries no texture
+// coordinates, so the arena gets a textured plane laid on it instead.
+material NIDAR/VenueFloorArena
+{
+  receive_shadows on
+  technique
+  {
+    pass
+    {
+      ambient 0.6 0.6 0.6 1.0
+      diffuse 0.8 0.8 0.8 1.0
+      texture_unit
+      {
+        texture venue_floor.jpg
+        scale 0.133333 0.133333
+        filtering anisotropic
+        max_anisotropy 16
+      }
+    }
+  }
+}
