@@ -5,7 +5,10 @@
 #include <pcl/point_types.h>
 #include <visualization_msgs/Marker.h>
 #include <std_msgs/Float64MultiArray.h>
+#include <std_msgs/String.h>
 #include <algorithm>
+#include <cmath>
+#include <cstdio>
 
 #include <fstream>
 
@@ -38,6 +41,11 @@ void MapROS::init() {
   node_.param("map_ros/show_esdf_time", show_esdf_time_, false);
   node_.param("map_ros/show_all_map", show_all_map_, false);
   node_.param("map_ros/frame_id", frame_id_, string("world"));
+
+  // B11: SDFMap owns the param (it also needs it to merge the local bounds across scans).
+  inflate_esdf_period_ =
+      map_->mp_->inflate_esdf_rate_ > 0.0 ? 1.0 / map_->mp_->inflate_esdf_rate_ : 0.0;
+  last_inflate_time_ = ros::Time(0);
 
   proj_points_.resize(640 * 480 / (skip_pixel_ * skip_pixel_));
   point_cloud_.points.resize(640 * 480 / (skip_pixel_ * skip_pixel_));
@@ -96,7 +104,68 @@ void MapROS::init() {
       MapROS::SyncPolicyCloudPose(100), *cloud_sub_, *pose_sub_));
   sync_cloud_pose_->registerCallback(boost::bind(&MapROS::cloudPoseCallback, this, _1, _2));
 
+  // WS-1 2026-11-20: health instrumentation and sync fallback. The raw taps are registered on
+  // the same message_filters subscribers AFTER the synchronizers, so for each message the
+  // synchronizer sees it first (a pair it completes is counted as synced before the tap runs).
+  node_.param("map_ros/health_interval", health_interval_, 1.0);
+  node_.param("map_ros/freeze_timeout", freeze_timeout_, 3.0);
+  node_.param("map_ros/fault_frozen_s", fault_frozen_s_, 30.0);
+  node_.param("map_ros/fault_moved_m", fault_moved_m_, 3.0);
+  node_.param("map_ros/sync_fallback_s", sync_fallback_s_, 1.0);
+  node_.param("map_ros/fallback_max_gap", fallback_max_gap_, 0.10);
+  if (health_interval_ <= 0.0) health_interval_ = 1.0;
+  n_cloud_rx_ = n_pose_rx_ = n_synced_ = n_fallback_ = n_integrated_ = 0;
+  n_ret_out_of_map_ = n_ret_empty_cloud_ = n_ret_fallback_gap_ = n_ret_fallback_no_pose_ = 0;
+  n_depth_out_of_map_ = 0;
+  n_ret_dup_after_fallback_ = 0;
+  h_cloud_rx_ = h_pose_rx_ = h_synced_ = h_integrated_ = h_fallback_ = 0;
+  last_gap_ = 0.0;
+  max_abs_gap_interval_ = 0.0;
+  have_pose_ = false;
+  last_pose_pos_ = pos_at_last_update_ = last_out_of_map_pos_ = Eigen::Vector3d::Zero();
+  frozen_reported_ = false;
+  fault_active_ = false;
+  node_.param("map_ros/content_freeze_s", content_freeze_s_, 30.0);
+  node_.param("map_ros/content_moved_m", content_moved_m_, 3.0);
+  content_sig_[0] = content_sig_[1] = content_sig_[2] = 0;
+  content_init_ = content_have_pos_ = content_reported_ = false;
+  content_path_m_ = 0.0;
+  content_last_pos_ = Eigen::Vector3d::Zero();
+  last_scan_pts_ = last_scan_inmap_z_ = 0;
+  cloud_sub_->registerCallback(&MapROS::cloudRawCallback, this);
+  pose_sub_->registerCallback(&MapROS::poseRawCallback, this);
+  health_pub_ = node_.advertise<std_msgs::String>("/sdf_map/health", 10);
+  health_timer_ =
+      node_.createTimer(ros::Duration(health_interval_), &MapROS::healthCallback, this);
+
   map_start_time_ = ros::Time::now();
+  h_last_tick_ = map_start_time_;
+}
+
+double MapROS::mapUpdateAge() const {
+  const ros::Time ref = last_update_time_.isZero() ? map_start_time_ : last_update_time_;
+  const ros::Time now = ros::Time::now();
+  return now < ref ? 0.0 : (now - ref).toSec();
+}
+
+bool MapROS::mapFrozen() const {
+  return mapUpdateAge() > freeze_timeout_;
+}
+
+// Seconds since the box content (free/occ/unknown counts of the coverage sweep) last changed;
+// -1 before the first sweep.
+double MapROS::contentAge() const {
+  if (!content_init_) return -1.0;
+  const ros::Time now = ros::Time::now();
+  return now < content_change_time_ ? 0.0 : (now - content_change_time_).toSec();
+}
+
+// A real 10 Hz lidar with range noise never leaves the content identical for 30 s while the
+// vehicle travels 3 m (0 identical 2 s steps while moving in the 8460fa15 runs without a freeze;
+// see NOTES.md). Independent of integration: a cloud can be integrated and change nothing.
+bool MapROS::contentFrozen() const {
+  if (content_freeze_s_ <= 0.0 || content_moved_m_ <= 0.0 || !content_init_) return false;
+  return contentAge() >= content_freeze_s_ && content_path_m_ >= content_moved_m_;
 }
 
 // Sweep the map box once and report how much of the arena has actually been seen.
@@ -121,8 +190,11 @@ void MapROS::coverageCallback(const ros::TimerEvent& e) {
   int free_n = 0, occ_n = 0, unk_n = 0;
   // The unknown cloud is assembled from this same sweep rather than from a second pass: the
   // loop already visits every voxel in the box and already asks getOccupancy for each, so the
-  // only added cost is the push_back for cells that are unknown. roscpp skips serialisation
-  // entirely when nothing is subscribed, so leaving this on costs nothing when unused.
+  // only added cost is the push_back for cells that are unknown. roscpp only skips the final
+  // serialisation when nothing is subscribed, not this assembly (up to ~0.8 M points early in a
+  // run), so 2026-11-02 it is also gated on a subscriber being present. Nothing onboard
+  // subscribes to /sdf_map/unknown (RViz and rosbag record do, and count as subscribers).
+  const bool build_unknown = publish_unknown_ && unknown_pub_.getNumSubscribers() > 0;
   pcl::PointCloud<pcl::PointXYZ> unknown_cloud;
   pcl::PointXYZ upt;
   for (int x = imin(0); x < imax(0); ++x)
@@ -132,7 +204,7 @@ void MapROS::coverageCallback(const ros::TimerEvent& e) {
         const int s = map_->getOccupancy(idx);
         if (s == SDFMap::UNKNOWN) {
           ++unk_n;
-          if (publish_unknown_) {
+          if (build_unknown) {
             Eigen::Vector3d pos;
             map_->indexToPos(idx, pos);
             upt.x = pos(0);
@@ -146,7 +218,7 @@ void MapROS::coverageCallback(const ros::TimerEvent& e) {
           ++free_n;
       }
 
-  if (publish_unknown_) {
+  if (build_unknown) {
     unknown_cloud.width = unknown_cloud.points.size();
     unknown_cloud.height = 1;
     unknown_cloud.is_dense = true;
@@ -154,6 +226,18 @@ void MapROS::coverageCallback(const ros::TimerEvent& e) {
     sensor_msgs::PointCloud2 unknown_msg;
     pcl::toROSMsg(unknown_cloud, unknown_msg);
     unknown_pub_.publish(unknown_msg);
+  }
+
+  // Content signature for contentFrozen(): any change of any count restarts the clock and the
+  // path length.
+  if (!content_init_ || free_n != content_sig_[0] || occ_n != content_sig_[1] ||
+      unk_n != content_sig_[2]) {
+    content_sig_[0] = free_n;
+    content_sig_[1] = occ_n;
+    content_sig_[2] = unk_n;
+    content_change_time_ = ros::Time::now();
+    content_path_m_ = 0.0;
+    content_init_ = true;
   }
 
   const int layers = std::max(1, imax(2) - imin(2));
@@ -225,8 +309,13 @@ void MapROS::coverageCallback(const ros::TimerEvent& e) {
 }
 
 void MapROS::visCallback(const ros::TimerEvent& e) {
-  publishMapLocal();
-  if (show_all_map_) {
+  // 2026-11-02: both clouds are visualisation only. publishMapLocal sweeps the local box in xy
+  // times every z layer at 20 Hz and nothing onboard subscribes to occupancy_local (RViz, rosbag
+  // record and plan_manage/test/process_msg do). occupancy_all does have onboard consumers
+  // (coverage_reporter.py, lidar/map_2d_slicer.py) so it keeps its rate, but only builds when one
+  // is connected. getNumSubscribers() is a cheap counter read.
+  if (map_local_pub_.getNumSubscribers() > 0) publishMapLocal();
+  if (show_all_map_ && map_all_pub_.getNumSubscribers() > 0) {
     // Limit the frequency of all map
     static double tpass = 0.0;
     tpass += (e.current_real - e.last_real).toSec();
@@ -243,6 +332,28 @@ void MapROS::visCallback(const ros::TimerEvent& e) {
 }
 
 void MapROS::updateESDFCallback(const ros::TimerEvent& /*event*/) {
+  if (inflate_esdf_period_ > 0.0) {
+    // Decimated mode: scans only raycast (occupancy_buffer_) and widen local_bound_*; the
+    // derived inflate buffer and ESDF are rebuilt here, over the merged bounds, once per period.
+    // Half a timer tick of slack so the 20 Hz tick grid does not round 3 Hz down to 2.9 Hz.
+    // Running it from the timer also flushes the last scans of a burst, which a per-scan gate
+    // would leave pending until the next scan.
+    if (!local_updated_) return;
+    auto now = ros::Time::now();
+    // Time went backwards (bag loop, simulator reset): restart the gate instead of waiting.
+    if (now < last_inflate_time_) last_inflate_time_ = ros::Time(0);
+    if ((now - last_inflate_time_).toSec() < inflate_esdf_period_ - 0.025) return;
+    map_->clearAndInflateLocalMap();
+    map_->updateESDF3d();
+    local_updated_ = false;
+    esdf_need_update_ = false;
+    map_->md_->bound_pending_ = false;
+    last_inflate_time_ = now;
+    if (show_esdf_time_) {
+      ROS_WARN("Inflate+ESDF (decimated) t: %lf", (ros::Time::now() - now).toSec());
+    }
+    return;
+  }
   if (!esdf_need_update_) return;
   auto t1 = ros::Time::now();
 
@@ -263,8 +374,12 @@ void MapROS::depthPoseCallback(const sensor_msgs::ImageConstPtr& img,
   camera_pos_(0) = pose->pose.position.x;
   camera_pos_(1) = pose->pose.position.y;
   camera_pos_(2) = pose->pose.position.z;
-  if (!map_->isInMap(camera_pos_))  // exceed mapped region
+  if (!map_->isInMap(camera_pos_)) {  // exceed mapped region
+    ++n_depth_out_of_map_;
+    ROS_WARN_THROTTLE(1.0, "[map_ros] depth scan skipped: pose (%.2f %.2f %.2f) outside map.",
+                      camera_pos_(0), camera_pos_(1), camera_pos_(2));
     return;
+  }
 
   camera_q_ = Eigen::Quaterniond(pose->pose.orientation.w, pose->pose.orientation.x,
                                  pose->pose.orientation.y, pose->pose.orientation.z);
@@ -278,7 +393,7 @@ void MapROS::depthPoseCallback(const sensor_msgs::ImageConstPtr& img,
   // generate point cloud, update map
   proessDepthImage();
   map_->inputPointCloud(point_cloud_, proj_points_cnt, camera_pos_);
-  if (local_updated_) {
+  if (local_updated_ && inflate_esdf_period_ <= 0.0) {
     map_->clearAndInflateLocalMap();
     esdf_need_update_ = true;
     local_updated_ = false;
@@ -295,22 +410,265 @@ void MapROS::depthPoseCallback(const sensor_msgs::ImageConstPtr& img,
 
 void MapROS::cloudPoseCallback(const sensor_msgs::PointCloud2ConstPtr& msg,
                                const geometry_msgs::PoseStampedConstPtr& pose) {
-  camera_pos_(0) = pose->pose.position.x;
-  camera_pos_(1) = pose->pose.position.y;
-  camera_pos_(2) = pose->pose.position.z;
-  camera_q_ = Eigen::Quaterniond(pose->pose.orientation.w, pose->pose.orientation.x,
-                                 pose->pose.orientation.y, pose->pose.orientation.z);
+  const ros::Time now = ros::Time::now();
+  ++n_synced_;
+  last_synced_ = now;
+  last_gap_ = (msg->header.stamp - pose->header.stamp).toSec();
+  max_abs_gap_interval_ = std::max(max_abs_gap_interval_, std::fabs(last_gap_));
+  pruneFallbackStamps(msg->header.stamp);
+  if (std::find(fallback_stamps_.begin(), fallback_stamps_.end(), msg->header.stamp) !=
+      fallback_stamps_.end()) {
+    ++n_ret_dup_after_fallback_;
+    ROS_WARN_THROTTLE(1.0, "[map_ros] synced scan skipped: stamp %.3f already integrated by the "
+                           "sync fallback.", msg->header.stamp.toSec());
+    return;
+  }
+  integrateCloud(msg, *pose, false);
+}
+
+namespace {
+const double kFallbackStampKeepS = 15.0;  // > sync queue (100) at 10 Hz
+const size_t kFallbackStampMax = 200;
+}  // namespace
+
+void MapROS::pruneFallbackStamps(const ros::Time& cloud_stamp) {
+  if (fallback_stamps_.empty()) return;
+  const ros::Time now = ros::Time::now();
+  // Stamp or clock reset (sim restart, bag loop): stamps from before it mean nothing now, and a
+  // stale entry must never block a new cloud.
+  if ((!last_fallback_time_.isZero() && now < last_fallback_time_) ||
+      cloud_stamp + ros::Duration(kFallbackStampKeepS) < fallback_stamps_.back()) {
+    ROS_WARN("[map_ros] stamp reset detected: clearing %zu fallback stamps.",
+             fallback_stamps_.size());
+    fallback_stamps_.clear();
+    last_fallback_time_ = ros::Time();
+    return;
+  }
+  while (!fallback_stamps_.empty() &&
+         (fallback_stamps_.size() > kFallbackStampMax ||
+          fallback_stamps_.front() + ros::Duration(kFallbackStampKeepS) < cloud_stamp))
+    fallback_stamps_.pop_front();
+}
+
+// WS-1 2026-11-20. Counts every cloud that reaches this node, and if the synchronizer has not
+// produced a pair for sync_fallback_s while clouds keep arriving, pairs this cloud with the
+// buffered pose nearest in stamp. /cloud_registered is already in the world frame, so the pose
+// only supplies the ray origin and the in-map check; fallback_max_gap bounds that origin error
+// (0.10 s at 0.6 m/s = 0.06 m; 0.25 s / 0.15 m could clear wall cells at grazing angles) so a
+// stale pose cannot carve free space through walls.
+void MapROS::cloudRawCallback(const sensor_msgs::PointCloud2ConstPtr& msg) {
+  const ros::Time now = ros::Time::now();
+  ++n_cloud_rx_;
+  last_cloud_rx_ = now;
+  pruneFallbackStamps(msg->header.stamp);
+  if (sync_fallback_s_ <= 0.0) return;
+  const ros::Time ref = last_synced_.isZero() ? map_start_time_ : last_synced_;
+  if (now < ref || (now - ref).toSec() < sync_fallback_s_) return;
+  if (pose_buf_.empty()) {
+    ++n_ret_fallback_no_pose_;
+    ROS_WARN_THROTTLE(1.0, "[map_ros] sync silent %.1f s and no pose buffered: scan dropped.",
+                      (now - ref).toSec());
+    return;
+  }
+  geometry_msgs::PoseStampedConstPtr best;
+  double best_gap = 1e9;
+  for (const auto& p : pose_buf_) {
+    const double g = (msg->header.stamp - p->header.stamp).toSec();
+    if (std::fabs(g) < std::fabs(best_gap)) {
+      best_gap = g;
+      best = p;
+    }
+  }
+  last_gap_ = best_gap;
+  max_abs_gap_interval_ = std::max(max_abs_gap_interval_, std::fabs(best_gap));
+  if (std::fabs(best_gap) > fallback_max_gap_) {
+    ++n_ret_fallback_gap_;
+    ROS_WARN_THROTTLE(1.0, "[map_ros] sync silent %.1f s; fallback refused: nearest pose is "
+                           "%.3f s from the scan (max %.2f s).",
+                      (now - ref).toSec(), best_gap, fallback_max_gap_);
+    return;
+  }
+  ++n_fallback_;
+  ROS_WARN_THROTTLE(1.0, "[map_ros] sync silent %.1f s: integrating scan with nearest pose "
+                         "(gap %.3f s), fallback #%ld.", (now - ref).toSec(), best_gap, n_fallback_);
+  if (integrateCloud(msg, *best, true)) {
+    fallback_stamps_.push_back(msg->header.stamp);
+    last_fallback_time_ = now;
+    pruneFallbackStamps(msg->header.stamp);
+  }
+}
+
+void MapROS::poseRawCallback(const geometry_msgs::PoseStampedConstPtr& pose) {
+  ++n_pose_rx_;
+  last_pose_rx_ = ros::Time::now();
+  last_pose_pos_ = Eigen::Vector3d(pose->pose.position.x, pose->pose.position.y,
+                                   pose->pose.position.z);
+  have_pose_ = true;
+  // Path since the last content change (contentFrozen). A step over 2 m in one 10 Hz sample is
+  // a pose jump, not travel.
+  if (last_pose_pos_.allFinite()) {
+    if (content_have_pos_) {
+      const double step = (last_pose_pos_ - content_last_pos_).norm();
+      if (step < 2.0) content_path_m_ += step;
+    }
+    content_last_pos_ = last_pose_pos_;
+    content_have_pos_ = true;
+  }
+  pose_buf_.push_back(pose);
+  // ~5 s at the 10 Hz relay rate; also drop anything older than 5 s by stamp.
+  while (pose_buf_.size() > 50 ||
+         (!pose_buf_.empty() &&
+          (pose->header.stamp - pose_buf_.front()->header.stamp).toSec() > 5.0))
+    pose_buf_.pop_front();
+}
+
+bool MapROS::integrateCloud(const sensor_msgs::PointCloud2ConstPtr& msg,
+                            const geometry_msgs::PoseStamped& pose, bool fallback) {
+  camera_pos_(0) = pose.pose.position.x;
+  camera_pos_(1) = pose.pose.position.y;
+  camera_pos_(2) = pose.pose.position.z;
+  camera_q_ = Eigen::Quaterniond(pose.pose.orientation.w, pose.pose.orientation.x,
+                                 pose.pose.orientation.y, pose.pose.orientation.z);
+  // Same guard as depthPoseCallback: rays cast from a sensor outside the map index past it.
+  // Since 2026-10-29 the map starts at z 0.3, so this skips the pad and the first of the climb.
+  // isInMap() is false for a NaN position too (explicit check: NaN compares false both ways).
+  if (!camera_pos_.allFinite() || !map_->isInMap(camera_pos_)) {
+    ++n_ret_out_of_map_;
+    last_out_of_map_pos_ = camera_pos_;
+    ROS_WARN_THROTTLE(1.0, "[map_ros] scan skipped (%s): pose (%.2f %.2f %.2f) outside map.",
+                      fallback ? "fallback" : "synced", camera_pos_(0), camera_pos_(1),
+                      camera_pos_(2));
+    return false;
+  }
   pcl::PointCloud<pcl::PointXYZ> cloud;
   pcl::fromROSMsg(*msg, cloud);
   int num = cloud.points.size();
+  if (num == 0) {
+    // SDFMap::inputPointCloud returns on an empty cloud without touching the map.
+    ++n_ret_empty_cloud_;
+    ROS_WARN_THROTTLE(1.0, "[map_ros] scan skipped (%s): empty cloud (stamp %.3f).",
+                      fallback ? "fallback" : "synced", msg->header.stamp.toSec());
+    return false;
+  }
 
+  // Diagnostic: how much of this cloud lies inside the map's z range at all.
+  {
+    const double zlo = map_->mp_->map_min_boundary_(2), zhi = map_->mp_->map_max_boundary_(2);
+    long in_z = 0;
+    for (const auto& p : cloud.points)
+      if (p.z > zlo && p.z < zhi) ++in_z;
+    last_scan_pts_ = num;
+    last_scan_inmap_z_ = in_z;
+  }
   map_->inputPointCloud(cloud, num, camera_pos_);
+  ++n_integrated_;
+  last_update_time_ = ros::Time::now();
+  pos_at_last_update_ = camera_pos_;
 
-  if (local_updated_) {
+  // With inflate_esdf_period_ > 0 the update is left pending (local_updated_ stays set and the
+  // bounds keep merging) for updateESDFCallback to run at the decimated rate.
+  if (local_updated_ && inflate_esdf_period_ <= 0.0) {
     map_->clearAndInflateLocalMap();
     esdf_need_update_ = true;
     local_updated_ = false;
   }
+  return true;
+}
+
+// WS-1 2026-11-20: one JSON line per health_interval on /sdf_map/health, plus a 1 Hz log line.
+void MapROS::healthCallback(const ros::TimerEvent& /*event*/) {
+  const ros::Time now = ros::Time::now();
+  double dt = (now - h_last_tick_).toSec();
+  if (dt <= 1e-3) dt = health_interval_;
+  auto age = [&](const ros::Time& t) { return t.isZero() || now < t ? -1.0 : (now - t).toSec(); };
+  const double update_age = mapUpdateAge();
+  const bool frozen = mapFrozen();
+  const double moved = have_pose_ ? (last_pose_pos_ - pos_at_last_update_).norm() : 0.0;
+  // The fault needs an update to compare against: before the first scan the vehicle is on the
+  // pad (below the map floor), which is not a freeze.
+  const bool fault = frozen && !last_update_time_.isZero() && update_age >= fault_frozen_s_ &&
+      moved > fault_moved_m_;
+
+  if (frozen && !frozen_reported_) {
+    ROS_WARN("[map_ros] MAP FROZEN: no scan integrated for %.1f s (cloud age %.2f s, pose age "
+             "%.2f s, sync age %.2f s, out_of_map %ld, fallback_gap %ld).",
+             update_age, age(last_cloud_rx_), age(last_pose_rx_), age(last_synced_),
+             n_ret_out_of_map_, n_ret_fallback_gap_);
+    frozen_reported_ = true;
+  } else if (!frozen && frozen_reported_) {
+    ROS_WARN("[map_ros] map updating again.");
+    frozen_reported_ = false;
+  }
+  if (fault && !fault_active_)
+    ROS_ERROR("[map_ros] FAULT map_frozen: map frozen %.1f s while the pose moved %.2f m.",
+              update_age, moved);
+  fault_active_ = fault;
+
+  const double content_age = contentAge();
+  const bool content_frozen = contentFrozen();
+  const double inmap_z_frac =
+      last_scan_pts_ > 0 ? double(last_scan_inmap_z_) / double(last_scan_pts_) : -1.0;
+  if (content_frozen && !content_reported_) {
+    ROS_ERROR("[map_ros] FAULT map_content_frozen: box content unchanged for %.1f s while the "
+              "pose travelled %.1f m, although scans integrate at the normal rate (last cloud: "
+              "%ld points, %.0f%% inside the map z range).",
+              content_age, content_path_m_, last_scan_pts_, 100.0 * inmap_z_frac);
+    content_reported_ = true;
+  } else if (!content_frozen && content_reported_) {
+    ROS_WARN("[map_ros] map content changing again.");
+    content_reported_ = false;
+  }
+  const char* fault_str = fault ? "map_frozen" : (content_frozen ? "map_content_frozen" : "");
+
+  const double cloud_hz = (n_cloud_rx_ - h_cloud_rx_) / dt;
+  const double pose_hz = (n_pose_rx_ - h_pose_rx_) / dt;
+  const double sync_hz = (n_synced_ - h_synced_) / dt;
+  const double upd_hz = (n_integrated_ - h_integrated_) / dt;
+  const double fb_hz = (n_fallback_ - h_fallback_) / dt;
+
+  char buf[1800];
+  snprintf(buf, sizeof(buf),
+           "{\"t\":%.3f,\"cloud_rx\":%ld,\"pose_rx\":%ld,\"synced\":%ld,\"fallback\":%ld,"
+           "\"integrated\":%ld,\"cloud_hz\":%.2f,\"pose_hz\":%.2f,\"sync_hz\":%.2f,"
+           "\"fallback_hz\":%.2f,\"update_hz\":%.2f,\"ret_out_of_map\":%ld,"
+           "\"ret_empty_cloud\":%ld,\"ret_fallback_gap\":%ld,\"ret_fallback_no_pose\":%ld,"
+           "\"ret_dup_after_fallback\":%ld,\"depth_out_of_map\":%ld,\"gap_last_s\":%.4f,"
+           "\"gap_max_abs_s\":%.4f,\"cloud_age_s\":%.3f,\"pose_age_s\":%.3f,\"sync_age_s\":%.3f,"
+           "\"update_age_s\":%.3f,\"frozen\":%s,\"moved_since_update_m\":%.3f,"
+           "\"pose\":[%.3f,%.3f,%.3f],\"last_out_of_map_pose\":[%.3f,%.3f,%.3f],"
+           "\"content_age_s\":%.3f,\"content_moved_m\":%.3f,\"content_frozen\":%s,"
+           "\"scan_pts\":%ld,\"scan_inmap_z_frac\":%.3f,"
+           "\"fault\":\"%s\"}",
+           now.toSec(), n_cloud_rx_, n_pose_rx_, n_synced_, n_fallback_, n_integrated_, cloud_hz,
+           pose_hz, sync_hz, fb_hz, upd_hz, n_ret_out_of_map_, n_ret_empty_cloud_,
+           n_ret_fallback_gap_, n_ret_fallback_no_pose_, n_ret_dup_after_fallback_,
+           n_depth_out_of_map_, last_gap_, max_abs_gap_interval_, age(last_cloud_rx_),
+           age(last_pose_rx_), age(last_synced_), update_age, frozen ? "true" : "false", moved,
+           last_pose_pos_(0), last_pose_pos_(1), last_pose_pos_(2), last_out_of_map_pos_(0),
+           last_out_of_map_pos_(1), last_out_of_map_pos_(2), content_age, content_path_m_,
+           content_frozen ? "true" : "false", last_scan_pts_, inmap_z_frac, fault_str);
+  std_msgs::String h;
+  h.data = buf;
+  health_pub_.publish(h);
+
+  ROS_INFO_THROTTLE(1.0, "[map_health] cloud %.1f Hz pose %.1f Hz sync %.1f Hz fb %.1f Hz upd %.1f Hz"
+                         " | gap %.3f (max %.3f) s | age cloud %.2f pose %.2f sync %.2f upd %.2f s"
+                         " | ret oom %ld empty %ld fbgap %ld | content %.0f s %.1f m inz %.2f"
+                         " | %s%s%s",
+                    cloud_hz, pose_hz, sync_hz, fb_hz, upd_hz, last_gap_, max_abs_gap_interval_,
+                    age(last_cloud_rx_), age(last_pose_rx_), age(last_synced_), update_age,
+                    n_ret_out_of_map_, n_ret_empty_cloud_, n_ret_fallback_gap_, content_age,
+                    content_path_m_, inmap_z_frac, frozen ? "FROZEN" : "ok",
+                    fault ? " FAULT map_frozen" : "",
+                    content_frozen ? " FAULT map_content_frozen" : "");
+
+  h_cloud_rx_ = n_cloud_rx_;
+  h_pose_rx_ = n_pose_rx_;
+  h_synced_ = n_synced_;
+  h_integrated_ = n_integrated_;
+  h_fallback_ = n_fallback_;
+  h_last_tick_ = now;
+  max_abs_gap_interval_ = 0.0;
 }
 
 void MapROS::proessDepthImage() {
@@ -379,21 +737,9 @@ void MapROS::publishMapAll() {
   pcl::toROSMsg(cloud1, cloud_msg);
   map_all_pub_.publish(cloud_msg);
 
-  // Output time and known volumn
-  double time_now = (ros::Time::now() - map_start_time_).toSec();
-  double known_volumn = 0;
-
-  for (int x = map_->mp_->box_min_(0) /* + 1 */; x < map_->mp_->box_max_(0); ++x)
-    for (int y = map_->mp_->box_min_(1) /* + 1 */; y < map_->mp_->box_max_(1); ++y)
-      for (int z = map_->mp_->box_min_(2) /* + 1 */; z < map_->mp_->box_max_(2); ++z) {
-        if (map_->md_->occupancy_buffer_[map_->toAddress(x, y, z)] > map_->mp_->clamp_min_log_ - 1e-3)
-          known_volumn += 0.1 * 0.1 * 0.1;
-      }
-
-  ofstream file("/home/boboyu/workspaces/plan_ws/src/fast_planner/exploration_manager/resource/"
-                "curve1.txt",
-                ios::app);
-  file << "time:" << time_now << ",vol:" << known_volumn << std::endl;
+  // 2026-11-02: removed the second box sweep (known_volumn) and the per-call ofstream append to
+  // /home/boboyu/.../curve1.txt (upstream author's path, does not exist here): the sweep fed
+  // only that file, and nothing reads it.
 }
 
 void MapROS::publishMapLocal() {
@@ -442,16 +788,13 @@ void MapROS::publishMapLocal() {
   cloud.height = 1;
   cloud.is_dense = true;
   cloud.header.frame_id = frame_id_;
-  cloud2.width = cloud2.points.size();
-  cloud2.height = 1;
-  cloud2.is_dense = true;
-  cloud2.header.frame_id = frame_id_;
   sensor_msgs::PointCloud2 cloud_msg;
 
   pcl::toROSMsg(cloud, cloud_msg);
   map_local_pub_.publish(cloud_msg);
-  pcl::toROSMsg(cloud2, cloud_msg);
-  map_local_inflate_pub_.publish(cloud_msg);
+  // 2026-11-02: occupancy_local_inflate used to be published here as an always-empty cloud (the
+  // inflated-cell branch above is commented out). Keep the advertisement so RViz configs still
+  // resolve the topic, but stop serialising and sending an empty message every tick.
 }
 
 void MapROS::publishUnknown() {

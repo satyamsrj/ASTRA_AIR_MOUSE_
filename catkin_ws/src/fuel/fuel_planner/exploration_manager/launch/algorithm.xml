@@ -24,13 +24,16 @@
   <arg name="max_acc"/>
 
   <!-- main node -->
-  <node pkg="exploration_manager" name="exploration_node" type="exploration_node" output="screen">
+  <!-- respawn: the mission tree recovers a dead planner (hold, restart, spin, re-trigger);
+       see PLANNING_DOCS/archive/fuel_failure_recovery_options_2026-10-16.md. -->
+  <node pkg="exploration_manager" name="exploration_node" type="exploration_node" output="screen"
+        respawn="true" respawn_delay="2">
     <remap from ="/odom_world" to="$(arg odometry_topic)"/>
     <remap from ="/map_ros/pose"   to = "$(arg sensor_pose_topic)"/> 
     <remap from ="/map_ros/depth" to = "$(arg depth_topic)"/>
     <remap from ="/map_ros/cloud" to="$(arg cloud_topic)"/>
 
-    <param name="sdf_map/resolution"      value="0.1" /> 
+    <param name="sdf_map/resolution"      value="0.05" /> 
     <param name="sdf_map/map_size_x"   value="$(arg map_size_x_)" /> 
     <param name="sdf_map/map_size_y"   value="$(arg map_size_y_)" /> 
     <param name="sdf_map/map_size_z"   value="$(arg map_size_z_)" /> 
@@ -57,7 +60,13 @@
     <param name="sdf_map/obstacles_inflation"     value="0.4" />
     <param name="sdf_map/local_bound_inflate"    value="0.5"/>
     <param name="sdf_map/local_map_margin" value="50"/>
-    <param name="sdf_map/ground_height"        value="-1.0"/>
+    <!-- 2026-10-29: -1.0 -> 0.3 (camera_init). With the 0.05 m map the planner thread spent
+         1-9 s between publishing a trajectory and flying it (was <= 0.4 s at 0.1 m), so stale
+         trajectories made traj_server jump to their end points (20261029_120516, _122230).
+         The map now spans z 0.3..2.3 (map_size_z 2.0 in nidar_fuel_upstream.launch): the 0.5 m
+         planning slab +/- the 0.40 m inflation and the LiDAR all fit, at half the voxels. Floor
+         returns below it are clipped to the map bottom and still clear the rays as free. -->
+    <param name="sdf_map/ground_height"        value="0.3"/>
     <param name="sdf_map/default_dist"        value="0.0"/>
     
     <param name="sdf_map/p_hit"  value="0.65"/>
@@ -70,6 +79,13 @@
     <param name="sdf_map/virtual_ceil_height"   value="1.9"/>
     <param name="sdf_map/optimistic" value="false" type="bool"/>
     <param name="sdf_map/signed_dist" value="false" type="bool"/>
+    <!-- 2026-11-02 (B11): rate in Hz at which the inflated map and the ESDF are rebuilt. 0 = original
+         behaviour (inflate on every LiDAR scan, ESDF from the 20 Hz timer). >0 keeps raycasting
+         and occupancy integration on every scan but runs clearAndInflateLocalMap + ESDF at this
+         rate over the UNION of the local bounds of the scans since the last update. Newest
+         obstacles then reach the planner up to 1/rate s late (3 Hz: ~0.33 s, 0.2 m at 0.6 m/s
+         against the 0.4 m inflation). Default OFF until validated in flight/replay. -->
+    <param name="sdf_map/inflate_esdf_rate_hz" value="0" type="double"/>
     <param name="sdf_map/box_min_x" value="$(arg box_min_x)" type="double"/>
     <param name="sdf_map/box_min_y" value="$(arg box_min_y)" type="double"/>
     <param name="sdf_map/box_min_z" value="$(arg box_min_z)" type="double"/>
@@ -95,7 +111,7 @@
          These MUST live here, not on traj_server: MapROS is owned by exploration_node, and a
          param set on the wrong node is silently ignored (measured: the report fell back to the
          191.8 m2 bounding box instead of the 158.0 m2 arena). -->
-    <param name="map_ros/arena_area_m2" value="158.0" type="double"/>
+    <param name="map_ros/arena_area_m2" value="211.9" type="double"/>
     <!-- Publish the box's UNKNOWN voxels on /sdf_map/unknown, assembled inside the coverage
          sweep that already classifies them. Upstream leaves publishUnknown() commented out, so
          without this the topic is advertised but silent and nothing downstream can distinguish
@@ -112,7 +128,11 @@
     <param name="map_ros/frame_id"      value="world"/>
 
     <!-- Fsm -->
-    <param name="fsm/thresh_replan1" value="0.5" type="double"/>
+    <!-- 2026-11-17 smooth A: thresh_replan1 0.5 -> 0.8. The replan needs replan_time (0.2 s)
+         plus FSM queueing and planning (~0.17 s median, longer tails) before the new
+         trajectory starts; at 0.5 s the old one often ran out first and traj_server zeroed
+         v and a mid-flight (PLANNING_DOCS/jerky_motion_diagnosis_2026-11-17.md cause 1). -->
+    <param name="fsm/thresh_replan1" value="0.8" type="double"/>
     <param name="fsm/thresh_replan2" value="0.5" type="double"/>
     <param name="fsm/thresh_replan3" value="1.5" type="double"/>
 
@@ -120,13 +140,22 @@
     <!-- <param name="fsm/thresh_replan2" value="100.0" type="double"/> -->
     <!-- <param name="fsm/thresh_replan3" value="0.1" type="double"/> -->
     <param name="fsm/replan_time" value="0.200" type="double"/>
+    <!-- 2026-11-17 smooth A: skip "cluster covered" / "periodic" replans that would re-pick
+         the same target (134 of 209 did on 2026-11-16, diagnosis cause 5) while the current
+         trajectory has > skip_min_time_left s left and is < skip_max_age s old. A covered
+         frontier with a viewpoint within skip_target_tol m of the target always replans; the
+         collision and "traj fully executed" replans are never skipped. false = upstream. -->
+    <param name="fsm/skip_redundant_replan" value="true" type="bool"/>
+    <param name="fsm/skip_min_time_left" value="1.0" type="double"/>
+    <param name="fsm/skip_max_age" value="3.0" type="double"/>
+    <param name="fsm/skip_target_tol" value="1.0" type="double"/>
 
     <!-- FINISH-state recovery. Upstream FUEL treats FINISH as terminal, so one NO_FRONTIER
          result ends the mission permanently. That is fatal here: the mission triggers the
          planner the instant the vehicle crosses the arena threshold, when the interior is
          still unmapped, so the first plan reliably finds nothing. These bound how many times
          planning is re-attempted before exploration is accepted as genuinely complete.
-         GENERATED from nidar/planner by nidar_mission/scripts/apply_mission_config.py. -->
+         GENERATED from nidar/planner by nidar_config/scripts/apply_mission_config.py. -->
     <param name="fsm/finish_recheck_interval" value="2.0" type="double"/>
     <param name="fsm/finish_recheck_max" value="15" type="int"/>
 
@@ -139,7 +168,12 @@
     <param name="exploration/top_view_num" value="15" type="int"/>
     <param name="exploration/vm" value="$(eval 1.0 * arg('max_vel'))" type="double"/>
     <param name="exploration/am" value="$(eval 1.0 * arg('max_acc'))" type="double"/>
-    <param name="exploration/yd" value="$(eval 60 * 3.1415926 / 180.0)" type="double"/>
+    <!-- 2026-11-22: 60 -> 45 deg/s. traj_server flies yaw at most 0.8 rad/s (45.8 deg/s) and the
+         guard 0.5 rad/s near walls, but the yaw time lower bound (time_lb) and the tour costs were
+         computed at 60 deg/s, so on a large heading change the position trajectory ended while the
+         nose was still turning: the vehicle flew sideways/backwards into the LiDAR's rear blind
+         band (the 18/23 rear impacts). Plan with the rate that is actually flown. -->
+    <param name="exploration/yd" value="$(eval 45 * 3.1415926 / 180.0)" type="double"/>
     <param name="exploration/ydd" value="$(eval 90 * 3.1415926 / 180.0)" type="double"/>
     <param name="exploration/w_dir" value="1.5" type="double"/>
     <param name="exploration/tsp_dir" value="$(find lkh_tsp_solver)/resource" type="string"/>
@@ -176,6 +210,11 @@
          in the update box and changing) and the planner re-selects the same unreachable cluster
          under a new id. Bounded, so a route that genuinely opens later is not lost forever. -->
     <param name="frontier/retire_cooldown" value="60.0" type="double"/>
+    <!-- 2026-12-04 (batch 23 runs 1 and 10): radius (m, xy) around a trap the mission tree publishes
+         on /mission/trap_region (a narrow dead-end strip at the inflated-band edge, 2+ dwells of
+         60 s; run 20261204_123949 lost ~420 s). No viewpoint may stand inside it for the rest of
+         the run. Overridable via /nidar/exploration_stall/trap_radius_m. -->
+    <param name="frontier/trap_radius" value="1.2" type="double"/>
     <!-- End exploration yaw trajectories along the flight path instead of facing the
          frontier centroid. Valid ONLY while the sensor is omnidirectional (left/right_angle
          = PI); set false for a limited-FOV sensor, where heading decides what gets mapped. -->
@@ -183,7 +222,7 @@
     <!-- Yaw rate limit for the yaw B-spline. Was never set, so planner_manager defaulted it
          to -1 and generated yaw trajectories with NO rate limit: measured peak 111 deg/s
          against a 60 deg/s airframe limit. -->
-    <param name="manager/max_yawdot" value="$(eval 60 * 3.1415926 / 180.0)" type="double"/>;
+    <param name="manager/max_yawdot" value="$(eval 45 * 3.1415926 / 180.0)" type="double"/>;
     <param name="exploration/target_switch_margin" value="3.0" type="double"/>
     <param name="exploration/target_reached_dist" value="0.4" type="double"/>
     <param name="exploration/target_match_dist" value="3.5" type="double"/>
@@ -205,6 +244,29 @@
          every time a cluster is covered, and that happened 231 times in 407 s in that run
          (~once per 1.8 s while productive), so 25 s is nowhere near a healthy traverse. -->
     <param name="exploration/global_stale_seconds" value="25.0" type="double"/>
+    <!-- 2026-12-03 motion gate (batch 13 run 10, 76.2 %): the 25 s clock above retired a far target
+         while the vehicle was still flying to it. It now only counts time without progress:
+         moved less than global_stall_move_m from its reference AND closed less than
+         global_stall_closing_m on the same target. global_stall_max_seconds = hard cap without a
+         covered cluster (retires regardless of motion). global_stall_gate=false = old behaviour. -->
+    <param name="exploration/global_stall_gate" value="true" type="bool"/>
+    <param name="exploration/global_stall_move_m" value="0.5" type="double"/>
+    <param name="exploration/global_stall_closing_m" value="0.3" type="double"/>
+    <param name="exploration/global_stall_max_seconds" value="90.0" type="double"/>
+    <!-- Vehicle-stuck detection (2026-10-22, run 20261022_093342). A* failures that come from
+         the vehicle's own position (start inside the inflated band with no escape, or no path
+         even back to its own trail point stuck_probe_back metres behind) retire nothing; FUEL
+         publishes /exploration/stuck for the mission tree to back the vehicle out, and revives
+         clusters retired up to stuck_revive_lookback s before it got stuck. -->
+    <param name="exploration/trail_step" value="0.5" type="double"/>
+    <param name="exploration/stuck_probe_back" value="1.5" type="double"/>
+    <param name="exploration/stuck_probe_interval" value="2.0" type="double"/>
+    <param name="exploration/stuck_revive_lookback" value="30.0" type="double"/>
+    <!-- Trial run 20261022_174732: stuck cleared in the cycle it was set and probe failures never
+         came two in a row, so an 85 s trap retired frontiers. Hold stuck for stuck_min_hold s and
+         count probe failures (2 needed) over stuck_probe_window s. -->
+    <param name="exploration/stuck_min_hold" value="5.0" type="double"/>
+    <param name="exploration/stuck_probe_window" value="10.0" type="double"/>
 
     <!-- Information gain in the ATSP arrival cost. FUEL orders frontiers by travel cost alone
          (ViewNode::computeCost = max(path_len/v_max, yaw_diff/yaw_rate)), so a 17-cell cluster
@@ -221,9 +283,12 @@
          ROLLBACK: set gain_weight to 0.0. That returns the cost matrix element for element to
          what it was, and needs no rebuild. -->
     <param name="exploration/gain_weight" value="0.5" type="double"/>
-    <param name="exploration/gain_ref_cells" value="200.0" type="double"/>
+    <!-- 2026-10-29: gain_ref_cells and cluster_min are counts of RAW map cells. A frontier is a
+         curtain of cells, so its count scales with 1/resolution^2: both x4 for the 0.1 -> 0.05 m
+         map (mission_config planner.map_resolution), keeping the same physical sizes. -->
+    <param name="exploration/gain_ref_cells" value="800.0" type="double"/>
 
-    <param name="frontier/cluster_min" value="30" type="int"/>
+    <param name="frontier/cluster_min" value="120" type="int"/>
     <param name="frontier/cluster_size_xy" value="2.0" type="double"/>
     <param name="frontier/cluster_size_z" value="10.0" type="double"/>
     <param name="frontier/min_candidate_dist" value="0.5" type="double"/>
@@ -263,7 +328,9 @@
          ceiling so trajectory overshoot around the clamped viewpoint doesn't trigger rejects. -->
     <param name="frontier/min_candidate_z" value="1.19" type="double"/>
     <param name="frontier/max_candidate_z" value="1.29" type="double"/>
-    <param name="frontier/down_sample" value="3" type="int"/>;
+    <!-- 2026-10-29: 3 -> 6 with the 0.05 m map, so the filtered cells stay 0.3 m and
+         min_visib_num below keeps its meaning. -->
+    <param name="frontier/down_sample" value="6" type="int"/>;
     <!-- was 10. min_visib_num is compared against countVisibleCells(), which iterates
          frontier.filtered_cells_ - the cluster AFTER voxel-grid downsampling at
          resolution*down_sample = 0.1*3 = 0.3m (frontier_finder.cpp downsample()). A minimum-size
@@ -285,7 +352,12 @@
          the frontier failed min_view_finish_fraction, and FUEL re-targeted the same place - the
          repeated corridor re-scans (measured mean 2.24 visits/cell, worst cell 10). Set to the
          sensor's real half-FOV. -->
-    <param name="perception_utils/top_angle" value="0.261799" type="double"/>;
+    <param name="perception_utils/top_angle" value="0.1222" type="double"/>;
+    <!-- NIDAR: pitched LiDAR view model (perception_utils.cpp). GENERATED from
+         nidar.lidar_mid360 (mount_pitch_deg, el_min_deg, el_max_deg); all 0 = upright, symmetric top_angle. -->
+    <param name="perception_utils/lidar_pitch" value="0.349066" type="double"/>;
+    <param name="perception_utils/lidar_el_min" value="-0.122173" type="double"/>;
+    <param name="perception_utils/lidar_el_max" value="0.907571" type="double"/>;
     <param name="perception_utils/left_angle" value="3.14159" type="double"/>;
     <param name="perception_utils/right_angle" value="3.14159" type="double"/>;
     <!-- was 4.5 while sdf_map/max_ray_length integrates to 6.5, so the planner under-credited
@@ -319,6 +391,19 @@
     <param name="manager/use_optimization" value="true" type="bool"/>
     <param name="manager/use_active_perception" value="true" type="bool"/>
     <param name="manager/min_time" value="true" type="bool"/>
+    <!-- 2026-11-22: validate every optimised trajectory BEFORE it is published
+         (FastPlannerManager::validateLocalTraj). Rejects any trajectory that enters the
+         obstacles_inflation band outside an active escape zone, or that moves closer to a wall
+         while starting inside the band. The previous trajectory keeps flying; the FSM replans.
+         Watch the "[FSM] planned trajectory rejected" count in fuel.log during the batch. -->
+    <param name="manager/validate_traj" value="true" type="bool"/>
+    <param name="manager/validate_dt" value="0.02" type="double"/>
+    <param name="manager/validate_band_tol" value="0.03" type="double"/>
+    <!-- true also rejects trajectories through UNKNOWN cells: safer, but expect more replans
+         near frontiers. Try it in a sim batch before the final test. -->
+    <param name="manager/validate_reject_unknown" value="false" type="bool"/>
+    <!-- false: only log "[validate] trajectory over limits"; true: reject (uses accept_vel/acc). -->
+    <param name="manager/validate_enforce_feasibility" value="false" type="bool"/>
 
   <!-- kinodynamic path searching -->
     <param name="search/max_tau" value="0.8" type="double"/>
@@ -337,9 +422,26 @@
     <param name="search/optimistic" value="false" type="bool"/>
 
     <param name="astar/lambda_heu" value="10000.0" type="double"/>
-    <param name="astar/resolution_astar" value="0.2" type="double"/>
+    <!-- 2026-10-29: 0.2 -> 0.1. A 0.2 m step strides over the 0.15-0.35 m corridor the 0.40 m band
+         leaves in a 0.95-1.15 m doorway on the 0.05 m map, so A* found it only by grid luck. -->
+    <param name="astar/resolution_astar" value="0.1" type="double"/>
     <param name="astar/allocate_num" value="1000000" type="int"/>
     <param name="astar/max_search_time" value="0.001" type="double"/>
+    <!-- Escape zone (2026-10-22, run 20261022_093342). When the vehicle stands inside the
+         inflated band, A* may pass cells within escape_zone_radius whose clearance to the nearest
+         occupied voxel is at least what the vehicle already has (minus escape_margin), clamped
+         to [escape_min_clearance, escape_max_clearance]: never tighter than where it stands and
+         never more than 5 cm under obstacles_inflation. checkTrajCollision honours the same zone.
+         Falls back to the old nudge when that finds nothing. 0 radius disables it.
+         2026-11-12 (wall-strike fix P4, PLANNING_DOCS/wall_strike_fix_proposal_2026-11-12.md):
+         radius 1.0 -> 0.5, ttl 10 -> 3 and min clearance 0.30 -> 0.32 (= the guard's clearance
+         hard_m). A 1 m zone held for 10 s let the trajectory run ALONG the wall at 0.35 m (run
+         173044 strike); now it is exit-only, and never plans where the guard would push back. -->
+    <param name="astar/escape_zone_radius" value="0.5" type="double"/>
+    <param name="astar/escape_margin" value="0.0" type="double"/>
+    <param name="astar/escape_min_clearance" value="0.32" type="double"/>
+    <param name="astar/escape_max_clearance" value="0.35" type="double"/>
+    <param name="astar/escape_ttl" value="3.0" type="double"/>
 
   <!-- trajectory optimization -->
     <param name="optimization/ld_smooth" value="20.0" type="double"/>

@@ -1,0 +1,3 @@
+<launch>
+  <test test-name="test_astar_escape" pkg="path_searching" type="test_astar_escape" time-limit="60.0"/>
+</launch>

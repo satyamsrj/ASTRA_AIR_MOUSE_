@@ -125,6 +125,14 @@ struct PlanParameters {
 
   double clearance_;
   int dynamic_;
+
+  /* post-optimisation validation (validateLocalTraj) */
+  bool validate_traj_ = true;             // reject trajectories that enter the inflated band
+  double validate_dt_ = 0.02;             // sampling step [s]
+  double validate_band_tol_ = 0.03;       // allowed clearance loss while leaving the band [m]
+  bool validate_reject_unknown_ = false;  // also reject samples in UNKNOWN cells
+  bool validate_enforce_feasibility_ = false;  // reject if |v| or |a| exceed accept_vel/acc
+  double obstacles_inflation_ = 0.4;      // copy of sdf_map/obstacles_inflation
   /* processing time */
   double time_search_ = 0.0;
   double time_optimize_ = 0.0;

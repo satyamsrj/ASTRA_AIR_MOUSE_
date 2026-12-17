@@ -11,6 +11,7 @@
 #include <plan_env/sdf_map.h>
 #include <plan_env/edt_environment.h>
 #include <active_perception/frontier_finder.h>
+#include <std_msgs/Bool.h>
 #include <plan_manage/planner_manager.h>
 
 #include <exploration_manager/expl_data.h>
@@ -59,7 +60,36 @@ void FastExplorationManager::initialize(ros::NodeHandle& nh) {
   nh.param("exploration/target_stale_seconds", ep_->target_stale_seconds_, 20.0);
   nh.param("exploration/target_progress_eps", ep_->target_progress_eps_, 0.15);
   nh.param("exploration/global_stale_seconds", ep_->global_stale_seconds_, 40.0);
+  // 2026-12-03 motion gate on the global stall clock (see the progress watchdog below).
+  // Defaults keep the gate ON; global_stall_gate=false is the old behaviour.
+  nh.param("exploration/global_stall_gate", ep_->global_stall_gate_, true);
+  nh.param("exploration/global_stall_move_m", ep_->global_stall_move_m_, 0.5);
+  nh.param("exploration/global_stall_closing_m", ep_->global_stall_closing_m_, 0.3);
+  nh.param("exploration/global_stall_max_seconds", ep_->global_stall_max_seconds_, 90.0);
+  // 2026-11-29 (mission_config.yaml nidar.exploration_stall): consecutive kino failures on one
+  // target before it is retired as a HARD failure; fewer on the map edge.
+  ep_->kino_fail_limit_ = 4;
+  ep_->kino_fail_edge_limit_ = 2;
+  ep_->kino_edge_margin_ = 1.0;
+  ros::param::get("/nidar/exploration_stall/kino_fail_limit", ep_->kino_fail_limit_);
+  ros::param::get("/nidar/exploration_stall/kino_fail_edge_limit", ep_->kino_fail_edge_limit_);
+  ros::param::get("/nidar/exploration_stall/kino_edge_margin_m", ep_->kino_edge_margin_);
+  ep_->kino_fail_limit_ = std::max(1, ep_->kino_fail_limit_);
+  ep_->kino_fail_edge_limit_ = std::max(1, std::min(ep_->kino_fail_edge_limit_, ep_->kino_fail_limit_));
+  nh.param("exploration/trail_step", ep_->trail_step_, 0.5);
+  nh.param("exploration/stuck_probe_back", ep_->stuck_probe_back_, 1.5);
+  nh.param("exploration/stuck_probe_interval", ep_->stuck_probe_interval_, 2.0);
+  nh.param("exploration/stuck_revive_lookback", ep_->stuck_revive_lookback_, 30.0);
+  nh.param("exploration/stuck_min_hold", ep_->stuck_min_hold_, 5.0);
+  nh.param("exploration/stuck_probe_window", ep_->stuck_probe_window_, 10.0);
   ed_->has_last_target_ = false;
+  // Latched: the mission tree reads it to decide on a back-off (nidar_mission_bt).
+  stuck_pub_ = nh.advertise<std_msgs::Bool>("/exploration/stuck", 1, true);
+  std_msgs::Bool not_stuck;
+  not_stuck.data = false;
+  stuck_pub_.publish(not_stuck);
+  stuck_clear_pub_ = nh.advertise<std_msgs::Bool>("/exploration/stuck_clear", 1, true);
+  stuck_clear_pub_.publish(not_stuck);
 
   nh.param("exploration/vm", ViewNode::vm_, -1.0);
   nh.param("exploration/am", ViewNode::am_, -1.0);
@@ -80,6 +110,8 @@ void FastExplorationManager::initialize(ros::NodeHandle& nh) {
   planner_manager_->path_finder_->lambda_heu_ = 1.0;
   // planner_manager_->path_finder_->max_search_time_ = 0.05;
   planner_manager_->path_finder_->max_search_time_ = 1.0;
+  // The motion planner owns the escape zone (Astar::manage_escape_, SDFMap::setEscapeZone).
+  planner_manager_->path_finder_->manage_escape_ = true;
 
   // Initialize TSP par file
   ofstream par_file(ep_->tsp_dir_ + "/single.par");
@@ -103,6 +135,7 @@ int FastExplorationManager::planExploreMotion(
 
   std::cout << "start pos: " << pos.transpose() << ", vel: " << vel.transpose()
             << ", acc: " << acc.transpose() << std::endl;
+  recordTrail(pos);
 
   // Search frontiers and group them into clusters
   frontier_finder_->searchFrontiers();
@@ -303,11 +336,11 @@ int FastExplorationManager::planExploreMotion(
       ed_->target_progress_time_ = ros::Time::now();
     } else if (!ed_->target_progress_time_.isZero()) {
       const double stale_s = (ros::Time::now() - ed_->target_progress_time_).toSec();
-      if (stale_s >= ep_->target_stale_seconds_) {
+      if (stale_s >= ep_->target_stale_seconds_ && !ed_->stuck_) {
         ROS_WARN("[FSM] target held %.1f s without closing (best %.2f m, now %.2f m); "
-                 "retiring it so the planner moves on.", stale_s, ed_->target_best_dist_,
-                 dist_now);
-        frontier_finder_->requestRetireFrontierNear(next_pos);
+                 "retiring it so the planner moves on (STALL clock: escalating cooldown, not "
+                 "a planning failure).", stale_s, ed_->target_best_dist_, dist_now);
+        frontier_finder_->requestRetireFrontierNear(next_pos, FrontierFinder::RETIRE_STALL);
         ed_->target_progress_time_ = ros::Time::now();
         ed_->target_best_dist_ = 1e9;
       }
@@ -318,17 +351,89 @@ int FastExplorationManager::planExploreMotion(
     // unreachable viewpoints escapes it entirely. This clock ignores target identity and asks
     // only whether exploration advanced at all -- it is reset in the FSM when a cluster is
     // actually covered. Whatever target is held when it expires is the one blocking progress.
+    //
+    // 2026-12-03 MOTION GATE (batch 13 run 10: 76.2 % coverage). A long traverse to a far
+    // target covers no cluster for tens of seconds although the vehicle is flying the whole
+    // time; the clock then retired the target mid-flight, the escalating cooldown (60/120/240 s)
+    // put every remaining frontier on hold at once and FUEL declared FINISH. The clock now only
+    // counts time in which the vehicle is NOT making progress: a reference (position, distance
+    // to target, target) is kept, and it is refreshed -- and the idle clock restarted -- whenever
+    // the vehicle moved more than global_stall_move_m from the reference, or got closer than
+    // global_stall_closing_m to the SAME target. A hover or a jitter below those thresholds
+    // still expires the clock after global_stale_seconds, and global_stall_max_seconds is a hard
+    // cap (no cluster covered for that long) that retires regardless of motion, so a vehicle
+    // thrashing around between unreachable viewpoints cannot defeat the clock forever.
+    // global_stall_gate = false restores the old behaviour exactly.
     if (ed_->last_progress_time_.isZero()) {
       ed_->last_progress_time_ = ros::Time::now();
     } else {
-      const double idle_s = (ros::Time::now() - ed_->last_progress_time_).toSec();
-      if (idle_s >= ep_->global_stale_seconds_) {
-        ROS_WARN("[FSM] no frontier cluster covered for %.1f s; retiring the held target (%.2f "
-                 "%.2f %.2f) and moving on.", idle_s, next_pos(0), next_pos(1), next_pos(2));
-        frontier_finder_->requestRetireFrontierNear(next_pos);
+      const ros::Time now_t = ros::Time::now();
+      ros::Time idle_from = ed_->last_progress_time_;
+      if (ep_->global_stall_gate_) {
+        // A covered cluster (last_progress_time_ moved on) starts a fresh anchor.
+        if (ed_->stall_ref_valid_ && ed_->last_progress_time_ != ed_->stall_anchor_stamp_)
+          ed_->stall_ref_valid_ = false;
+        if (!ed_->stall_ref_valid_) {
+          ed_->stall_anchor_pos_ = pos;
+          ed_->stall_max_disp_ = 0.0;
+          ed_->stall_anchor_stamp_ = ed_->last_progress_time_;
+          ed_->stall_prev_valid_ = false;
+          ed_->stall_ref_pos_ = pos;
+          ed_->stall_ref_dist_ = dist_now;
+          ed_->stall_ref_target_ = next_pos;
+          ed_->stall_ref_valid_ = true;
+          ed_->stall_motion_time_ = now_t;
+        } else {
+          const bool same_tgt =
+              (next_pos - ed_->stall_ref_target_).norm() < ep_->target_match_dist_;
+          const double disp = (pos - ed_->stall_anchor_pos_).norm();
+          const bool moved = disp > ed_->stall_max_disp_ + ep_->global_stall_move_m_;
+          if (moved) ed_->stall_max_disp_ = disp;
+          const bool closing =
+              same_tgt && dist_now < ed_->stall_ref_dist_ - ep_->global_stall_closing_m_;
+          // Target switch: remember the old target's best distance; switching back to the
+          // previous target restores its best distance (no fresh credit for shuttling).
+          auto switch_target = [&]() {
+            double base = dist_now;
+            if (ed_->stall_prev_valid_ &&
+                (next_pos - ed_->stall_prev_target_).norm() < ep_->target_match_dist_)
+              base = std::min(base, ed_->stall_prev_dist_);
+            ed_->stall_prev_target_ = ed_->stall_ref_target_;
+            ed_->stall_prev_dist_ = ed_->stall_ref_dist_;
+            ed_->stall_prev_valid_ = true;
+            ed_->stall_ref_target_ = next_pos;
+            ed_->stall_ref_dist_ = base;
+          };
+          if (moved || closing) {
+            ed_->stall_ref_pos_ = pos;
+            if (same_tgt) {
+              ed_->stall_ref_dist_ = std::min(ed_->stall_ref_dist_, dist_now);
+              ed_->stall_ref_target_ = next_pos;
+            } else {
+              switch_target();
+            }
+            ed_->stall_motion_time_ = now_t;
+          } else if (!same_tgt) {
+            // New target without any motion: only re-baseline the distance reference.
+            switch_target();
+          }
+        }
+        if (ed_->stall_motion_time_ > idle_from) idle_from = ed_->stall_motion_time_;
+      }
+      const double idle_s = (now_t - idle_from).toSec();
+      const double hard_idle_s = (now_t - ed_->last_progress_time_).toSec();
+      const bool hard_capped = ep_->global_stall_gate_ &&
+          hard_idle_s >= std::max(ep_->global_stall_max_seconds_, ep_->global_stale_seconds_);
+      if ((idle_s >= ep_->global_stale_seconds_ || hard_capped) && !ed_->stuck_) {
+        ROS_WARN("[FSM] no frontier cluster covered for %.1f s (not progressing for %.1f s); "
+                 "retiring the held target (%.2f %.2f %.2f) and moving on (STALL clock: "
+                 "escalating cooldown, not a planning failure).", hard_idle_s, idle_s,
+                 next_pos(0), next_pos(1), next_pos(2));
+        frontier_finder_->requestRetireFrontierNear(next_pos, FrontierFinder::RETIRE_STALL);
         ed_->last_progress_time_ = ros::Time::now();
         ed_->target_progress_time_ = ros::Time::now();
         ed_->target_best_dist_ = 1e9;
+        ed_->stall_ref_valid_ = false;
       }
     }
   }
@@ -351,6 +456,26 @@ int FastExplorationManager::planExploreMotion(
   planner_manager_->path_finder_->reset();
   if (planner_manager_->path_finder_->search(pos, next_pos) != Astar::REACH_END) {
     ROS_ERROR("No path to next viewpoint");
+    // Is this about the target, or about the vehicle? A start inside the inflated band that
+    // neither the escape zone nor the nudge could plan out of, or a vehicle that cannot even
+    // plan back along its own trail, says nothing about any frontier. Retiring frontiers on
+    // that evidence is how run 20261022_093342 ended at 63%. Hold them, report stuck, and let
+    // the mission tree move the vehicle.
+    const bool start_blocked = planner_manager_->path_finder_->lastStartBlocked();
+    if (start_blocked || !vehicleMobile(pos)) {
+      setStuck(true, pos, start_blocked ? "start inside the inflated band, no escape"
+                                        : "cannot plan back along its own trail");
+      ed_->target_fail_streak_ = 0;
+      ed_->has_last_target_ = false;
+      return FAIL;
+    }
+    // From a clear start and with the vehicle able to move, a failure IS about the target: stop
+    // reporting stuck (else the tree backs off for nothing) and let the rules below retire it.
+    if (ed_->stuck_) setStuck(false, pos, "start clear and the vehicle can move");
+    if (ed_->stuck_) {  // still within stuck_min_hold_: retire nothing yet
+      ed_->target_fail_streak_ = 0;
+      return FAIL;
+    }
     // Release the hysteresis hold before bailing out -- but NOT on the first failure. A
     // committed target that has genuinely become unreachable would otherwise be re-selected
     // and re-fail forever, so the hold has to break eventually; the original code broke it
@@ -387,6 +512,10 @@ int FastExplorationManager::planExploreMotion(
   }
   // Reached here means A* found a route to the held target, so the failure run is over.
   ed_->target_fail_streak_ = 0;
+  if (ed_->stuck_) setStuck(false, pos, "A* found a route again");
+  const bool escaping = planner_manager_->path_finder_->lastUsedEscape();
+  if (escaping)
+    ROS_WARN_THROTTLE(2.0, "[FSM] planning out of the inflated band through the escape zone.");
   ed_->path_next_goal_ = planner_manager_->path_finder_->getPath();
   shortenPath(ed_->path_next_goal_);
 
@@ -415,10 +544,15 @@ int FastExplorationManager::planExploreMotion(
     return FAIL;
   }
 
+  // validateLocalTraj (below) may reject what the branches write into local_data_; the FSM
+  // then seeds its next replan from local_data_, which must still be the trajectory that
+  // traj_server is flying, not the rejected one.
+  const LocalTrajData flying_traj = planner_manager_->local_data_;
+
   const double radius_far = 5.0;
   const double radius_close = 1.5;
   const double len = Astar::pathLength(ed_->path_next_goal_);
-  if (len < radius_close) {
+  if (len < radius_close || (escaping && len <= radius_far)) {
     // Next viewpoint is very close, no need to search kinodynamic path, just use waypoints-based
     // optimization
     planner_manager_->planExploreTraj(ed_->path_next_goal_, vel, acc, time_lb);
@@ -474,6 +608,51 @@ int FastExplorationManager::planExploreMotion(
         frontier_finder_->requestRetireFrontierNear(next_pos);
         ed_->has_last_target_ = false;
         ed_->target_fail_streak_ = 0;
+        ed_->kino_fail_.reset();
+      }
+      // 2026-11-29: per-target count of consecutive kino failures. The streak above is reset by
+      // every successful A* so it never passes 1 for this failure; this one is
+      // only reset by a kino success, a retirement or a different target.
+      Vector3d bmin, bmax;
+      sdf_map_->getBox(bmin, bmax);
+      const double edge_d = std::min(std::min(next_pos(0) - bmin(0), bmax(0) - next_pos(0)),
+                                     std::min(next_pos(1) - bmin(1), bmax(1) - next_pos(1)));
+      const bool on_edge = edge_d < ep_->kino_edge_margin_;
+      int klim = 0;
+      if (ed_->kino_fail_.onFail(next_pos, ep_->target_match_dist_, edge_d, ep_->kino_edge_margin_,
+                                 ep_->kino_fail_limit_, ep_->kino_fail_edge_limit_, &klim)) {
+        ROS_WARN("[FSM] HARD FAILURE: kinodynamic search failed %d consecutive cycles on the same "
+                 "target (%.2f %.2f %.2f), %.2f m from the map edge%s; retiring it (hard failure, "
+                 "not a stall clock).", klim, next_pos(0), next_pos(1), next_pos(2), edge_d,
+                 on_edge ? " (edge target)" : "");
+        frontier_finder_->requestRetireFrontierNear(next_pos, FrontierFinder::RETIRE_HARD);
+        ed_->has_last_target_ = false;
+        ed_->target_fail_streak_ = 0;
+      }
+      return FAIL;
+    }
+    ed_->kino_fail_.onSuccess();
+  }
+
+  // 2026-11-22: never publish a trajectory that cuts into the inflated band (see
+  // FastPlannerManager::validateLocalTraj). A target that keeps producing such trajectories
+  // escalates through the same streak as an unreachable one and is released.
+  {
+    std::string why;
+    if (!planner_manager_->validateLocalTraj(why)) {
+      planner_manager_->local_data_ = flying_traj;
+      if (ed_->target_fail_streak_ == 0) ed_->target_fail_streak_start_ = ros::Time::now();
+      ++ed_->target_fail_streak_;
+      const double streak_s = (ros::Time::now() - ed_->target_fail_streak_start_).toSec();
+      ROS_WARN_THROTTLE(0.5, "[FSM] planned trajectory rejected (streak %d over %.1f s): %s",
+                        ed_->target_fail_streak_, streak_s, why.c_str());
+      if (ed_->target_fail_streak_ >= ep_->target_fail_limit_ &&
+          streak_s >= ep_->target_fail_min_seconds_) {
+        ROS_WARN("[FSM] no clear trajectory to target %d cycles over %.1f s; releasing it.",
+                 ed_->target_fail_streak_, streak_s);
+        frontier_finder_->requestRetireFrontierNear(next_pos);
+        ed_->has_last_target_ = false;
+        ed_->target_fail_streak_ = 0;
       }
       return FAIL;
     }
@@ -494,6 +673,98 @@ int FastExplorationManager::planExploreMotion(
   ROS_ERROR_COND(total > 0.1, "Total time too long!!!");
 
   return SUCCEED;
+}
+
+void FastExplorationManager::recordTrail(const Vector3d& pos) {
+  if (ed_->trail_.empty() || (pos - ed_->trail_.back()).norm() >= ep_->trail_step_) {
+    ed_->trail_.push_back(pos);
+    while (ed_->trail_.size() > 40) ed_->trail_.pop_front();
+  }
+}
+
+bool FastExplorationManager::vehicleMobile(const Vector3d& pos) {
+  if (!ed_->mobility_checked_.isZero() &&
+      (ros::Time::now() - ed_->mobility_checked_).toSec() < ep_->stuck_probe_interval_)
+    return ed_->mobile_;
+  ed_->mobility_checked_ = ros::Time::now();
+  // The newest trail point at least stuck_probe_back_ behind: the vehicle flew there, so it is
+  // reachable unless the vehicle itself is now boxed in.
+  const Vector3d* probe = nullptr;
+  for (auto it = ed_->trail_.rbegin(); it != ed_->trail_.rend(); ++it)
+    if ((*it - pos).norm() >= ep_->stuck_probe_back_) {
+      probe = &(*it);
+      break;
+    }
+  if (probe == nullptr) {
+    ed_->mobile_ = true;  // has not travelled far enough to tell
+    return true;
+  }
+  planner_manager_->path_finder_->reset();
+  const bool reached = planner_manager_->path_finder_->search(pos, *probe) == Astar::REACH_END;
+  planner_manager_->path_finder_->reset();
+  const ros::Time now = ros::Time::now();
+  if (!reached) ed_->probe_fails_.push_back(now);
+  while (!ed_->probe_fails_.empty() &&
+         (now - ed_->probe_fails_.front()).toSec() > ep_->stuck_probe_window_)
+    ed_->probe_fails_.pop_front();
+  ed_->mobile_ = ed_->probe_fails_.size() < 2;
+  if (!reached)
+    ROS_WARN("[FSM] mobility probe failed (%zu in %.0f s): no path from (%.2f %.2f %.2f) back to "
+             "its own trail point (%.2f %.2f %.2f).", ed_->probe_fails_.size(),
+             ep_->stuck_probe_window_, pos(0), pos(1), pos(2), (*probe)(0), (*probe)(1),
+             (*probe)(2));
+  return ed_->mobile_;
+}
+
+void FastExplorationManager::setStuck(bool stuck, const Vector3d& pos, const char* why) {
+  if (stuck == ed_->stuck_) {
+    if (stuck) {
+      publishStuckClear(false);  // fresh evidence: really stuck
+      ROS_WARN_THROTTLE(5.0, "[FSM] still stuck at (%.2f %.2f %.2f) for %.1f s (%s); holding "
+                        "all frontiers.", pos(0), pos(1), pos(2),
+                        (ros::Time::now() - ed_->stuck_since_).toSec(), why);
+    }
+    return;
+  }
+  // Held for stuck_min_hold_: in trial run 20261022_174732 stuck was set and cleared in the same
+  // cycle (A* reached a different target from the same trap), so frontiers kept being retired and
+  // the tree's back-off, which waits 3 s, never started.
+  const double held_s = (ros::Time::now() - ed_->stuck_since_).toSec();
+  if (!stuck && held_s < ep_->stuck_min_hold_) {
+    publishStuckClear(true);  // held for hysteresis only: the vehicle can plan out
+    ROS_INFO_THROTTLE(1.0, "[FSM] %s, but stuck is held %.1f s more.", why,
+                      ep_->stuck_min_hold_ - held_s);
+    return;
+  }
+  ed_->stuck_ = stuck;
+  publishStuckClear(false);
+  if (stuck) {
+    ed_->stuck_since_ = ros::Time::now();
+    ROS_WARN("[FSM] vehicle STUCK at (%.2f %.2f %.2f): %s. No frontier is retired while stuck.",
+             pos(0), pos(1), pos(2), why);
+  } else {
+    // Clamp at 1 ms: ros::Time cannot go negative (throws), and zero means "no revival".
+    const ros::Time since(
+        std::max(1e-3, ed_->stuck_since_.toSec() - ep_->stuck_revive_lookback_));
+    ROS_WARN("[FSM] vehicle free again at (%.2f %.2f %.2f) after %.1f s (%s); reviving clusters "
+             "retired since %.1f s.", pos(0), pos(1), pos(2),
+             (ros::Time::now() - ed_->stuck_since_).toSec(), why, since.toSec());
+    frontier_finder_->requestReviveRetiredSince(since);
+    ed_->mobile_ = true;
+    ed_->probe_fails_.clear();
+    ed_->mobility_checked_ = ros::Time();
+  }
+  std_msgs::Bool m;
+  m.data = stuck;
+  stuck_pub_.publish(m);
+}
+
+void FastExplorationManager::publishStuckClear(bool clear) {
+  if (clear == stuck_clear_) return;
+  stuck_clear_ = clear;
+  std_msgs::Bool m;
+  m.data = clear;
+  stuck_clear_pub_.publish(m);
 }
 
 void FastExplorationManager::shortenPath(vector<Vector3d>& path) {

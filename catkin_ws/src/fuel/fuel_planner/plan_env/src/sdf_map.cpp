@@ -27,10 +27,21 @@ void SDFMap::initMap(ros::NodeHandle& nh) {
   nh.param("sdf_map/default_dist", mp_->default_dist_, 5.0);
   nh.param("sdf_map/optimistic", mp_->optimistic_, true);
   nh.param("sdf_map/signed_dist", mp_->signed_dist_, false);
+  nh.param("sdf_map/inflate_esdf_rate_hz", mp_->inflate_esdf_rate_, 0.0);
 
   mp_->local_bound_inflate_ = max(mp_->resolution_, mp_->local_bound_inflate_);
   mp_->resolution_inv_ = 1 / mp_->resolution_;
-  mp_->map_origin_ = Eigen::Vector3d(-x_size / 2.0, -y_size / 2.0, mp_->ground_height_);
+  // NIDAR 27 Nov 2026: optional x/y origin. Upstream centres the map on camera_init (the launch
+  // pad); with the pad in an arena corner that wastes half the map and, at a fixed size, left part
+  // of the arena outside it. NaN (the default) keeps the upstream centred map.
+  double origin_x, origin_y;
+  nh.param("sdf_map/map_origin_x", origin_x, std::numeric_limits<double>::quiet_NaN());
+  nh.param("sdf_map/map_origin_y", origin_y, std::numeric_limits<double>::quiet_NaN());
+  mp_->map_origin_ = Eigen::Vector3d(std::isfinite(origin_x) ? origin_x : -x_size / 2.0,
+                                     std::isfinite(origin_y) ? origin_y : -y_size / 2.0,
+                                     mp_->ground_height_);
+  ROS_INFO("[sdf_map] map %.2f x %.2f x %.2f m, origin (%.2f, %.2f, %.2f)", x_size, y_size, z_size,
+           mp_->map_origin_(0), mp_->map_origin_(1), mp_->map_origin_(2));
   mp_->map_size_ = Eigen::Vector3d(x_size, y_size, z_size);
   for (int i = 0; i < 3; ++i)
     mp_->map_voxel_num_(i) = ceil(mp_->map_size_(i) / mp_->resolution_);
@@ -72,6 +83,7 @@ void SDFMap::initMap(ros::NodeHandle& nh) {
   md_->tmp_buffer2_ = vector<double>(buffer_size, 0);
   md_->raycast_num_ = 0;
   md_->reset_updated_box_ = true;
+  md_->bound_pending_ = false;
   md_->update_min_ = md_->update_max_ = Eigen::Vector3d(0, 0, 0);
 
   // Try retriving bounding box of map, set box to map size if not specified
@@ -317,10 +329,23 @@ void SDFMap::inputPointCloud(
   }
 
   Eigen::Vector3d bound_inf(mp_->local_bound_inflate_, mp_->local_bound_inflate_, 0);
-  posToIndex(update_max + bound_inf, md_->local_bound_max_);
-  posToIndex(update_min - bound_inf, md_->local_bound_min_);
-  boundIndex(md_->local_bound_min_);
-  boundIndex(md_->local_bound_max_);
+  Eigen::Vector3i scan_bound_min, scan_bound_max;
+  posToIndex(update_max + bound_inf, scan_bound_max);
+  posToIndex(update_min - bound_inf, scan_bound_min);
+  boundIndex(scan_bound_min);
+  boundIndex(scan_bound_max);
+  // 2026-11-02: with inflate/ESDF decimated, several scans land between two updates. The box
+  // is then the union of all of them, otherwise a region seen by scan N and not by scan N+1
+  // would never be re-inflated. At rate 0 every scan is inflated at once, so overwriting
+  // (as before) is exact.
+  if (mp_->inflate_esdf_rate_ > 0.0 && md_->bound_pending_) {
+    md_->local_bound_min_ = md_->local_bound_min_.cwiseMin(scan_bound_min);
+    md_->local_bound_max_ = md_->local_bound_max_.cwiseMax(scan_bound_max);
+  } else {
+    md_->local_bound_min_ = scan_bound_min;
+    md_->local_bound_max_ = scan_bound_max;
+  }
+  md_->bound_pending_ = true;
   mr_->local_updated_ = true;
 
   // Bounding box for subsequent updating
@@ -446,23 +471,105 @@ void SDFMap::clearAndInflateLocalMap() {
       }
 
   // inflate newest occpuied cells
-  for (int x = md_->local_bound_min_(0); x <= md_->local_bound_max_(0); ++x)
-    for (int y = md_->local_bound_min_(1); y <= md_->local_bound_max_(1); ++y)
-      for (int z = md_->local_bound_min_(2); z <= md_->local_bound_max_(2); ++z) {
-        int id1 = toAddress(x, y, z);
-        if (md_->occupancy_buffer_[id1] > mp_->min_occupancy_log_) {
-          inflatePoint(Eigen::Vector3i(x, y, z), inf_step, inf_pts);
-
-          for (auto inf_pt : inf_pts) {
-            int idx_inf = toAddress(inf_pt);
-            if (idx_inf >= 0 &&
-                idx_inf <
-                    mp_->map_voxel_num_(0) * mp_->map_voxel_num_(1) * mp_->map_voxel_num_(2)) {
-              md_->occupancy_buffer_inflate_[idx_inf] = 1;
-            }
+  // Same spherical kernel as inflatePoint() (voxel offsets with x^2+y^2+z^2 <= step^2), but computed
+  // with an exact squared Euclidean distance transform instead of stamping the ~2000-offset kernel
+  // on every occupied voxel. At 0.05 m the virtual ceiling makes a whole layer occupied and the
+  // stamping took ~6 s per map update, stalling the planner. Result is the identical voxel set.
+  // Sources: occupied voxels inside the local box. Targets: any map voxel, so the working box is
+  // the local box grown by inf_step on each side (clamped to the map).
+  {
+    Eigen::Vector3i lo, hi;
+    for (int k = 0; k < 3; ++k) {
+      lo(k) = max(md_->local_bound_min_(k) - inf_step, 0);
+      hi(k) = min(md_->local_bound_max_(k) + inf_step, mp_->map_voxel_num_(k) - 1);
+    }
+    const int nx = hi(0) - lo(0) + 1, ny = hi(1) - lo(1) + 1, nz = hi(2) - lo(2) + 1;
+    const int kInf = 1 << 29;
+    const int r2 = inf_step * inf_step;
+    if (nx > 0 && ny > 0 && nz > 0) {
+      vector<int> d((size_t)nx * ny * nz, kInf);
+      for (int x = md_->local_bound_min_(0); x <= md_->local_bound_max_(0); ++x)
+        for (int y = md_->local_bound_min_(1); y <= md_->local_bound_max_(1); ++y)
+          for (int z = md_->local_bound_min_(2); z <= md_->local_bound_max_(2); ++z) {
+            if (md_->occupancy_buffer_[toAddress(x, y, z)] > mp_->min_occupancy_log_)
+              d[((size_t)(x - lo(0)) * ny + (y - lo(1))) * nz + (z - lo(2))] = 0;
           }
+
+      // 1D squared-distance transform (Felzenszwalb & Huttenlocher lower envelope of parabolas)
+      const int nmax = max(nx, max(ny, nz));
+      vector<int> f(nmax), g(nmax), vv(nmax);
+      vector<double> zz(nmax + 1);
+      auto edt1d = [&](int n) {
+        int k = 0;
+        vv[0] = 0;
+        zz[0] = -1e30;
+        zz[1] = 1e30;
+        for (int q = 1; q < n; ++q) {
+          double s;
+          while (true) {
+            int p = vv[k];
+            s = ((double)f[q] + (double)q * q - ((double)f[p] + (double)p * p)) / (2.0 * q - 2.0 * p);
+            if (s <= zz[k])
+              --k;
+            else
+              break;
+          }
+          ++k;
+          vv[k] = q;
+          zz[k] = s;
+          zz[k + 1] = 1e30;
         }
-      }
+        k = 0;
+        for (int q = 0; q < n; ++q) {
+          while (zz[k + 1] < q) ++k;
+          long long val = (long long)(q - vv[k]) * (q - vv[k]) + f[vv[k]];
+          g[q] = val > kInf ? kInf : (int)val;
+        }
+      };
+
+      // z pass (lines without a source are skipped), then y, then x
+      for (int x = 0; x < nx; ++x)
+        for (int y = 0; y < ny; ++y) {
+          int* p = &d[((size_t)x * ny + y) * nz];
+          bool any = false;
+          for (int z = 0; z < nz; ++z)
+            if (p[z] == 0) { any = true; break; }
+          if (!any) continue;
+          for (int z = 0; z < nz; ++z) f[z] = p[z];
+          edt1d(nz);
+          for (int z = 0; z < nz; ++z) p[z] = g[z];
+        }
+      for (int x = 0; x < nx; ++x)
+        for (int z = 0; z < nz; ++z) {
+          int* p = &d[(size_t)x * ny * nz + z];
+          bool any = false;
+          for (int y = 0; y < ny; ++y)
+            if (p[(size_t)y * nz] < kInf) { any = true; break; }
+          if (!any) continue;
+          for (int y = 0; y < ny; ++y) f[y] = p[(size_t)y * nz];
+          edt1d(ny);
+          for (int y = 0; y < ny; ++y) p[(size_t)y * nz] = g[y];
+        }
+      for (int y = 0; y < ny; ++y)
+        for (int z = 0; z < nz; ++z) {
+          int* p = &d[(size_t)y * nz + z];
+          const size_t sx = (size_t)ny * nz;
+          bool any = false;
+          for (int x = 0; x < nx; ++x)
+            if (p[x * sx] < kInf) { any = true; break; }
+          if (!any) continue;
+          for (int x = 0; x < nx; ++x) f[x] = p[x * sx];
+          edt1d(nx);
+          for (int x = 0; x < nx; ++x) p[x * sx] = g[x];
+        }
+
+      for (int x = 0; x < nx; ++x)
+        for (int y = 0; y < ny; ++y)
+          for (int z = 0; z < nz; ++z)
+            if (d[((size_t)x * ny + y) * nz + z] <= r2)
+              md_->occupancy_buffer_inflate_[toAddress(x + lo(0), y + lo(1), z + lo(2))] = 1;
+    }
+  }
 
   // add virtual ceiling to limit flight height
   if (mp_->virtual_ceil_height_ > -0.5) {
@@ -481,6 +588,14 @@ double SDFMap::getResolution() {
 
 int SDFMap::getVoxelNum() {
   return mp_->map_voxel_num_[0] * mp_->map_voxel_num_[1] * mp_->map_voxel_num_[2];
+}
+
+double SDFMap::getMapUpdateAge() {
+  return mr_ ? mr_->mapUpdateAge() : 0.0;
+}
+
+bool SDFMap::isMapFrozen() {
+  return mr_ ? mr_->mapFrozen() : false;
 }
 
 void SDFMap::getRegion(Eigen::Vector3d& ori, Eigen::Vector3d& size) {
@@ -537,6 +652,61 @@ double SDFMap::getDistWithGrad(const Eigen::Vector3d& pos, Eigen::Vector3d& grad
   grad[0] *= mp_->resolution_inv_;
 
   return dist;
+}
+void SDFMap::setEscapeZone(const Eigen::Vector3d& center, double radius, double clearance,
+                           double ttl) {
+  escape_active_ = true;
+  escape_center_ = center;
+  escape_radius_ = radius;
+  escape_clearance_ = clearance;
+  escape_expiry_ = ros::Time::now() + ros::Duration(ttl);
+  escape_clear_cache_.clear();  // the map may have changed since the last zone
+}
+
+void SDFMap::clearEscapeZone() {
+  escape_active_ = false;
+  escape_clear_cache_.clear();
+}
+
+bool SDFMap::escapeZoneActive() {
+  if (escape_active_ && ros::Time::now() > escape_expiry_) clearEscapeZone();
+  return escape_active_;
+}
+
+bool SDFMap::isEscapePassable(const Eigen::Vector3d& pos) {
+  if (!escapeZoneActive()) return false;
+  if ((pos - escape_center_).norm() > escape_radius_) return false;
+  if (!isInBox(pos)) return false;
+  Eigen::Vector3i id;
+  posToIndex(pos, id);
+  if (getOccupancy(id) != FREE) return false;  // UNKNOWN, OCCUPIED or outside the map
+  const int adr = toAddress(id);
+  auto it = escape_clear_cache_.find(adr);
+  double c;
+  if (it != escape_clear_cache_.end()) {
+    c = it->second;
+  } else {
+    c = getRawClearance(pos, escape_clearance_ + mp_->resolution_);
+    escape_clear_cache_[adr] = c;
+  }
+  return c >= escape_clearance_;
+}
+
+double SDFMap::getRawClearance(const Eigen::Vector3d& pos, double max_r) {
+  Eigen::Vector3i c;
+  posToIndex(pos, c);
+  const int r = int(std::ceil(max_r * mp_->resolution_inv_));
+  double best2 = max_r * max_r;
+  for (int i = -r; i <= r; ++i)
+    for (int j = -r; j <= r; ++j)
+      for (int k = -r; k <= r; ++k) {
+        const double d2 = (i * i + j * j + k * k) * mp_->resolution_ * mp_->resolution_;
+        if (d2 >= best2) continue;
+        Eigen::Vector3i id(c(0) + i, c(1) + j, c(2) + k);
+        if (!isInMap(id)) continue;
+        if (md_->occupancy_buffer_[toAddress(id)] > mp_->min_occupancy_log_) best2 = d2;
+      }
+  return std::sqrt(best2);
 }
 }  // namespace fast_planner
 // SDFMap

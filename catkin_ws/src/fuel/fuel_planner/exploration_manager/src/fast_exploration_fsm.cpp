@@ -6,10 +6,12 @@
 #include <exploration_manager/fast_exploration_fsm.h>
 #include <std_msgs/Bool.h>
 #include <algorithm>
+#include <mutex>
 #include <geometry_msgs/PoseStamped.h>
 #include <exploration_manager/expl_data.h>
 #include <plan_env/edt_environment.h>
 #include <plan_env/sdf_map.h>
+#include <exploration_manager/plan_home_service.h>
 
 using Eigen::Vector4d;
 
@@ -23,6 +25,11 @@ void FastExplorationFSM::init(ros::NodeHandle& nh) {
   nh.param("fsm/thresh_replan2", fp_->replan_thresh2_, -1.0);
   nh.param("fsm/thresh_replan3", fp_->replan_thresh3_, -1.0);
   nh.param("fsm/replan_time", fp_->replan_time_, -1.0);
+  // 2026-11-17 smooth A: redundant-replan skip (off unless algorithm.xml enables it).
+  nh.param("fsm/skip_redundant_replan", fp_->skip_redundant_replan_, false);
+  nh.param("fsm/skip_min_time_left", fp_->skip_min_time_left_, 1.0);
+  nh.param("fsm/skip_max_age", fp_->skip_max_age_, 3.0);
+  nh.param("fsm/skip_target_tol", fp_->skip_target_tol_, 1.0);
 
   /* Initialize main modules */
   expl_manager_.reset(new FastExplorationManager);
@@ -32,8 +39,12 @@ void FastExplorationFSM::init(ros::NodeHandle& nh) {
   planner_manager_ = expl_manager_->planner_manager_;
   nh.param("fsm/finish_recheck_interval", finish_recheck_interval_, 2.0);
   nh.param("fsm/finish_recheck_max", finish_recheck_max_, 15);
+  nh.param("fsm/rearm_min_interval", rearm_min_interval_, 5.0);
   finish_recheck_count_ = 0;
   finish_last_recheck_ = ros::Time::now();
+  nh.param("fsm/freeze_guard", freeze_guard_, true);
+  nh.param("fsm/freeze_replan_interval", freeze_replan_interval_, 0.5);
+  freeze_holding_ = false;
 
   state_ = EXPL_STATE::INIT;
   fd_->have_odom_ = false;
@@ -59,6 +70,13 @@ void FastExplorationFSM::init(ros::NodeHandle& nh) {
   stop_sub_ = nh.subscribe("/mission/stop_exploration", 1,
                            &FastExplorationFSM::stopExplorationCallback, this);
 
+  revive_sub_ = nh.subscribe("/mission/revive_retired", 1,
+                             &FastExplorationFSM::reviveRetiredCallback, this);
+  // 2026-12-04 (batch 23 runs 1 and 10): trap regions published by the mission tree.
+  trap_sub_ = nh.subscribe("/mission/trap_region", 5,
+                           &FastExplorationFSM::trapRegionCallback, this);
+  retired_count_pub_ = nh.advertise<std_msgs::Int32>("/exploration/retired_count", 1);
+
   replan_pub_ = nh.advertise<std_msgs::Empty>("/planning/replan", 10);
   new_pub_ = nh.advertise<std_msgs::Empty>("/planning/new", 10);
   bspline_pub_ = nh.advertise<bspline::Bspline>("/planning/bspline", 10);
@@ -68,8 +86,12 @@ void FastExplorationFSM::init(ros::NodeHandle& nh) {
   // exploring. queue 1 + latch means a late subscriber still gets it.
   completed_pub_ = nh.advertise<std_msgs::Bool>("/exploration_completed", 1, true);
   next_view_pub_ = nh.advertise<geometry_msgs::PoseStamped>("/exploration/next_view", 10);
+  finish_hold_pub_ = nh.advertise<std_msgs::Empty>("/planning/finish_hold", 10);
   exploration_completed_sent_ = false;
   stop_requested_ = false;
+
+  // RETURN-leg route service on this node's live map (separate A* instance, see the header).
+  plan_home_.reset(new PlanHomeService(nh, planner_manager_->edt_environment_));
 }
 
 // Clamp a MEASURED velocity to something the kinodynamic search can actually start from.
@@ -150,6 +172,33 @@ Eigen::Vector3d FastExplorationFSM::clampStartVelZ(const Eigen::Vector3d& p,
 void FastExplorationFSM::FSMCallback(const ros::TimerEvent& e) {
   ROS_INFO_STREAM_THROTTLE(1.0, "[FSM]: state: " << fd_->state_str_[int(state_)]);
 
+  // WS-1 2026-11-20 map-freeze guard (see freeze_guard_ in the header).
+  const bool active = state_ == PLAN_TRAJ || state_ == PUB_TRAJ || state_ == EXEC_TRAJ ||
+      state_ == FINISH;
+  const bool map_frozen = active && mapFrozenGuard();
+  if (map_frozen != freeze_holding_) {
+    const ros::Time now = ros::Time::now();
+    if (map_frozen)
+      ROS_WARN("[FSM] map frozen (no scan for %.1f s): holding -- no frontier retirement, no "
+               "completion, replans throttled to %.1f s.",
+               planner_manager_->edt_environment_->sdf_map_->getMapUpdateAge(),
+               freeze_replan_interval_);
+    else
+      ROS_WARN("[FSM] map updating again after %.1f s frozen: guard released.",
+               (now - freeze_hold_start_).toSec());
+    freeze_holding_ = map_frozen;
+    freeze_hold_start_ = now;
+  }
+  if (map_frozen) {
+    // The stall clocks in FastExplorationManager::planExploreMotion retire the held target when
+    // nothing gets covered for global_stale_seconds_; with no map input nothing can be covered,
+    // so freeze time must not count towards them.
+    auto ed = expl_manager_->ed_;
+    const ros::Time now = ros::Time::now();
+    if (!ed->last_progress_time_.isZero()) ed->last_progress_time_ = now;
+    if (!ed->target_progress_time_.isZero()) ed->target_progress_time_ = now;
+  }
+
   switch (state_) {
     case INIT: {
       // Wait for odometry ready
@@ -169,17 +218,30 @@ void FastExplorationFSM::FSMCallback(const ros::TimerEvent& e) {
     }
 
     case FINISH: {
+      // WS-1 2026-11-20: a frozen map cannot show new frontiers, so neither a re-check nor the
+      // completion announcement means anything while it lasts. Hold without spending either.
+      if (map_frozen && !exploration_completed_sent_) {
+        ROS_WARN_THROTTLE(2.0, "[FSM] FINISH held: map frozen %.1f s; re-check %d/%d not spent, "
+                               "completion not announced.",
+                          planner_manager_->edt_environment_->sdf_map_->getMapUpdateAge(),
+                          finish_recheck_count_, finish_recheck_max_);
+        break;
+      }
       // Do not accept the first NO_FRONTIER as the end of the mission -- see the comment on
       // finish_recheck_* in the header. Re-attempt planning a bounded number of times; the
       // map keeps growing from the sensor stream while we wait, so frontiers that did not
       // exist at the moment of the trigger will appear.
-      if (finish_recheck_count_ < finish_recheck_max_ &&
-          (ros::Time::now() - finish_last_recheck_).toSec() > finish_recheck_interval_) {
-        finish_last_recheck_ = ros::Time::now();
-        ++finish_recheck_count_;
-        ROS_WARN("[FSM] FINISH re-check %d/%d: retrying exploration planning.",
-                 finish_recheck_count_, finish_recheck_max_);
-        transitState(PLAN_TRAJ, "FSM");
+      if (finish_recheck_count_ < finish_recheck_max_) {
+        // Budget left: re-check once the interval has passed, and otherwise WAIT. Falling
+        // through here while the interval runs announced "complete" after 0-1 re-checks
+        // whenever FINISH was re-entered within 2 s of one (2026-10-18 run 8: 63% coverage).
+        if ((ros::Time::now() - finish_last_recheck_).toSec() > finish_recheck_interval_) {
+          finish_last_recheck_ = ros::Time::now();
+          ++finish_recheck_count_;
+          ROS_WARN("[FSM] FINISH re-check %d/%d: retrying exploration planning.",
+                   finish_recheck_count_, finish_recheck_max_);
+          transitState(PLAN_TRAJ, "FSM");
+        }
         break;
       }
       // Re-checks exhausted: this is a real finish, not a momentary frontier gap. Tell the
@@ -197,6 +259,15 @@ void FastExplorationFSM::FSMCallback(const ros::TimerEvent& e) {
     }
 
     case PLAN_TRAJ: {
+      // WS-1 2026-11-20: while frozen, replan at most every freeze_replan_interval_ (the map
+      // cannot change between attempts; the 100 Hz timer would only spin the planner).
+      if (map_frozen) {
+        const ros::Time now = ros::Time::now();
+        if (!freeze_last_plan_.isZero() && now >= freeze_last_plan_ &&
+            (now - freeze_last_plan_).toSec() < freeze_replan_interval_)
+          break;
+        freeze_last_plan_ = now;
+      }
       if (fd_->static_state_) {
         // Plan from static state (hover)
         fd_->start_pt_ = fd_->odom_pos_;
@@ -266,6 +337,26 @@ void FastExplorationFSM::FSMCallback(const ros::TimerEvent& e) {
       // failures in place. Measured before this clamp: 90 of 119 replans failed, 60 of those
       // with a start speed over the search's 0.85 m/s ceiling, against 0 of 44 successes.
       fd_->start_vel_ = clampStartVel(fd_->start_vel_);
+      // Start HEIGHT guard. The map box is only 0.50 m tall, and a start point outside it makes
+      // KinodynamicAstar fail on its very first node ("open set empty, use node num: 1"). Run
+      // 20261001_161018: a height-estimate error (rangefinder reading survivor tops as floor)
+      // put odometry z at 1.78-1.87 against box_max_z 1.59, and 18771 of the run's replans
+      // failed that way while coverage stalled at 52% for 290 s. Planning at a clamped height
+      // is always better than not planning at all: traj_server flies its own z_cruise anyway.
+      {
+        Eigen::Vector3d bmin, bmax;
+        planner_manager_->edt_environment_->sdf_map_->getBox(bmin, bmax);
+        const double margin = 0.05;
+        const double z_lo = bmin.z() + margin, z_hi = bmax.z() - margin;
+        if (std::isfinite(fd_->start_pt_.z()) && z_lo < z_hi &&
+            (fd_->start_pt_.z() < z_lo || fd_->start_pt_.z() > z_hi)) {
+          ROS_WARN_THROTTLE(2.0,
+                            "[FSM] start z %.2f outside map box [%.2f, %.2f]; clamping so the "
+                            "kinodynamic search can expand.",
+                            fd_->start_pt_.z(), bmin.z(), bmax.z());
+          fd_->start_pt_.z() = std::min(std::max(fd_->start_pt_.z(), z_lo), z_hi);
+        }
+      }
       // Vertical guard, same single-point placement and for the same reason: the box is only
       // 0.50 m tall, so a vertical rate the magnitude clamp happily passes can still prune
       // every motion primitive. See clampStartVelZ.
@@ -279,7 +370,18 @@ void FastExplorationFSM::FSMCallback(const ros::TimerEvent& e) {
         // if we ever land back in FINISH later in the mission.
         finish_recheck_count_ = 0;
         transitState(PUB_TRAJ, "FSM");
+      } else if (res == NO_FRONTIER && map_frozen) {
+        // WS-1 2026-11-20: "no frontier" from a map that is not being updated is not the end of
+        // exploration (2026-11-18 s3: 3/4 runs announced completion this way). Stay in
+        // PLAN_TRAJ and retry at freeze_replan_interval_ until the map moves again.
+        ROS_WARN_THROTTLE(1.0, "[FSM] no frontier but map frozen %.1f s: holding in PLAN_TRAJ "
+                               "instead of FINISH.",
+                          planner_manager_->edt_environment_->sdf_map_->getMapUpdateAge());
+        fd_->static_state_ = true;
       } else if (res == NO_FRONTIER) {
+        // 2026-11-17 smooth A: the cut announced above is the genuine end of this flight, so
+        // traj_server must stop there (original behaviour), not bridge to a new trajectory.
+        finish_hold_pub_.publish(std_msgs::Empty());
         transitState(FINISH, "FSM");
         fd_->static_state_ = true;
         clearVisMarker();
@@ -298,7 +400,14 @@ void FastExplorationFSM::FSMCallback(const ros::TimerEvent& e) {
         fd_->static_state_ = false;
         transitState(EXEC_TRAJ, "FSM");
 
-        thread vis_thread(&FastExplorationFSM::visualize, this);
+        // Snapshot on this thread, draw on the other. The drawing thread used to read
+        // local_data_.position_traj_ and ed_->frontiers_ directly; a "collision detected"
+        // replan 0.2-0.3 s later rewrote them mid-draw, evaluateDeBoor indexed a control-point
+        // row that no longer existed, and Eigen's assert aborted exploration_node (runs
+        // 20261016_151506, _163708, _171429: the planner dead, the vehicle left hovering).
+        auto frontiers = expl_manager_->ed_->frontiers_;
+        auto traj = planner_manager_->local_data_.position_traj_;
+        thread vis_thread([this, frontiers, traj]() mutable { visualize(frontiers, traj); });
         vis_thread.detach();
       }
       break;
@@ -316,22 +425,55 @@ void FastExplorationFSM::FSMCallback(const ros::TimerEvent& e) {
         return;
       }
       // Replan if next frontier to be visited is covered
-      if (t_cur > fp_->replan_thresh2_ && expl_manager_->frontier_finder_->isFrontierCovered()) {
+      // 2026-11-17 smooth A: the target-aware overload also says whether a covered frontier is
+      // the committed target's; if not, and the trajectory has time left, the replan would
+      // re-pick the same target (134 of 209 did on 2026-11-16), so it is skipped.
+      bool target_covered = true;
+      const bool covered =
+          t_cur > fp_->replan_thresh2_ &&
+          (fp_->skip_redundant_replan_
+               ? expl_manager_->frontier_finder_->isFrontierCovered(
+                     expl_manager_->ed_->last_next_pos_, fp_->skip_target_tol_,
+                     target_covered)
+               : expl_manager_->frontier_finder_->isFrontierCovered());
+      if (covered) {
         // This is the authoritative "exploration actually advanced" signal, so it is what the
         // global stall clock keys off.
         expl_manager_->ed_->last_progress_time_ = ros::Time::now();
+        if (canSkipReplan(t_cur, time_to_end, target_covered)) {
+          ROS_INFO_THROTTLE(1.0, "[FSM] cluster covered, target unaffected: replan skipped "
+                                 "(t %.2f s, %.2f s left).", t_cur, time_to_end);
+          break;
+        }
         transitState(PLAN_TRAJ, "FSM");
         ROS_WARN("Replan: cluster covered=====================================");
         return;
       }
       // Replan after some time
       if (t_cur > fp_->replan_thresh3_ && !classic_) {
+        // 2026-11-17 smooth A: same skip; the periodic replan still runs once the trajectory
+        // is skip_max_age old or its target frontier changes.
+        bool target_hit = true;
+        if (fp_->skip_redundant_replan_)
+          expl_manager_->frontier_finder_->isFrontierCovered(
+              expl_manager_->ed_->last_next_pos_, fp_->skip_target_tol_,
+              target_hit);
+        if (canSkipReplan(t_cur, time_to_end, target_hit)) {
+          ROS_INFO_THROTTLE(1.0, "[FSM] periodic replan skipped: target unchanged (t %.2f s, "
+                                 "%.2f s left).", t_cur, time_to_end);
+          break;
+        }
         transitState(PLAN_TRAJ, "FSM");
         ROS_WARN("Replan: periodic call=======================================");
       }
       break;
     }
   }
+}
+
+bool FastExplorationFSM::mapFrozenGuard() {
+  if (!freeze_guard_ || stop_requested_) return false;
+  return planner_manager_->edt_environment_->sdf_map_->isMapFrozen();
 }
 
 int FastExplorationFSM::callExplorationPlanner() {
@@ -361,7 +503,13 @@ int FastExplorationFSM::callExplorationPlanner() {
     nv.pose.orientation.w = cos(0.5 * expl_manager_->ed_->last_next_yaw_);
     next_view_pub_.publish(nv);
     auto info = &planner_manager_->local_data_;
-    info->start_time_ = (ros::Time::now() - time_r).toSec() > 0 ? ros::Time::now() : time_r;
+    // 2026-11-17 smooth A: always time_r. The start state was taken from the old trajectory at
+    // time_r (PLAN_TRAJ t_r), so the two trajectories agree at time_r. Upstream used now when
+    // planning overran replan_time, which replayed the new trajectory from a point the command
+    // had already passed: a backward position step of v * (latency - replan_time) at hand-over.
+    // traj_server's stale guard (max_start_lateness) still re-times a trajectory late > 0.5 s.
+    // Old: info->start_time_ = (ros::Time::now() - time_r).toSec() > 0 ? ros::Time::now() : time_r;
+    info->start_time_ = time_r;
 
     bspline::Bspline bspline;
     bspline.order = planner_manager_->pp_.bspline_degree_;
@@ -390,10 +538,11 @@ int FastExplorationFSM::callExplorationPlanner() {
   return res;
 }
 
-void FastExplorationFSM::visualize() {
-  auto info = &planner_manager_->local_data_;
-  auto plan_data = &planner_manager_->plan_data_;
-  auto ed_ptr = expl_manager_->ed_;
+void FastExplorationFSM::visualize(const vector<vector<Vector3d>>& frontiers,
+                                   NonUniformBspline& traj) {
+  // Two drawing threads can overlap (back-to-back replans); last_ftr_num is shared state.
+  static std::mutex vis_mutex;
+  std::lock_guard<std::mutex> lock(vis_mutex);
 
   // Draw updated box
   // Vector3d bmin, bmax;
@@ -403,19 +552,19 @@ void FastExplorationFSM::visualize() {
 
   // Draw frontier
   static int last_ftr_num = 0;
-  for (int i = 0; i < ed_ptr->frontiers_.size(); ++i) {
-    visualization_->drawCubes(ed_ptr->frontiers_[i], 0.1,
-                              visualization_->getColor(double(i) / ed_ptr->frontiers_.size(), 0.4),
+  for (int i = 0; i < frontiers.size(); ++i) {
+    visualization_->drawCubes(frontiers[i], 0.1,
+                              visualization_->getColor(double(i) / frontiers.size(), 0.4),
                               "frontier", i, 4);
     // visualization_->drawBox(ed_ptr->frontier_boxes_[i].first, ed_ptr->frontier_boxes_[i].second,
     //                         Vector4d(0.5, 0, 1, 0.3), "frontier_boxes", i, 4);
   }
-  for (int i = ed_ptr->frontiers_.size(); i < last_ftr_num; ++i) {
+  for (int i = frontiers.size(); i < last_ftr_num; ++i) {
     visualization_->drawCubes({}, 0.1, Vector4d(0, 0, 0, 1), "frontier", i, 4);
     // visualization_->drawBox(Vector3d(0, 0, 0), Vector3d(0, 0, 0), Vector4d(1, 0, 0, 0.3),
     // "frontier_boxes", i, 4);
   }
-  last_ftr_num = ed_ptr->frontiers_.size();
+  last_ftr_num = frontiers.size();
   // for (int i = 0; i < ed_ptr->dead_frontiers_.size(); ++i)
   //   visualization_->drawCubes(ed_ptr->dead_frontiers_[i], 0.1, Vector4d(0, 0, 0, 0.5), "dead_frontier",
   //                             i, 4);
@@ -450,7 +599,7 @@ void FastExplorationFSM::visualize() {
 
   // Draw trajectory
   // visualization_->drawSpheres({ ed_ptr->next_goal_ }, 0.3, Vector4d(0, 1, 1, 1), "next_goal", 0, 6);
-  visualization_->drawBspline(info->position_traj_, 0.1, Vector4d(1.0, 0.0, 0.0, 1), false, 0.15,
+  visualization_->drawBspline(traj, 0.1, Vector4d(1.0, 0.0, 0.0, 1), false, 0.15,
                               Vector4d(1, 1, 0, 1));
   // visualization_->drawSpheres(plan_data->kino_path_, 0.1, Vector4d(1, 0, 1, 1), "kino_path", 0, 0);
   // visualization_->drawLines(ed_ptr->path_next_goal_, 0.05, Vector4d(0, 1, 1, 1), "next_goal", 1, 6);
@@ -470,6 +619,12 @@ void FastExplorationFSM::clearVisMarker() {
 void FastExplorationFSM::frontierCallback(const ros::TimerEvent& e) {
   static int delay = 0;
   if (++delay < 5) return;
+
+  {
+    std_msgs::Int32 rc;
+    rc.data = expl_manager_->frontier_finder_->getRetiredCount();
+    retired_count_pub_.publish(rc);
+  }
 
   if (state_ == WAIT_TRIGGER || state_ == FINISH) {
     auto ft = expl_manager_->frontier_finder_;
@@ -518,6 +673,50 @@ void FastExplorationFSM::frontierCallback(const ros::TimerEvent& e) {
   // }
 }
 
+void FastExplorationFSM::reviveRetiredCallback(const std_msgs::Float64ConstPtr& msg) {
+  // The mission tree saw a second dwell with coverage still low and retired clusters left: bring
+  // them back. Records the request only; searchFrontiers() does the move (see
+  // requestReviveRetiredSince). The stall clocks restart so the revived targets are not retired
+  // again before the vehicle has had a chance to fly to them.
+  const double lookback = std::isfinite(msg->data) ? msg->data : 0.0;
+  const double now_s = ros::Time::now().toSec();
+  const ros::Time since(lookback > 0.0 ? std::max(1e-3, now_s - lookback) : 1e-3);
+  auto ed = expl_manager_->ed_;
+  expl_manager_->frontier_finder_->requestReviveRetiredSince(since);
+  if (!ed->last_progress_time_.isZero()) ed->last_progress_time_ = ros::Time::now();
+  ed->target_progress_time_ = ros::Time::now();
+  ed->target_best_dist_ = 1e9;
+  ed->stall_ref_valid_ = false;
+  ed->has_last_target_ = false;
+  ROS_WARN("[FSM] mission layer asked to revive retired clusters (lookback %.0f s, %d retired).",
+           lookback, expl_manager_->frontier_finder_->getRetiredCount());
+}
+
+void FastExplorationFSM::trapRegionCallback(const geometry_msgs::PointStampedConstPtr& msg) {
+  // 2026-12-04 (batch 23 runs 1 and 10): the mission tree saw a second dwell in the same place.
+  // Ban viewpoints within trap_radius of it for the rest of the run (FrontierFinder::markTrap
+  // records it; the purge runs at the next searchFrontiers()).
+  const Eigen::Vector3d p(msg->point.x, msg->point.y, msg->point.z);
+  if (!p.allFinite()) {
+    ROS_WARN("[FSM] /mission/trap_region: non-finite point ignored.");
+    return;
+  }
+  auto ed = expl_manager_->ed_;
+  auto ff = expl_manager_->frontier_finder_;
+  ff->markTrap(p);
+  // If the held target itself stands in the trap, drop it so the next replan picks elsewhere
+  // (same state reset as reviveRetiredCallback).
+  if (ed->has_last_target_ && (ed->last_next_pos_.head<2>() - p.head<2>()).norm() < ff->getTrapRadius()) {
+    ed->target_progress_time_ = ros::Time::now();
+    ed->target_best_dist_ = 1e9;
+    ed->stall_ref_valid_ = false;
+    ed->has_last_target_ = false;
+    ROS_WARN("[FSM] held target (%.2f %.2f) is inside the new trap region at (%.2f %.2f): replanning.",
+             ed->last_next_pos_.x(), ed->last_next_pos_.y(), p.x(), p.y());
+    if (state_ == PUB_TRAJ || state_ == EXEC_TRAJ) transitState(PLAN_TRAJ, "trapRegionCallback");
+  }
+}
+
 void FastExplorationFSM::stopExplorationCallback(const std_msgs::BoolConstPtr& msg) {
   if (!msg->data || stop_requested_) return;
   stop_requested_ = true;
@@ -553,7 +752,32 @@ void FastExplorationFSM::triggerCallback(const nav_msgs::PathConstPtr& msg) {
   // then silently discarded by the state_ != WAIT_TRIGGER guard below.
   finish_recheck_count_ = 0;
   if (state_ == FINISH) {
+    // Only the first trigger of a burst re-arms; the others would loop FINISH -> PLAN_TRAJ ->
+    // FINISH (no frontier) without any new information. A later, separate re-arm is honoured.
+    const ros::Time now = ros::Time::now();
+    if (!last_rearm_time_.isZero() && now >= last_rearm_time_ &&
+        (now - last_rearm_time_).toSec() < rearm_min_interval_) {
+      return;
+    }
+    last_rearm_time_ = now;
+    {  // review 3 Dec: FINISH (15 re-checks x 2 s) left the clocks ~30 s old; without this the
+       // first target after a re-arm is STALL-retired at once and the cooldown cascade restarts.
+      auto ed = expl_manager_->ed_;
+      if (!ed->last_progress_time_.isZero()) ed->last_progress_time_ = now;
+      ed->target_progress_time_ = now;
+      ed->target_best_dist_ = 1e9;
+      ed->stall_ref_valid_ = false;
+    }
     ROS_WARN("[FSM] Trigger received in FINISH; re-arming exploration.");
+    // The mission re-arms a too-early finish (low coverage); the next real finish must be
+    // announced again or the mission would wait for a /exploration_completed that never comes.
+    exploration_completed_sent_ = false;
+    {  // 3 Dec (185227): traj_server latched exploration_done_ on the first /exploration_completed and
+       // never streamed pos_cmd again after this re-arm; the guard fell to FALLBACK_HOLD for 16 s.
+      std_msgs::Bool undone;
+      undone.data = false;
+      completed_pub_.publish(undone);
+    }
     fd_->trigger_ = true;
     transitState(PLAN_TRAJ, "triggerCallback");
     return;
@@ -589,8 +813,22 @@ void FastExplorationFSM::odometryCallback(const nav_msgs::OdometryConstPtr& msg)
   // runaway estimate into fd_->odom_pos_, which the PLAN_TRAJ replan-seed fallback (see
   // FSMCallback) would otherwise trust unconditionally once it diverges from the predicted
   // trajectory by more than kMaxTrackingError.
-  static const Eigen::Vector3d kOdomSanityMin(-3.5, -10.0, -1.0);
-  static const Eigen::Vector3d kOdomSanityMax(16.5, 10.0, 3.0);
+  // 27 Nov 2026: the envelope was fixed at x -3.5..16.5, y -10..10, which assumed the pad at the
+  // middle of the south wall. With the maze15 pad in the SW corner the east of the maze is 14 m
+  // from the pad and every odometry sample there was rejected (FUEL held stale odometry, the drone
+  // dwelt and backed off). It now follows the map itself (sized by apply_mission_config.py to the
+  // exploration box + the pad + 1 m) with a 2.5 m margin in x/y; z keeps -1..3.
+  static Eigen::Vector3d kOdomSanityMin, kOdomSanityMax;
+  static bool odom_env_init = false;
+  if (!odom_env_init) {
+    Eigen::Vector3d ori, size;
+    planner_manager_->edt_environment_->sdf_map_->getRegion(ori, size);
+    kOdomSanityMin = Eigen::Vector3d(ori.x() - 2.5, ori.y() - 2.5, -1.0);
+    kOdomSanityMax = Eigen::Vector3d(ori.x() + size.x() + 2.5, ori.y() + size.y() + 2.5, 3.0);
+    odom_env_init = true;
+    ROS_INFO("[FSM] odometry sanity envelope (camera_init): x %.2f..%.2f, y %.2f..%.2f",
+             kOdomSanityMin.x(), kOdomSanityMax.x(), kOdomSanityMin.y(), kOdomSanityMax.y());
+  }
   if (fd_->have_odom_ &&
       ((new_pos.array() < kOdomSanityMin.array()).any() ||
           (new_pos.array() > kOdomSanityMax.array()).any())) {
@@ -627,6 +865,27 @@ void FastExplorationFSM::odometryCallback(const nav_msgs::OdometryConstPtr& msg)
   fd_->odom_yaw_ = atan2(rot_x(1), rot_x(0));
 
   fd_->have_odom_ = true;
+}
+
+// 2026-11-17 smooth A: see the declaration. Conservative: any doubt means replan. The
+// collision replan (safetyCallback) and "traj fully executed" never come through here.
+bool FastExplorationFSM::canSkipReplan(double t_cur, double time_to_end, bool target_covered) {
+  if (!fp_->skip_redundant_replan_ || target_covered) return false;
+  if (t_cur >= fp_->skip_max_age_ || time_to_end <= fp_->skip_min_time_left_) return false;
+  const auto& ed = expl_manager_->ed_;
+  const auto& ep = expl_manager_->ep_;
+  if (!ed->has_last_target_) return false;
+  // Target reached: the next replan picks a new one.
+  if ((ed->last_next_pos_ - fd_->odom_pos_).norm() < ep->target_reached_dist_) return false;
+  // Target no longer has a live viewpoint near it: its frontier is gone.
+  if (!expl_manager_->frontier_finder_->hasViewpointNear(ed->last_next_pos_,
+                                                         ep->target_match_dist_))
+    return false;
+  // Vehicle not tracking the trajectory: let PLAN_TRAJ's divergence check run.
+  LocalTrajData* info = &planner_manager_->local_data_;
+  const double tc = std::min(std::max(t_cur, 0.0), info->duration_);
+  if ((info->position_traj_.evaluateDeBoorT(tc) - fd_->odom_pos_).norm() > 0.5) return false;
+  return true;
 }
 
 void FastExplorationFSM::transitState(EXPL_STATE new_state, string pos_call) {

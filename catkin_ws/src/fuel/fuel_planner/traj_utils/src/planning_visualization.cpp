@@ -1,4 +1,5 @@
 #include <traj_utils/planning_visualization.h>
+#include <cmath>
 
 using std::cout;
 using std::endl;
@@ -338,10 +339,17 @@ void PlanningVisualization::drawBspline(NonUniformBspline& bspline, double size,
                                         const Eigen::Vector4d& color, bool show_ctrl_pts, double size2,
                                         const Eigen::Vector4d& color2, int id1) {
   if (bspline.getControlPoint().size() == 0) return;
+  // evaluateDeBoor reads p+1 consecutive control points with no bounds check, so a malformed
+  // spline (knots not matching the points, a non-finite or empty time span) must not reach it:
+  // a drawing call must never be able to abort the planner.
+  const long n_pts = bspline.getControlPoint().rows();
+  const long degree = long(bspline.getKnot().size()) - n_pts - 1;
+  if (degree < 1 || n_pts < degree + 1) return;
 
   vector<Eigen::Vector3d> traj_pts;
   double tm, tmp;
   bspline.getTimeSpan(tm, tmp);
+  if (!std::isfinite(tm) || !std::isfinite(tmp) || !(tmp > tm)) return;
 
   for (double t = tm; t <= tmp; t += 0.01) {
     Eigen::Vector3d pt = bspline.evaluateDeBoor(t);

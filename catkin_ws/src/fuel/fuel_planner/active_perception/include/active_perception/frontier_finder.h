@@ -1,6 +1,7 @@
 #ifndef _FRONTIER_FINDER_H_
 #define _FRONTIER_FINDER_H_
 
+#include <active_perception/retire_policy.h>
 #include <ros/ros.h>
 #include <Eigen/Eigen>
 #include <memory>
@@ -56,6 +57,10 @@ struct Frontier {
   // same frontier was retired twice. This stamp holds a watchdog-retired cluster down for
   // retire_cooldown_ seconds so the planner actually moves on to a different one.
   ros::Time retired_at_;
+  // 2026-11-29: how long THIS retirement holds the cluster down (s); 0 = the finder's flat
+  // retire_cooldown_ (hard failures). A stall-clock retirement of a region retired before gets an
+  // escalating value (base, 2x base, 4x base ... capped), see retire_policy.h EscalatingCooldown.
+  double cooldown_s_ = 0.0;
 };
 
 class FrontierFinder {
@@ -83,6 +88,10 @@ public:
 
   void setNextFrontier(const int& id);
   bool isFrontierCovered();
+  // 2026-11-17 smooth A: same test, but also reports whether a covered frontier owns a
+  // viewpoint within tol of pos (the committed target). The FSM skips a "cluster covered"
+  // replan only when that is false. Scans every overlapping frontier, not just the first hit.
+  bool isFrontierCovered(const Vector3d& pos, const double& tol, bool& near_covered);
   // REQUEST that the frontier owning the viewpoint nearest to viewpoint_pos be retired to the
   // dormant list. Called after A* has failed a run of consecutive times to reach a COMMITTED
   // target (fast_exploration_manager.cpp target_fail_streak_): the normal dormancy path in
@@ -98,7 +107,31 @@ public:
   // Erasing from frontiers_ directly leaves those lists one element too long and the next
   // positional read runs off the end -- measured 2026-09-07: doing exactly that killed
   // exploration_node with SIGABRT 0.2 s after the first retirement fired.
-  void requestRetireFrontierNear(const Vector3d& viewpoint_pos);
+  // 2026-11-29: reason RETIRE_HARD (default: A*/kino could not plan to it) keeps the flat
+  // retire_cooldown_; RETIRE_STALL (a stall clock fired: "held without closing" / "no cluster
+  // covered") says nothing about reachability, so repeated stall retirements of the same region
+  // hold it down for an escalating time (60, 120, 240 s) and are logged as STALL, not unreachable.
+  static const int RETIRE_HARD = 0;
+  static const int RETIRE_STALL = 1;
+  void requestRetireFrontierNear(const Vector3d& viewpoint_pos, int reason = RETIRE_HARD);
+  // REQUEST that every cluster retired to dormant at or after `since` be brought back. Used
+  // when the vehicle was stuck (fast_exploration_manager.cpp, stuck_): retirements made while
+  // it could not move anywhere say nothing about the frontiers. Like retirement, this only
+  // records the request; searchFrontiers() does the move, with fresh cost/path/viewpoint lists,
+  // exactly as for a newly found cluster. Returns nothing; the count is logged there.
+  void requestReviveRetiredSince(const ros::Time& since);
+
+  // 2026-12-04 (batch 23 runs 1 and 10): record a confirmed trap (narrow dead-end the vehicle
+  // dwelt in twice, from /mission/trap_region). From now on no viewpoint may stand within
+  // frontier/trap_radius (xy) of it. Like retirement this only RECORDS the trap; the purge of
+  // existing viewpoints happens at the top of the next searchFrontiers() (clusters that own one
+  // are re-sampled, and go dormant the normal way if none is left).
+  void markTrap(const Eigen::Vector3d& p);
+  double getTrapRadius() const { return traps_.radius(); }
+  // 2026-11-29: how many dormant clusters were RETIRED by a watchdog (retired_at_ set) and so can
+  // be brought back by requestReviveRetiredSince(). Published by the FSM as
+  // /exploration/retired_count for the mission tree's dwell decision.
+  int getRetiredCount() const;
   // Is ANY viewpoint of ANY live frontier within tol of pos? Used by the target hysteresis to
   // ask "does my committed target still have something to see?" -- which must be answered
   // against every sampled viewpoint, not against the one-representative-per-frontier list the
@@ -145,6 +178,15 @@ private:
   list<Frontier> frontiers_, dormant_frontiers_, tmp_frontiers_;
   // Viewpoint positions whose owning frontier is to be retired at the next searchFrontiers().
   vector<Vector3d> pending_retire_;
+  vector<int> pending_retire_reason_;   // parallel to pending_retire_ (RETIRE_HARD / RETIRE_STALL)
+  // Stall-clock retirement history by region and the escalating cooldown (retire_policy.h, unit
+  // tested in test/retire_policy_test.cpp).
+  EscalatingCooldown retire_policy_;
+  // Zero == no revival pending. See requestReviveRetiredSince().
+  ros::Time pending_revive_since_;
+  // 2026-12-04: confirmed trap regions (retire_policy.h, unit tested) and "purge pending" flag.
+  TrapRegions traps_;
+  bool trap_dirty_ = false;
   // Retirement is rate limited. Frontiers become unreachable one at a time as the map fills
   // in; many going unreachable at the same instant is a statement about the VEHICLE, not the
   // map, and must not be allowed to empty the frontier list and end the mission. See
@@ -155,6 +197,11 @@ private:
   // resurrect it. Bounded rather than permanent: if the map genuinely opens a route in later,
   // the cluster should come back.
   double retire_cooldown_;
+  // WS-1 2026-11-20 (frontier/freeze_guard, default true): no retirement while the map is not
+  // being updated (SDFMap::isMapFrozen). A frozen map makes every frontier look uncoverable;
+  // retiring them one per stall period emptied the list and ended exploration early in the
+  // 2026-11-18 s3 runs.
+  bool freeze_guard_;
   vector<int> removed_ids_;
   list<Frontier>::iterator first_new_ftr_;
   Frontier next_frontier_;

@@ -44,6 +44,10 @@ public:
   void setGlobalWaypoints(vector<Eigen::Vector3d>& waypoints);
 
   bool checkTrajCollision(double& distance);
+  // Checks the trajectory the last plan call wrote to local_data_ BEFORE it is published.
+  // false + reason when it enters the inflated band (outside an active escape zone), moves
+  // closer to a wall while starting inside the band, or (optionally) breaks vel/acc limits.
+  bool validateLocalTraj(std::string& reason);
   void calcNextYaw(const double& last_yaw, double& yaw);
 
   PlanParameters pp_;

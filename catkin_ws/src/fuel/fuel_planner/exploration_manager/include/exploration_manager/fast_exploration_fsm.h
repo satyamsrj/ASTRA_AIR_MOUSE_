@@ -7,6 +7,9 @@
 #include <nav_msgs/Path.h>
 #include <std_msgs/Empty.h>
 #include <std_msgs/Bool.h>
+#include <std_msgs/Float64.h>
+#include <std_msgs/Int32.h>
+#include <geometry_msgs/PointStamped.h>
 #include <nav_msgs/Odometry.h>
 #include <visualization_msgs/Marker.h>
 
@@ -27,6 +30,8 @@ namespace fast_planner {
 class FastPlannerManager;
 class FastExplorationManager;
 class PlanningVisualization;
+class PlanHomeService;
+class NonUniformBspline;
 struct FSMParam;
 struct FSMData;
 
@@ -38,6 +43,8 @@ private:
   shared_ptr<FastPlannerManager> planner_manager_;
   shared_ptr<FastExplorationManager> expl_manager_;
   shared_ptr<PlanningVisualization> visualization_;
+  // /planning/plan_home: the RETURN leg's route on the live map (plan_home_service.h).
+  shared_ptr<PlanHomeService> plan_home_;
 
   shared_ptr<FSMParam> fp_;
   shared_ptr<FSMData> fd_;
@@ -66,11 +73,33 @@ private:
   // handshake that lets it stop us WITHOUT both of us driving /planning/pos_cmd.
   bool stop_requested_;
   ros::Time finish_last_recheck_;
+  // 2026-12-03: a re-arm trigger in FINISH is honoured at most once per rearm_min_interval_ (the
+  // mission's trigger burst is 15 one-pose paths 50 ms apart; with no frontier left each one
+  // re-armed, replanned and fell back to FINISH: 8 re-arms in 0.5 s in batch 14).
+  double rearm_min_interval_;
+  ros::Time last_rearm_time_;
+  // WS-1 2026-11-20 map-freeze guard. While SDFMap::isMapFrozen() (no scan integrated for
+  // map_ros/freeze_timeout, default 3 s) the FSM does not take NO_FRONTIER as the end of
+  // exploration, does not spend FINISH re-checks or announce completion, keeps the frontier
+  // stall clocks from running (so no retirement fires on the freeze), and replans at most every
+  // freeze_replan_interval_. Off with fsm/freeze_guard false; never applies after a stop request.
+  bool freeze_guard_;
+  double freeze_replan_interval_;
+  bool freeze_holding_;
+  ros::Time freeze_hold_start_, freeze_last_plan_;
 
   /* ROS utils */
   ros::NodeHandle node_;
   ros::Timer exec_timer_, safety_timer_, vis_timer_, frontier_timer_;
   ros::Subscriber trigger_sub_, odom_sub_, stop_sub_;
+  // 2026-11-29: the mission tree's dwell decision. /mission/revive_retired (Float64 lookback
+  // seconds, <= 0 = every retired cluster) brings retired clusters back; /exploration/retired_count
+  // (Int32, 2 Hz) says whether there are any.
+  ros::Subscriber revive_sub_;
+  // 2026-12-04 (batch 23 runs 1 and 10): /mission/trap_region (PointStamped, camera_init) = a
+  // confirmed dead-end trap; no viewpoint may stand within frontier/trap_radius of it any more.
+  ros::Subscriber trap_sub_;
+  ros::Publisher retired_count_pub_;
   ros::Publisher replan_pub_, new_pub_, bspline_pub_, completed_pub_;
   // The viewpoint this replan actually committed to. Published purely so a run can be analysed
   // afterwards: "Next view:" already went to std::cout, but with no timestamp, which makes it
@@ -78,10 +107,18 @@ private:
   // the exact correlation needed to tell a productive transit through mapped space from FUEL
   // re-targeting somewhere it has already finished.
   ros::Publisher next_view_pub_;
+  // 2026-11-17 smooth A: tells traj_server that NO_FRONTIER ended the flight (no bridge).
+  ros::Publisher finish_hold_pub_;
 
   /* helper functions */
   int callExplorationPlanner();
   void transitState(EXPL_STATE new_state, string pos_call);
+  // 2026-11-17 smooth A: may a "cluster covered" / "periodic" replan be skipped? True only when
+  // the committed target is unaffected and the current trajectory has time left. Never used for
+  // the collision or "traj fully executed" replans.
+  bool canSkipReplan(double t_cur, double time_to_end, bool target_covered);
+  // WS-1 2026-11-20: map frozen and the guard applies (see freeze_guard_).
+  bool mapFrozenGuard();
   // Clamp a measured (noisy) velocity to what the kinodynamic search will accept as a start
   // state; see the definition for the measurements behind it.
   Eigen::Vector3d clampStartVel(const Eigen::Vector3d& v) const;
@@ -95,8 +132,12 @@ private:
   void frontierCallback(const ros::TimerEvent& e);
   void triggerCallback(const nav_msgs::PathConstPtr& msg);
   void stopExplorationCallback(const std_msgs::BoolConstPtr& msg);
+  void reviveRetiredCallback(const std_msgs::Float64ConstPtr& msg);
+  void trapRegionCallback(const geometry_msgs::PointStampedConstPtr& msg);  // 2026-12-04
   void odometryCallback(const nav_msgs::OdometryConstPtr& msg);
-  void visualize();
+  // Runs on a detached thread, so it only ever touches the copies handed to it: reading the
+  // live local_data_/frontiers_ raced the next replan and aborted the node (2026-10-16).
+  void visualize(const vector<vector<Vector3d>>& frontiers, NonUniformBspline& traj);
   void clearVisMarker();
 
 public:

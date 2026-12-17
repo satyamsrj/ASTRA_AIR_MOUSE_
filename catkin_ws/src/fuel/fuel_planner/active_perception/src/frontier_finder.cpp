@@ -48,7 +48,26 @@ FrontierFinder::FrontierFinder(const EDTEnvironment::Ptr& edt, ros::NodeHandle& 
   nh.param("frontier/min_view_finish_fraction", min_view_finish_fraction_, -1.0);
   nh.param("frontier/retire_min_interval", retire_min_interval_, 5.0);
   nh.param("frontier/retire_cooldown", retire_cooldown_, 60.0);
+  // 2026-11-29 escalating stall cooldown (mission_config.yaml nidar.exploration_stall). The base is
+  // retire_cooldown_ above (60 s): 1st stall retirement of a region 60 s, 2nd 120 s, 3rd+ 240 s.
+  {
+    double mx = 240.0, rad = 1.5;
+    bool esc = true;
+    ros::param::get("/nidar/exploration_stall/retire_cooldown_max_s", mx);
+    ros::param::get("/nidar/exploration_stall/retire_region_radius_m", rad);
+    ros::param::get("/nidar/exploration_stall/retire_escalate", esc);
+    retire_policy_.configure(retire_cooldown_, mx, rad, esc);
+  }
+  // 2026-12-04 (batch 23 runs 1 and 10): no viewpoint within trap_radius (xy) of a trap region
+  // published on /mission/trap_region. Overridable from mission_config like the stall params.
+  {
+    double tr = 1.2;
+    nh.param("frontier/trap_radius", tr, 1.2);
+    ros::param::get("/nidar/exploration_stall/trap_radius_m", tr);
+    traps_.configure(tr);
+  }
   last_retire_time_ = ros::Time();  // zero == "none yet", so the first retirement is free
+  nh.param("frontier/freeze_guard", freeze_guard_, true);
 
   raycaster_.reset(new RayCaster);
   resolution_ = edt_env_->sdf_map_->getResolution();
@@ -83,29 +102,79 @@ void FrontierFinder::searchFrontiers() {
   std::cout << "Before remove: " << frontiers_.size() << std::endl;
 
   // Does this cluster own a viewpoint that planExploreMotion gave up on reaching?
+  // Returns the reason (RETIRE_HARD / RETIRE_STALL) or -1.
   auto retireRequested = [this](const Frontier& ftr) {
-    for (const auto& want : pending_retire_)
+    for (size_t k = 0; k < pending_retire_.size(); ++k)
       for (const auto& vp : ftr.viewpoints_)
-        if ((vp.pos_ - want).norm() < 1e-2) return true;
-    return false;
+        if ((vp.pos_ - pending_retire_[k]).norm() < 1e-2)
+          return k < pending_retire_reason_.size() ? pending_retire_reason_[k]
+                                                   : int(RETIRE_HARD);
+    return -1;
   };
+
+  // WS-1 2026-11-20: requests queued before the map froze are dropped, not applied, while it is
+  // frozen (requestRetireFrontierNear already refuses new ones).
+  if (freeze_guard_ && !pending_retire_.empty() && edt_env_->sdf_map_->isMapFrozen()) {
+    ROS_WARN("[FrontierFinder] map frozen %.1f s: dropping %zu queued retirement(s).",
+             edt_env_->sdf_map_->getMapUpdateAge(), pending_retire_.size());
+    pending_retire_.clear();
+    pending_retire_reason_.clear();
+  }
 
   removed_ids_.clear();
   int rmv_idx = 0;
+  // 2026-12-04 (batch 23 runs 1 and 10): clusters owning a viewpoint inside a trap region are
+  // pulled out of frontiers_ (removed_ids_, exactly like the retirement below) and re-queued
+  // as tmp_frontiers_ with viewpoints cleared, like the revive path: computeFrontiersToVisit()
+  // re-samples them (sampleViewpoints skips trap discs), costs them as new, and moves them to
+  // dormant if no viewpoint is left. So no frontiers_ entry ever has empty viewpoints_.
+  const bool trap_purge = trap_dirty_;
+  trap_dirty_ = false;
+  std::vector<Frontier> trap_resample;
+  int trap_vp_removed = 0, trap_clusters = 0, trap_emptied = 0;
   for (auto iter = frontiers_.begin(); iter != frontiers_.end();) {
     if (haveOverlap(iter->box_min_, iter->box_max_, update_min, update_max) &&
         isFrontierChanged(*iter)) {
       resetFlag(iter, frontiers_);
       removed_ids_.push_back(rmv_idx);
-    } else if (retireRequested(*iter)) {
+    } else if (retireRequested(*iter) >= 0) {
       // Move to dormant rather than resetFlag(): dormant clusters keep their cells and
       // frontier_flag_ so the existing dormant re-check below can resurrect them if the map
       // later opens a route in. removed_ids_ still gets the index, because as far as the cost
       // matrix is concerned this cluster has left frontiers_ exactly like any other removal.
-      ROS_WARN("[FrontierFinder] retiring frontier %d to dormant (unreachable).", iter->id_);
+      const int why = retireRequested(*iter);
+      if (why == RETIRE_STALL) {
+        // A stall clock fired: nothing says the cluster is unreachable. Count the retirements of
+        // this REGION (positions, not ids: a revived / re-found cluster gets a new id) and hold it
+        // down longer each time.
+        int n = 1;
+        iter->cooldown_s_ = retire_policy_.record(iter->average_, &n);
+        ROS_WARN("[FrontierFinder] retiring frontier %d to dormant (STALL clock, not a planning "
+                 "failure): retirement #%d of this region, held down %.0f s.", iter->id_, n,
+                 iter->cooldown_s_);
+      } else {
+        iter->cooldown_s_ = 0.0;
+        ROS_WARN("[FrontierFinder] retiring frontier %d to dormant (unreachable: hard A*/kino "
+                 "failure), held down %.0f s.", iter->id_, retire_cooldown_);
+      }
       last_retire_time_ = ros::Time::now();
       iter->retired_at_ = ros::Time::now();
       dormant_frontiers_.push_back(*iter);
+      iter = frontiers_.erase(iter);
+      removed_ids_.push_back(rmv_idx);
+    } else if (trap_purge && std::any_of(iter->viewpoints_.begin(), iter->viewpoints_.end(),
+                                         [this](const Viewpoint& vp) { return traps_.contains(vp.pos_); })) {
+      int in_trap = 0;
+      for (const auto& vp : iter->viewpoints_)
+        if (traps_.contains(vp.pos_)) ++in_trap;
+      trap_vp_removed += in_trap;
+      ++trap_clusters;
+      if (in_trap == int(iter->viewpoints_.size())) ++trap_emptied;
+      Frontier ftr = *iter;
+      ftr.viewpoints_.clear();
+      ftr.costs_.clear();
+      ftr.paths_.clear();
+      trap_resample.push_back(ftr);
       iter = frontiers_.erase(iter);
       removed_ids_.push_back(rmv_idx);
     } else {
@@ -113,7 +182,26 @@ void FrontierFinder::searchFrontiers() {
       ++iter;
     }
   }
+  if (trap_purge) {
+    // Dormant clusters (no cost matrix): just drop the banned viewpoints.
+    for (auto& ftr : dormant_frontiers_) {
+      const size_t before = ftr.viewpoints_.size();
+      ftr.viewpoints_.erase(
+          std::remove_if(ftr.viewpoints_.begin(), ftr.viewpoints_.end(),
+                         [this](const Viewpoint& vp) { return traps_.contains(vp.pos_); }),
+          ftr.viewpoints_.end());
+      if (ftr.viewpoints_.size() != before) {
+        trap_vp_removed += int(before - ftr.viewpoints_.size());
+        ++trap_clusters;
+        if (ftr.viewpoints_.empty()) ++trap_emptied;
+      }
+    }
+    ROS_WARN("[FrontierFinder] trap region marked (%zu trap(s)), r=%.2f m: %d viewpoint(s) removed "
+             "from %d cluster(s); %d cluster(s) left with none", traps_.size(), traps_.radius(),
+             trap_vp_removed, trap_clusters, trap_emptied);
+  }
   pending_retire_.clear();
+  pending_retire_reason_.clear();
   std::cout << "After remove: " << frontiers_.size() << std::endl;
   for (auto iter = dormant_frontiers_.begin(); iter != dormant_frontiers_.end();) {
     // A cluster the watchdog retired stays down for retire_cooldown_ seconds. Without this the
@@ -121,7 +209,8 @@ void FrontierFinder::searchFrontiers() {
     // inside the update box and flickering -- and the planner re-selects the same unreachable
     // cluster under a fresh id, which is the grind measured in 20260908_091850.
     const bool cooling = !iter->retired_at_.isZero() &&
-        (ros::Time::now() - iter->retired_at_).toSec() < retire_cooldown_;
+        (ros::Time::now() - iter->retired_at_).toSec() <
+            (iter->cooldown_s_ > 0.0 ? iter->cooldown_s_ : retire_cooldown_);
     if (!cooling && haveOverlap(iter->box_min_, iter->box_max_, update_min, update_max) &&
         isFrontierChanged(*iter))
       resetFlag(iter, dormant_frontiers_);
@@ -154,7 +243,54 @@ void FrontierFinder::searchFrontiers() {
       }
   splitLargeFrontiers(tmp_frontiers_);
 
+  // Revive clusters retired while the vehicle was stuck (requestReviveRetiredSince). They keep
+  // their cells and frontier_flag_, so they rejoin as if just found: computeFrontiersToVisit()
+  // resamples viewpoints and updateFrontierCostMatrix() costs them as new.
+  if (!pending_revive_since_.isZero()) {
+    int revived = 0;
+    for (auto iter = dormant_frontiers_.begin(); iter != dormant_frontiers_.end();) {
+      if (!iter->retired_at_.isZero() && iter->retired_at_ >= pending_revive_since_) {
+        Frontier ftr = *iter;
+        ftr.retired_at_ = ros::Time();
+        ftr.cooldown_s_ = 0.0;
+        ftr.viewpoints_.clear();
+        ftr.costs_.clear();
+        ftr.paths_.clear();
+        tmp_frontiers_.push_back(ftr);
+        iter = dormant_frontiers_.erase(iter);
+        ++revived;
+      } else {
+        ++iter;
+      }
+    }
+    ROS_WARN("[FrontierFinder] revived %d cluster(s) retired since %.1f s (vehicle was stuck).",
+             revived, pending_revive_since_.toSec());
+    pending_revive_since_ = ros::Time();
+  }
+  // 2026-12-04: trap-purged clusters rejoin for re-sampling (see above).
+  for (auto& ftr : trap_resample) tmp_frontiers_.push_back(ftr);
+
   ROS_WARN_THROTTLE(5.0, "Frontier t: %lf", (ros::Time::now() - t1).toSec());
+}
+
+int FrontierFinder::getRetiredCount() const {
+  int n = 0;
+  for (const auto& f : dormant_frontiers_)
+    if (!f.retired_at_.isZero()) ++n;
+  return n;
+}
+
+void FrontierFinder::markTrap(const Eigen::Vector3d& p) {
+  // 2026-12-04 (batch 23 runs 1 and 10): deferred, like pending_retire_; see searchFrontiers().
+  if (traps_.add(p)) {
+    trap_dirty_ = true;
+    ROS_WARN("[FrontierFinder] trap region recorded at (%.2f %.2f), r=%.2f m; purge at next search.",
+             p.x(), p.y(), traps_.radius());
+  }
+}
+
+void FrontierFinder::requestReviveRetiredSince(const ros::Time& since) {
+  if (pending_revive_since_.isZero() || since < pending_revive_since_) pending_revive_since_ = since;
 }
 
 void FrontierFinder::expandFrontier(
@@ -473,7 +609,16 @@ bool FrontierFinder::hasViewpointNear(const Vector3d& pos, const double& tol) {
   return false;
 }
 
-void FrontierFinder::requestRetireFrontierNear(const Vector3d& viewpoint_pos) {
+void FrontierFinder::requestRetireFrontierNear(const Vector3d& viewpoint_pos, int reason) {
+  // WS-1 2026-11-20: a frozen map says nothing about reachability or coverage.
+  if (freeze_guard_ && edt_env_->sdf_map_->isMapFrozen()) {
+    ROS_WARN_THROTTLE(5.0,
+                      "[FrontierFinder] retirement request for (%.2f %.2f %.2f) ignored: map not "
+                      "updated for %.1f s (frozen).",
+                      viewpoint_pos.x(), viewpoint_pos.y(), viewpoint_pos.z(),
+                      edt_env_->sdf_map_->getMapUpdateAge());
+    return;
+  }
   // Second, independent guard on the same failure the caller's duration test covers, kept here
   // so no future caller can mass-retire either. On 2026-09-07 a crashed vehicle retired 19
   // frontiers in 0.9 s and the emptied list published /exploration_completed at 75.7% coverage.
@@ -495,9 +640,14 @@ void FrontierFinder::requestRetireFrontierNear(const Vector3d& viewpoint_pos) {
   for (const auto& p : pending_retire_)
     if ((p - viewpoint_pos).norm() < 1e-2) return;  // already queued
   pending_retire_.push_back(viewpoint_pos);
-  ROS_WARN("[FrontierFinder] queued retirement of the frontier owning viewpoint "
-           "(%.2f %.2f %.2f): unreachable after repeated A* failure.",
-           viewpoint_pos.x(), viewpoint_pos.y(), viewpoint_pos.z());
+  pending_retire_reason_.push_back(reason);
+  if (reason == RETIRE_STALL)
+    ROS_WARN("[FrontierFinder] queued STALL-clock retirement of the frontier owning viewpoint "
+             "(%.2f %.2f %.2f).", viewpoint_pos.x(), viewpoint_pos.y(), viewpoint_pos.z());
+  else
+    ROS_WARN("[FrontierFinder] queued retirement of the frontier owning viewpoint "
+             "(%.2f %.2f %.2f): unreachable after repeated A*/kino failure.",
+             viewpoint_pos.x(), viewpoint_pos.y(), viewpoint_pos.z());
 }
 
 void FrontierFinder::getTopViewpointsInfo(
@@ -801,11 +951,11 @@ void FrontierFinder::findViewpoints(
 // viewpoint choice but can never take a frontier away and strand coverage.
 void FrontierFinder::sampleViewpoints(Frontier& frontier) {
   int n_total = 0, n_out_map = 0, n_coll = 0, n_clearance = 0, n_low_vis = 0, n_acc = 0;
-  int n_standoff = 0, pass_used = 0;
+  int n_standoff = 0, n_trap = 0, pass_used = 0;
   for (int pass = 0; pass < 2; ++pass) {
     const double standoff = (pass == 0) ? viewpoint_standoff_ : 0.0;
     pass_used = pass;
-    n_total = n_out_map = n_coll = n_clearance = n_low_vis = n_acc = n_standoff = 0;
+    n_total = n_out_map = n_coll = n_clearance = n_low_vis = n_acc = n_standoff = n_trap = 0;
   // Evaluate sample viewpoints on circles, find ones that cover most cells
   for (double rc = candidate_rmin_, dr = (candidate_rmax_ - candidate_rmin_) / candidate_rnum_;
        rc <= candidate_rmax_ + 1e-3; rc += dr)
@@ -829,6 +979,11 @@ void FrontierFinder::sampleViewpoints(Frontier& frontier) {
       }
       if (edt_env_->sdf_map_->getInflateOccupancy(sample_pos) == 1) {
         n_coll++;
+        continue;
+      }
+      // 2026-12-04 (batch 23 runs 1 and 10): never stand inside a confirmed trap region.
+      if (traps_.contains(sample_pos)) {
+        n_trap++;
         continue;
       }
       if (standoff > 0.0) {
@@ -874,8 +1029,8 @@ void FrontierFinder::sampleViewpoints(Frontier& frontier) {
 
   ROS_WARN_THROTTLE(2.0,
       "[FUEL VIEWPOINT DIAG] Generated: %d | Accepted: %d | OutMap: %d | Coll: %d | Standoff: %d "
-      "| Clearance: %d | LowVis: %d | pass %d (standoff %.2f m)",
-      n_total, n_acc, n_out_map, n_coll, n_standoff, n_clearance, n_low_vis, pass_used,
+      "| Trap: %d | Clearance: %d | LowVis: %d | pass %d (standoff %.2f m)",
+      n_total, n_acc, n_out_map, n_coll, n_standoff, n_trap, n_clearance, n_low_vis, pass_used,
       viewpoint_standoff_);
 }
 
@@ -901,6 +1056,43 @@ bool FrontierFinder::isFrontierCovered() {
   if (checkChanges(frontiers_) || checkChanges(dormant_frontiers_)) return true;
 
   return false;
+}
+
+// 2026-11-17 smooth A: see the declaration.
+bool FrontierFinder::isFrontierCovered(const Vector3d& pos, const double& tol, bool& near_covered) {
+  Vector3d update_min, update_max;
+  edt_env_->sdf_map_->getUpdatedBox(update_min, update_max);
+  bool covered = false;
+  near_covered = false;
+
+  auto check = [&](const list<Frontier>& frontiers) {
+    for (const auto& ftr : frontiers) {
+      if (near_covered) return;
+      if (!haveOverlap(ftr.box_min_, ftr.box_max_, update_min, update_max)) continue;
+      bool near = false;
+      for (const auto& vp : ftr.viewpoints_)
+        if ((vp.pos_ - pos).norm() < tol) {
+          near = true;
+          break;
+        }
+      // Once something is covered, only frontiers near the target still matter.
+      if (covered && !near) continue;
+      const int change_thresh = min_view_finish_fraction_ * ftr.cells_.size();
+      int change_num = 0;
+      for (const auto& cell : ftr.cells_) {
+        Eigen::Vector3i idx;
+        edt_env_->sdf_map_->posToIndex(cell, idx);
+        if (!(knownfree(idx) && isNeighborUnknown(idx)) && ++change_num >= change_thresh) {
+          covered = true;
+          if (near) near_covered = true;
+          break;
+        }
+      }
+    }
+  };
+  check(frontiers_);
+  check(dormant_frontiers_);
+  return covered;
 }
 
 bool FrontierFinder::isNearUnknown(const Eigen::Vector3d& pos) {

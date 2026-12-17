@@ -56,12 +56,31 @@ public:
   // How far search() may move the plan origin when the vehicle is parked inside an obstacle.
   double escape_radius_;
 
+  // Escape zone (see SDFMap::setEscapeZone). Only the vehicle's motion planner manages it
+  // (FastExplorationManager sets this on planner_manager_->path_finder_); other instances, such
+  // as ViewNode's cost-matrix A*, only read a zone that is already active.
+  bool manage_escape_ = false;
+  // 2026-11-27: expand only in the start's horizontal plane (no dz neighbours). Off for the
+  // exploration planner; /planning/plan_home sets it so the route is the one flown at cruise z.
+  bool planar_ = false;
+  // 2026-11-27: false = never use an active escape zone (SDFMap::isEscapePassable), so the
+  // search only stands on cells outside the inflation. Default true: the old behaviour.
+  bool allow_escape_ = true;
+  // Did the last search() start inside the inflated band, and did it get out through the zone?
+  bool lastStartBlocked() const { return start_blocked_; }
+  bool lastUsedEscape() const { return used_escape_; }
+
 private:
   void backtrack(const NodePtr& end_node, const Eigen::Vector3d& end);
   void posToIndex(const Eigen::Vector3d& pt, Eigen::Vector3i& idx);
-  // A cell A* is allowed to stand on: inside the search box, not inflated-occupied, not unknown.
-  // Mirrors the neighbour test in search() exactly -- keep the two in step.
+  // A cell A* is allowed to stand on: isFree(pt, true). The neighbour test in searchCore() uses
+  // the same isFree(), so the two cannot drift apart.
   bool isAdmissible(const Eigen::Vector3d& pt);
+  // In the box, known, and outside the inflation -- or, with allow_escape, inside an active
+  // escape zone with enough raw clearance (SDFMap::isEscapePassable).
+  bool isFree(const Eigen::Vector3d& pt, bool allow_escape);
+  int searchCore(const Eigen::Vector3d& search_start, const Eigen::Vector3d& end_pt, bool nudged,
+                 const Eigen::Vector3d& start_pt);
   // Nearest admissible cell to `from` within escape_radius_. Used to rescue a plan whose start
   // is buried in the inflated band; see the comment at the top of search().
   bool findNearestAdmissible(const Eigen::Vector3d& from, Eigen::Vector3d& out);
@@ -82,6 +101,9 @@ private:
 
   // parameter
   double margin_;
+  bool start_blocked_ = false, used_escape_ = false;
+  double escape_zone_radius_, escape_margin_, escape_min_clearance_, escape_max_clearance_;
+  double escape_ttl_;
   int allocate_num_;
   double tie_breaker_;
   double resolution_, inv_resolution_;

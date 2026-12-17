@@ -10,6 +10,10 @@ PerceptionUtils::PerceptionUtils(ros::NodeHandle& nh) {
   nh.param("perception_utils/right_angle", right_angle_, -1.0);
   nh.param("perception_utils/max_dist", max_dist_, -1.0);
   nh.param("perception_utils/vis_dist", vis_dist_, -1.0);
+  nh.param("perception_utils/lidar_pitch", lidar_pitch_, 0.0);
+  nh.param("perception_utils/lidar_el_min", lidar_el_min_, 0.0);
+  nh.param("perception_utils/lidar_el_max", lidar_el_max_, 0.0);
+  lidar_tilted_model_ = is_lidar_ && lidar_el_max_ > lidar_el_min_;
 
   n_top_ << 0.0, sin(M_PI_2 - top_angle_), cos(M_PI_2 - top_angle_);
   n_bottom_ << 0.0, -sin(M_PI_2 - top_angle_), cos(M_PI_2 - top_angle_);
@@ -87,6 +91,16 @@ bool PerceptionUtils::insideFOV(const Vector3d& point) {
   double dist = dir.norm();
   if (dist > max_dist_) return false;
 
+  if (lidar_tilted_model_) {
+    // Direction in the yaw-only body frame, then in the pitched sensor frame (R_y(pitch)^T),
+    // whose own elevation must lie inside the sensor's [el_min, el_max].
+    const double c = cos(yaw_), s = sin(yaw_);
+    const double bx = c * dir.x() + s * dir.y(), by = -s * dir.x() + c * dir.y(), bz = dir.z();
+    const double cp = cos(lidar_pitch_), sp = sin(lidar_pitch_);
+    const double vx = cp * bx - sp * bz, vz = sp * bx + cp * bz;
+    const double el = std::atan2(vz, std::sqrt(vx * vx + by * by));
+    return el >= lidar_el_min_ && el <= lidar_el_max_;
+  }
   if (is_lidar_) {
     // 360-degree horizontal LiDAR coverage: check vertical elevation angle
     double dz = std::abs(dir.z());

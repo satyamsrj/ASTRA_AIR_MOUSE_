@@ -1,5 +1,7 @@
 // #include <fstream>
 #include <plan_manage/planner_manager.h>
+#include <cstdio>
+#include <string>
 #include <plan_env/sdf_map.h>
 #include <plan_env/raycast.h>
 
@@ -37,6 +39,13 @@ void FastPlannerManager::initPlanModules(ros::NodeHandle& nh) {
   nh.param("manager/control_points_distance", pp_.ctrl_pt_dist, -1.0);
   nh.param("manager/bspline_degree", pp_.bspline_degree_, 3);
   nh.param("manager/min_time", pp_.min_time_, false);
+  nh.param("manager/validate_traj", pp_.validate_traj_, true);
+  nh.param("manager/validate_dt", pp_.validate_dt_, 0.02);
+  nh.param("manager/validate_band_tol", pp_.validate_band_tol_, 0.03);
+  nh.param("manager/validate_reject_unknown", pp_.validate_reject_unknown_, false);
+  nh.param("manager/validate_enforce_feasibility", pp_.validate_enforce_feasibility_, false);
+  nh.param("sdf_map/obstacles_inflation", pp_.obstacles_inflation_, 0.4);
+  if (!(pp_.validate_dt_ > 0.0)) pp_.validate_dt_ = 0.02;
 
   bool use_geometric_path, use_kinodynamic_path, use_topo_path, use_optimization,
       use_active_perception;
@@ -107,7 +116,10 @@ bool FastPlannerManager::checkTrajCollision(double& distance) {
   while (radius < 6.0 && t_now + fut_t < local_data_.duration_) {
     fut_pt = local_data_.position_traj_.evaluateDeBoorT(t_now + fut_t);
     // double dist = edt_environment_->sdf_map_->getDistance(fut_pt);
-    if (sdf_map_->getInflateOccupancy(fut_pt) == 1) {
+    // An active escape zone (SDFMap::setEscapeZone, set by A* when the vehicle is standing in
+    // the inflated band) accepts its own cells, or the path A* just returned would be rejected
+    // here and the vehicle would stay where it is.
+    if (sdf_map_->getInflateOccupancy(fut_pt) == 1 && !sdf_map_->isEscapePassable(fut_pt)) {
       distance = radius;
       // std::cout << "collision at: " << fut_pt.transpose() << ", dist: " << dist << std::endl;
       std::cout << "collision at: " << fut_pt.transpose() << std::endl;
@@ -117,6 +129,94 @@ bool FastPlannerManager::checkTrajCollision(double& distance) {
     fut_t += 0.02;
   }
 
+  return true;
+}
+
+// 2026-11-22: planExploreTraj() and kinodynamicReplan() accept whatever the B-spline optimiser
+// returns. Its obstacle term (optimization/dist0) and its vel/acc terms are SOFT costs, and the
+// upstream feasibility / time-reallocation step is commented out, so a trajectory that cuts
+// into the 0.40 m inflated band was published, flown, and only then caught by safetyCallback()
+// -- a "collision detected" replan with the vehicle already moving toward the wall (stop-go
+// jerk plus a contact when the catch comes late). This checks the whole trajectory first; the
+// caller keeps flying the previous (already validated) trajectory and replans on rejection.
+bool FastPlannerManager::validateLocalTraj(std::string& reason) {
+  if (!pp_.validate_traj_) return true;
+
+  NonUniformBspline& traj = local_data_.position_traj_;
+  const double dur = traj.getTimeSum();
+  if (!(dur > 0.0)) {
+    reason = "zero-length trajectory";
+    return false;
+  }
+
+  char buf[200];
+  const double max_r = pp_.obstacles_inflation_ + 0.1;
+  const Eigen::Vector3d p0 = traj.evaluateDeBoorT(0.0);
+
+  // A vehicle that already stands inside the band (tracking error, drift) must still be able
+  // to plan its way out, so samples are accepted while the trajectory is still in the band it
+  // started in AND is not getting closer to the nearest wall. Once it has left the band, any
+  // re-entry is a rejection.
+  bool in_start_band = sdf_map_->getInflateOccupancy(p0) == 1 && !sdf_map_->isEscapePassable(p0);
+  double best_clear = in_start_band ? sdf_map_->getRawClearance(p0, max_r) : 0.0;
+
+  for (double t = 0.0; t <= dur + 1e-6; t += pp_.validate_dt_) {
+    const double tt = std::min(t, dur);
+    const Eigen::Vector3d p = traj.evaluateDeBoorT(tt);
+
+    const bool inflated =
+        sdf_map_->getInflateOccupancy(p) == 1 && !sdf_map_->isEscapePassable(p);
+    if (inflated) {
+      if (in_start_band) {
+        const double c = sdf_map_->getRawClearance(p, max_r);
+        if (c + pp_.validate_band_tol_ >= best_clear) {
+          best_clear = std::max(best_clear, c);
+          continue;
+        }
+        snprintf(buf, sizeof(buf),
+                 "moves toward a wall inside the band at t=%.2f/%.2f s (%.2f %.2f %.2f): "
+                 "clearance %.2f m < %.2f m",
+                 tt, dur, p(0), p(1), p(2), c, best_clear);
+        reason = buf;
+        return false;
+      }
+      snprintf(buf, sizeof(buf),
+               "enters the inflated band at t=%.2f/%.2f s (%.2f %.2f %.2f), raw clearance %.2f m",
+               tt, dur, p(0), p(1), p(2), sdf_map_->getRawClearance(p, max_r));
+      reason = buf;
+      return false;
+    }
+    in_start_band = false;
+
+    if (pp_.validate_reject_unknown_ && sdf_map_->getOccupancy(p) == SDFMap::UNKNOWN) {
+      snprintf(buf, sizeof(buf), "passes UNKNOWN space at t=%.2f/%.2f s (%.2f %.2f %.2f)", tt,
+               dur, p(0), p(1), p(2));
+      reason = buf;
+      return false;
+    }
+  }
+
+  // Dynamic limits. Reported always (so logs show how often the soft limits are broken),
+  // enforced only with manager/validate_enforce_feasibility.
+  NonUniformBspline vel = traj.getDerivative();
+  NonUniformBspline acc = vel.getDerivative();
+  double v_max = 0.0, a_max = 0.0;
+  for (double t = 0.0; t <= dur + 1e-6; t += pp_.validate_dt_) {
+    const double tt = std::min(t, dur);
+    v_max = std::max(v_max, Eigen::Vector3d(vel.evaluateDeBoorT(tt)).norm());
+    a_max = std::max(a_max, Eigen::Vector3d(acc.evaluateDeBoorT(tt)).norm());
+  }
+  if (v_max > pp_.accept_vel_ || a_max > pp_.accept_acc_) {
+    ROS_WARN_THROTTLE(1.0,
+        "[validate] trajectory over limits: |v| %.2f (accept %.2f), |a| %.2f (accept %.2f)%s",
+        v_max, pp_.accept_vel_, a_max, pp_.accept_acc_,
+        pp_.validate_enforce_feasibility_ ? " -> rejected" : "");
+    if (pp_.validate_enforce_feasibility_) {
+      snprintf(buf, sizeof(buf), "over dynamic limits: |v| %.2f, |a| %.2f", v_max, a_max);
+      reason = buf;
+      return false;
+    }
+  }
   return true;
 }
 

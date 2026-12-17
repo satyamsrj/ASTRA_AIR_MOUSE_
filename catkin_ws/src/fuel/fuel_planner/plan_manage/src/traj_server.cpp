@@ -5,6 +5,7 @@
 #include "std_msgs/Empty.h"
 #include "visualization_msgs/Marker.h"
 #include <ros/ros.h>
+#include <limits>
 #include <std_msgs/Bool.h>
 #include <poly_traj/polynomial_traj.h>
 #include <active_perception/perception_utils.h>
@@ -39,15 +40,116 @@ bool receive_traj_ = false;
 // both drive the guard at once and the vehicle would sit between two setpoints. Handing the
 // topic over cleanly is what makes RETURN possible at all.
 bool exploration_done_ = false;
+bool mission_stop_ = false;
 double replan_time_;
 // Fixed-altitude 2D flight: hard Z pin, camera_init frame (world = z_cruise_ + 0.1). Initialized
 // here as well as from the param server because cmd_timer is created before the params are read in
 // main() -- cmdCallback's `if (!receive_traj_) return;` guard means it cannot actually publish that
 // early today, but a 0.0 default would mean commanding Z=0 if that guard ever changed.
 double z_cruise_ = 1.4;
+// A bspline whose start_time is already this far in the past (planning stalled) would make
+// cmdCallback's first tick fall into the t_cur >= traj_duration_ branch and command the spline's
+// END point, i.e. a multi-metre jump flown at full PX4 speed. Such a spline is re-timed to now if
+// it still starts at the vehicle (within max_retime_offset_, XY), otherwise rejected.
+double max_start_lateness_ = 0.5;  // [s]
+double max_retime_offset_ = 0.5;   // [m]
+// True from the moment a new trajectory is accepted until cmdCallback has ticked inside it.
+bool new_traj_ = false;
+
+// ---- 2026-11-17 smooth A (PLANNING_DOCS/jerky_motion_diagnosis_2026-11-17.md causes 1, 5, 6) ----
+// Hand-over bridge. replanCallback cuts traj_duration_ short of the spline's own length when a
+// replan is announced. If the new trajectory is late, the old code then commanded the cut point
+// with velocity and acceleration zeroed: a 0.6 -> 0 -> 0.6 m/s dip in ~0.2 s, 17-19 times a run.
+// Now, ONLY when the trajectory was cut (a replan is pending), the command keeps going for
+// bridge_time_ (<= 0.3 s) along the OLD spline past the cut (the motion the planner already
+// collision-checked; past the spline's natural end, along its end velocity with a = 0), then
+// brakes smoothly to a stop along the bridge-end velocity (cosine speed ramp, peak deceleration
+// bridge_brake_acc_) and holds there. A trajectory that runs to its natural end, or a cut
+// followed by the planner's NO_FRONTIER (FINISH) signal, keeps the original behaviour: hold the
+// end point with v = a = 0.
+double traj_full_duration_ = 0.0;  // natural length of the current spline [s]
+double bridge_time_ = 0.3;         // [s], clamped to [0, 0.3]
+double bridge_brake_acc_ = 1.5;    // [m/s^2] peak decel of the stop (0.6 m/s: 0.63 s, 0.19 m)
+bool finish_hold_ = false;         // planner reported NO_FRONTIER: stop, do not bridge
+bool finish_hold_latched_ = false;
+Eigen::Vector3d finish_hold_pos_ = Eigen::Vector3d::Zero();
+// Switch blend: when a new trajectory takes over mid-flight, the offset between the last
+// command and the new spline (position, velocity, acceleration) fades out over blend_time_
+// with a cosine weight, so the command has no step. Offsets above blend_max_offset_ (XY) are
+// not blended (a reseed from odometry is meant to jump; the stale guard above bounds it).
+double blend_time_ = 0.25;        // [s]
+double blend_max_offset_ = 0.15;  // [m]
+bool pending_blend_ = false, blend_active_ = false;
+ros::Time blend_start_;
+Eigen::Vector3d blend_dp_, blend_dv_, blend_da_;
+// Last command actually sent (planning frame, before loop correction).
+bool have_last_out_ = false;
+Eigen::Vector3d last_out_pos_, last_out_vel_, last_out_acc_;
+ros::Time last_out_time_;
+// Yaw-rate cap. FUEL commanded up to 6.2 rad/s (PX4 MC_YAWRATE_MAX is 60 deg/s); 25 of 51
+// speed dips were in turns above 0.5 rad/s. The published yaw is rate-limited from the LAST
+// PUBLISHED yaw, so it stays continuous across trajectory switches and the bridge.
+double max_yaw_rate_ = 0.8;  // [rad/s]
+bool yaw_out_init_ = false;
+double yaw_out_ = 0.0;
+ros::Time yaw_out_time_;
+// Hard XY speed cap on the velocity feed-forward (max_vel x factor). The B-spline optimiser
+// treats max_vel as a soft cost: FUEL's own command exceeded 0.66 m/s 13.5 % of the time on
+// 2026-11-16. Position is NOT re-timed (that would desynchronise the planner's replan seed).
+double max_vel_cap_ = 0.66;  // [m/s]; <= 0 disables
+
+double wrapAngle(double a) {
+  while (a > M_PI) a -= 2.0 * M_PI;
+  while (a < -M_PI) a += 2.0 * M_PI;
+  return a;
+}
+
+// Old-trajectory state at time t, extended past its natural end at constant end velocity.
+void oldTrajState(double t, Eigen::Vector3d& p, Eigen::Vector3d& v, Eigen::Vector3d& a) {
+  if (t <= traj_full_duration_) {
+    p = traj_[0].evaluateDeBoorT(t);
+    v = traj_[1].evaluateDeBoorT(t);
+    a = traj_[2].evaluateDeBoorT(t);
+  } else {
+    v = traj_[1].evaluateDeBoorT(traj_full_duration_);
+    p = Eigen::Vector3d(traj_[0].evaluateDeBoorT(traj_full_duration_)) +
+        v * (t - traj_full_duration_);
+    a.setZero();
+  }
+}
+
+// Bridge state tau seconds after the cut (traj_duration_). See bridge_time_ above.
+void evalBridge(double tau, Eigen::Vector3d& pos, Eigen::Vector3d& vel, Eigen::Vector3d& acc) {
+  const double tb = bridge_time_;
+  if (tau <= tb) {
+    oldTrajState(traj_duration_ + tau, pos, vel, acc);
+    return;
+  }
+  Eigen::Vector3d pb, v0, ab;
+  oldTrajState(traj_duration_ + tb, pb, v0, ab);
+  acc.setZero();
+  const double s0 = v0.norm();
+  if (s0 < 1e-3 || bridge_brake_acc_ <= 0.0) {
+    pos = pb;
+    vel.setZero();
+    return;
+  }
+  const Eigen::Vector3d u = v0 / s0;
+  const double td = M_PI * s0 / (2.0 * bridge_brake_acc_);  // peak decel = bridge_brake_acc_
+  const double tc = std::min(tau - tb, td);
+  const double ph = M_PI * tc / td;
+  pos = pb + u * (0.5 * s0 * (tc + td / M_PI * sin(ph)));
+  vel = u * (0.5 * s0 * (1.0 + cos(ph)));
+  if (tc < td) acc = -u * (s0 * M_PI / (2.0 * td) * sin(ph));
+}
 
 // Executed traj, commanded and real ones
 vector<Eigen::Vector3d> traj_cmd_, traj_real_;
+// Running length of the commanded path. traj_cmd_ is capped below (it only feeds the
+// travel_traj marker), so the end-of-flight report must not re-integrate it.
+double traj_cmd_len_ = 0.0;
+// Last commanded position, for the path length and energy; the trail itself keeps fewer points.
+Eigen::Vector3d last_cmd_pos_ = Eigen::Vector3d::Zero();
 
 // Data for benchmark comparison
 ros::Time start_time, end_time, last_time;
@@ -187,6 +289,7 @@ void newCallback(std_msgs::Empty msg) {
   // Clear the executed traj data
   traj_cmd_.clear();
   traj_real_.clear();
+  traj_cmd_len_ = 0.0;
 }
 
 void odomCallbck(const nav_msgs::Odometry& msg) {
@@ -210,6 +313,8 @@ void pgTVioCallback(geometry_msgs::Pose msg) {
 }
 
 void visCallback(const ros::TimerEvent& e) {
+  // 2026-11-02: rebuilding the Marker from every point is wasted work with nobody listening.
+  if (traj_pub.getNumSubscribers() == 0) return;
   // Draw the executed traj (desired state)
   // displayTrajWithColor(traj_cmd_, 0.05, Eigen::Vector4d(1, 0, 0, 1), pub_traj_id_);
   // displayTrajWithColor(traj_cmd_, 0.05, Eigen::Vector4d(0, 1, 0, 1), pub_traj_id_);
@@ -224,6 +329,16 @@ void bsplineCallback(const bspline::BsplineConstPtr& msg) {
   // Received traj should have ascending traj_id
   if (msg->traj_id <= traj_id_) {
     ROS_ERROR("out of order bspline.");
+    return;
+  }
+
+  // A malformed trajectory would make every 100 Hz evaluateDeBoorT in cmdCallback read past
+  // the control points; keep flying the previous one instead (the FSM replans anyway).
+  const size_t n_pos = msg->pos_pts.size(), n_yaw = msg->yaw_pts.size();
+  if (msg->order < 1 || n_pos < size_t(msg->order) + 1 ||
+      msg->knots.size() != n_pos + msg->order + 1 || n_yaw < 4 || !(msg->yaw_dt > 0.0)) {
+    ROS_ERROR("[Traj server] malformed bspline %ld ignored: order %d, %zu points, %zu knots, "
+              "%zu yaw points.", long(msg->traj_id), msg->order, n_pos, msg->knots.size(), n_yaw);
     return;
   }
 
@@ -245,7 +360,49 @@ void bsplineCallback(const bspline::BsplineConstPtr& msg) {
   for (int i = 0; i < msg->yaw_pts.size(); ++i)
     yaw_pts(i, 0) = msg->yaw_pts[i];
   NonUniformBspline yaw_traj(yaw_pts, 3, msg->yaw_dt);
-  start_time_ = msg->start_time;
+
+  // Stale trajectory guard: see max_start_lateness_. The yaw spline shares start_time_, so
+  // re-timing here keeps yaw consistent with position.
+  ros::Time new_start_time = msg->start_time;
+  const double late = (ros::Time::now() - new_start_time).toSec();
+  // 2026-11-17 smooth A: exploration_node now always stamps start_time = the instant its start
+  // state was taken from the old trajectory, so a slow plan arrives "late" by design. If the
+  // spline evaluated at its own timing lines up with the last command (within
+  // blend_max_offset_, XY), keep that timing: re-timing it to now would replay it from a point
+  // the command has already passed (a backward step of v * late). Otherwise the guard below.
+  bool keep_timing = false;
+  if (late > max_start_lateness_ && have_last_out_ && late < pos_traj.getTimeSum() - 0.1) {
+    const double dt = std::min(std::max((ros::Time::now() - last_out_time_).toSec(), 0.0), 0.05);
+    const Eigen::Vector3d ref = last_out_pos_ + last_out_vel_ * dt;
+    const Eigen::Vector3d pl = pos_traj.evaluateDeBoorT(late);
+    const double d = Eigen::Vector2d(pl(0) - ref(0), pl(1) - ref(1)).norm();
+    if (d <= blend_max_offset_) {
+      keep_timing = true;
+      ROS_WARN("[Traj server] bspline %ld started %.2f s ago and lines up with the last command "
+               "(%.2f m): kept its timing.", long(msg->traj_id), late, d);
+    }
+  }
+  if (late > max_start_lateness_ && !keep_timing) {
+    Eigen::Vector3d p0 = pos_traj.evaluateDeBoorT(0.0);
+    // No odometry yet means the offset is unknown, which is treated as too far.
+    double offset = std::numeric_limits<double>::infinity();
+    if (!odom.header.stamp.isZero()) {
+      offset = Eigen::Vector2d(p0(0) - odom.pose.pose.position.x, p0(1) - odom.pose.pose.position.y)
+                   .norm();  // XY only: Z is pinned to z_cruise_ in cmdCallback
+    }
+    if (offset <= max_retime_offset_) {
+      ROS_WARN("[Traj server] bspline %ld started %.2f s ago but begins %.2f m from the vehicle: "
+               "re-timed to now.", long(msg->traj_id), late, offset);
+      new_start_time = ros::Time::now();
+    } else {
+      ROS_WARN("[Traj server] late bspline %ld rejected: started %.2f s ago, begins %.2f m from the "
+               "vehicle (limits %.2f s / %.2f m).", long(msg->traj_id), late, offset,
+               max_start_lateness_, max_retime_offset_);
+      return;
+    }
+  }
+
+  start_time_ = new_start_time;
   traj_id_ = msg->traj_id;
 
   traj_.clear();
@@ -256,8 +413,16 @@ void bsplineCallback(const bspline::BsplineConstPtr& msg) {
   traj_.push_back(yaw_traj.getDerivative());
   traj_.push_back(traj_[2].getDerivative());
   traj_duration_ = traj_[0].getTimeSum();
+  // 2026-11-17 smooth A: remember the natural length (a cut by replanCallback is what enables
+  // the bridge), clear any NO_FRONTIER hold, and blend from the last command on the next tick.
+  traj_full_duration_ = traj_duration_;
+  finish_hold_ = false;
+  finish_hold_latched_ = false;
+  pending_blend_ = have_last_out_;
+  blend_active_ = false;
 
   receive_traj_ = true;
+  new_traj_ = true;
 
   // Record the start time of flight
   if (start_time.isZero()) {
@@ -266,11 +431,39 @@ void bsplineCallback(const bspline::BsplineConstPtr& msg) {
   }
 }
 
+// 2026-11-17 smooth A: exploration_node reports NO_FRONTIER (entering FINISH) on
+// /planning/finish_hold. The pending cut is then the genuine end of the flight, so keep the
+// original stop (see finish_hold_). A later bspline (FINISH re-check found work) clears it.
+void finishHoldCallback(const std_msgs::Empty& msg) {
+  if (!finish_hold_) ROS_WARN("[Traj server] planner reported NO_FRONTIER: no hand-over bridge.");
+  finish_hold_ = true;
+}
+
 void explorationCompletedCallback(const std_msgs::Bool::ConstPtr& msg) {
+  if (!msg->data) {  // FSM re-armed a too-early finish: take the topic back (not after a mission stop)
+    if (exploration_done_ && !mission_stop_) {
+      exploration_done_ = false;
+      ROS_WARN("[Traj server] exploration re-armed: resuming /planning/pos_cmd.");
+    }
+    return;
+  }
   if (msg->data && !exploration_done_) {
     exploration_done_ = true;
     ROS_WARN("[Traj server] exploration complete: releasing /planning/pos_cmd to the mission "
              "layer for the return leg.");
+  }
+}
+
+// The mission's stop request releases the topic too. /exploration_completed alone is not
+// enough: it comes from exploration_node, and when that process dies the last setpoint here
+// kept streaming at 100 Hz and out-voted the mission's return commands (2026-10-16 runs
+// _163708 and _171429: the vehicle hovered through the whole return, then landed 13-17 m from
+// the pad).
+void stopExplorationCallback(const std_msgs::Bool::ConstPtr& msg) {
+  if (msg->data) mission_stop_ = true;
+  if (msg->data && !exploration_done_) {
+    exploration_done_ = true;
+    ROS_WARN("[Traj server] stop requested by the mission layer: releasing /planning/pos_cmd.");
   }
 }
 
@@ -285,6 +478,20 @@ void cmdCallback(const ros::TimerEvent& e) {
   Eigen::Vector3d pos, vel, acc, jer;
   double yaw, yawdot;
 
+  // Second safety net: a freshly received trajectory that is already over must not be answered
+  // with a jump to its end point. Hold the previous command until a trajectory we can actually
+  // fly arrives.
+  if (new_traj_) {
+    if (t_cur >= traj_duration_) {
+      ROS_WARN_THROTTLE(1, "[Traj server] new trajectory %d already expired (t_cur %.2f >= %.2f): "
+                           "holding previous command.", traj_id_, t_cur, traj_duration_);
+      cmd.header.stamp = time_now;
+      pos_cmd_pub.publish(cmd);
+      return;
+    }
+    if (t_cur >= 0.0) new_traj_ = false;
+  }
+
   if (t_cur < traj_duration_ && t_cur >= 0.0) {
     // Current time within range of planned traj
     pos = traj_[0].evaluateDeBoorT(t_cur);
@@ -294,22 +501,98 @@ void cmdCallback(const ros::TimerEvent& e) {
     yawdot = traj_[4].evaluateDeBoorT(t_cur)[0];
     jer = traj_[5].evaluateDeBoorT(t_cur);
   } else if (t_cur >= traj_duration_) {
-    // Current time exceed range of planned traj
-    // keep publishing the final position and yaw
-    pos = traj_[0].evaluateDeBoorT(traj_duration_);
-    vel.setZero();
-    acc.setZero();
-    yaw = traj_[3].evaluateDeBoorT(traj_duration_)[0];
-    yawdot = 0.0;
+    // 2026-11-17 smooth A: a trajectory cut by replanCallback (traj_duration_ shorter than the
+    // spline) means the next trajectory is late. Bridge instead of zeroing v and a mid-flight;
+    // see bridge_time_. Natural end, or NO_FRONTIER: original behaviour below.
+    const bool cut = traj_duration_ < traj_full_duration_ - 1e-3;
+    if (cut && bridge_time_ > 0.0 && !finish_hold_) {
+      const double tau = t_cur - traj_duration_;
+      evalBridge(tau, pos, vel, acc);
+      jer.setZero();
+      // Yaw follows the old yaw spline through the bridge window, then holds.
+      const double ty = std::min(traj_duration_ + std::min(tau, bridge_time_), traj_full_duration_);
+      yaw = traj_[3].evaluateDeBoorT(ty)[0];
+      yawdot = (tau < bridge_time_ && ty < traj_full_duration_) ? traj_[4].evaluateDeBoorT(ty)[0] : 0.0;
+      ROS_WARN_THROTTLE(1.0, "[Traj server] trajectory %d ended %.2f s before the next one: "
+                             "bridging at %.2f m/s.", traj_id_, t_cur - traj_duration_, vel.norm());
+    } else if (cut && finish_hold_ && t_cur - traj_duration_ > 0.02) {
+      // NO_FRONTIER arrived while bridging: stop where the command is now (no jump back to
+      // the cut point), v = a = 0.
+      if (!finish_hold_latched_) {
+        if (have_last_out_)
+          finish_hold_pos_ = last_out_pos_;
+        else
+          finish_hold_pos_ = traj_[0].evaluateDeBoorT(traj_duration_);
+        finish_hold_latched_ = true;
+      }
+      pos = finish_hold_pos_;
+      vel.setZero();
+      acc.setZero();
+      jer.setZero();
+      yaw = traj_[3].evaluateDeBoorT(traj_duration_)[0];
+      yawdot = 0.0;
+    } else {
+      // Current time exceed range of planned traj
+      // keep publishing the final position and yaw
+      pos = traj_[0].evaluateDeBoorT(traj_duration_);
+      vel.setZero();
+      acc.setZero();
+      jer.setZero();  // 2026-11-17 smooth A: was left uninitialised (only fed the energy sum)
+      yaw = traj_[3].evaluateDeBoorT(traj_duration_)[0];
+      yawdot = 0.0;
+    }
 
     // Report info of the whole flight
-    double len = calcPathLength(traj_cmd_);
+    double len = traj_cmd_len_;
     double flight_t = (end_time - start_time).toSec();
     ROS_WARN_THROTTLE(2, "flight time: %lf, path length: %lf, mean vel: %lf, energy is: % lf ", flight_t,
                       len, len / flight_t, energy);
   } else {
-    cout << "[Traj server]: invalid time." << endl;
+    // 2026-11-17 smooth A: t_cur < 0 (trajectory starts in the future) used to fall through
+    // and publish uninitialised pos/vel/acc. Re-send the previous command instead.
+    ROS_WARN_THROTTLE(1.0, "[Traj server]: invalid time (t_cur %.3f): holding previous command.",
+                      t_cur);
+    cmd.header.stamp = time_now;
+    pos_cmd_pub.publish(cmd);
+    return;
   }
+
+  // 2026-11-17 smooth A: switch blend (see blend_time_). Offsets are measured on the first tick
+  // inside the new trajectory against the last command extrapolated to now.
+  if (pending_blend_) {
+    pending_blend_ = false;
+    blend_active_ = false;
+    if (have_last_out_ && blend_time_ > 0.0) {
+      const double dt = std::min(std::max((time_now - last_out_time_).toSec(), 0.0), 0.05);
+      const Eigen::Vector3d dp = last_out_pos_ + last_out_vel_ * dt - pos;
+      if (Eigen::Vector2d(dp(0), dp(1)).norm() <= blend_max_offset_) {
+        blend_dp_ = dp;
+        blend_dv_ = last_out_vel_ - vel;
+        blend_da_ = last_out_acc_ - acc;
+        blend_start_ = time_now;
+        blend_active_ = true;
+      } else {
+        ROS_WARN("[Traj server] trajectory %d starts %.2f m from the last command: not blended.",
+                 traj_id_, Eigen::Vector2d(dp(0), dp(1)).norm());
+      }
+    }
+  }
+  if (blend_active_) {
+    const double tb = (time_now - blend_start_).toSec();
+    if (tb >= blend_time_) {
+      blend_active_ = false;
+    } else {
+      const double w = 0.5 * (1.0 + cos(M_PI * std::max(tb, 0.0) / blend_time_));
+      pos += w * blend_dp_;
+      vel += w * blend_dv_;
+      acc += w * blend_da_;
+    }
+  }
+  last_out_pos_ = pos;
+  last_out_vel_ = vel;
+  last_out_acc_ = acc;
+  last_out_time_ = time_now;
+  have_last_out_ = true;
 
   if (isLoopCorrection) {
     pos = R_loop.transpose() * (pos - T_loop);
@@ -319,6 +602,36 @@ void cmdCallback(const ros::TimerEvent& e) {
     Eigen::Vector3d yaw_dir(cos(yaw), sin(yaw), 0);
     yaw_dir = R_loop.transpose() * yaw_dir;
     yaw = atan2(yaw_dir[1], yaw_dir[0]);
+  }
+
+  // 2026-11-17 smooth A: yaw-rate cap, continuous across switches (see max_yaw_rate_).
+  if (max_yaw_rate_ > 0.0) {
+    if (!yaw_out_init_) {
+      yaw_out_ = wrapAngle(yaw);
+      yaw_out_time_ = time_now;
+      yaw_out_init_ = true;
+    }
+    const double dt = std::min(std::max((time_now - yaw_out_time_).toSec(), 0.0), 0.1);
+    const double err = wrapAngle(yaw - yaw_out_);
+    const double max_step = max_yaw_rate_ * dt;
+    if (std::fabs(err) <= max_step) {
+      yaw_out_ = wrapAngle(yaw);
+      yawdot = std::min(std::max(yawdot, -max_yaw_rate_), max_yaw_rate_);
+    } else {
+      yaw_out_ = wrapAngle(yaw_out_ + (err > 0.0 ? max_step : -max_step));
+      yawdot = err > 0.0 ? max_yaw_rate_ : -max_yaw_rate_;
+    }
+    yaw_out_time_ = time_now;
+    yaw = yaw_out_;
+  }
+
+  // 2026-11-17 smooth A: hard XY cap on the velocity feed-forward (see max_vel_cap_).
+  if (max_vel_cap_ > 0.0) {
+    const double sxy = std::hypot(vel(0), vel(1));
+    if (sxy > max_vel_cap_) {
+      vel(0) *= max_vel_cap_ / sxy;
+      vel(1) *= max_vel_cap_ / sxy;
+    }
   }
 
   cmd.header.stamp = time_now;
@@ -359,17 +672,24 @@ void cmdCallback(const ros::TimerEvent& e) {
   if (traj_cmd_.size() == 0) {
     // Add the first position
     traj_cmd_.push_back(pos);
-  } else if ((pos - traj_cmd_.back()).norm() > 1e-6) {
-    // Add new different commanded position
-    traj_cmd_.push_back(pos);
+    last_cmd_pos_ = pos;
+  } else if ((pos - last_cmd_pos_).norm() > 1e-6) {
+    // Add new different commanded position. The length and energy see every command; the trail
+    // keeps a point per 2 cm of motion (12-30 a second at the 0.6 m/s cap instead of ~100).
+    traj_cmd_len_ += (pos - last_cmd_pos_).norm();
+    last_cmd_pos_ = pos;
+    if ((pos - traj_cmd_.back()).norm() > 0.02) traj_cmd_.push_back(pos);
     double dt = (time_now - last_time).toSec();
     energy += jer.squaredNorm() * dt;
     end_time = ros::Time::now();
   }
   last_time = time_now;
 
-  // if (traj_cmd_.size() > 100000)
-  //   traj_cmd_.erase(traj_cmd_.begin(), traj_cmd_.begin() + 1000);
+  // 2026-11-02: /planning/new is never published, so nothing ever cleared traj_cmd_ and the 4 Hz
+  // travel_traj marker grew with flight time (~100 points per second of motion). With the 2 cm
+  // spacing above a 10-minute mission is ~7-18k points; past 20000 the oldest 1000 go (like
+  // traj_real_) as a backstop. The report's path length is accumulated in traj_cmd_len_.
+  if (traj_cmd_.size() > 20000) traj_cmd_.erase(traj_cmd_.begin(), traj_cmd_.begin() + 1000);
 }
 
 void test() {
@@ -476,6 +796,9 @@ int main(int argc, char** argv) {
 
   ros::Subscriber expl_done_sub =
       node.subscribe("/exploration_completed", 1, explorationCompletedCallback);
+  ros::Subscriber stop_sub = node.subscribe("/mission/stop_exploration", 1, stopExplorationCallback);
+  // 2026-11-17 smooth A: NO_FRONTIER from exploration_node (see finishHoldCallback).
+  ros::Subscriber finish_sub = node.subscribe("/planning/finish_hold", 10, finishHoldCallback);
 
   cmd_vis_pub = node.advertise<visualization_msgs::Marker>("planning/position_cmd_vis", 10);
   pos_cmd_pub = node.advertise<quadrotor_msgs::PositionCommand>("/position_cmd", 50);
@@ -485,8 +808,38 @@ int main(int argc, char** argv) {
   ros::Timer vis_timer = node.createTimer(ros::Duration(0.25), visCallback);
 
   nh.param("traj_server/pub_traj_id", pub_traj_id_, -1);
-  nh.param("fsm/replan_time", replan_time_, 0.1);
+  // 2026-11-17 smooth A: this private lookup resolved to /traj_server/fsm/replan_time, which
+  // nothing sets, so the cut in replanCallback used 0.1 s while exploration_node plans from
+  // 0.2 s ahead (algorithm.xml fsm/replan_time). Fall back to the planner's own value.
+  if (nh.getParam("fsm/replan_time", replan_time_)) {
+    ROS_INFO("[Traj server] replan_time %.3f s (private param).", replan_time_);
+  } else if (node.getParam("/exploration_node/fsm/replan_time", replan_time_)) {
+    ROS_INFO("[Traj server] replan_time %.3f s (from /exploration_node/fsm/replan_time).",
+             replan_time_);
+  } else {
+    replan_time_ = 0.2;
+    ROS_WARN("[Traj server] fsm/replan_time not found; using %.3f s.", replan_time_);
+  }
+  // 2026-11-17 smooth A: bridge, blend, yaw-rate and speed caps (see their globals).
+  nh.param("traj_server/bridge_time", bridge_time_, 0.3);
+  bridge_time_ = std::min(std::max(bridge_time_, 0.0), 0.3);
+  nh.param("traj_server/bridge_brake_acc", bridge_brake_acc_, 1.0);
+  nh.param("traj_server/blend_time", blend_time_, 0.25);
+  nh.param("traj_server/blend_max_offset", blend_max_offset_, 0.15);
+  nh.param("traj_server/max_yaw_rate", max_yaw_rate_, 0.8);
+  {
+    double max_vel = 0.6, factor = 1.1;
+    if (!nh.getParam("traj_server/max_vel", max_vel))
+      node.param("/exploration_node/manager/max_vel", max_vel, 0.6);
+    nh.param("traj_server/max_vel_factor", factor, 1.1);
+    max_vel_cap_ = (max_vel > 0.0 && factor > 0.0) ? max_vel * factor : -1.0;
+  }
+  ROS_INFO("[Traj server] smooth A: bridge %.2f s, brake %.2f m/s^2, blend %.2f s / %.2f m, "
+           "yaw rate cap %.2f rad/s, speed cap %.2f m/s.", bridge_time_, bridge_brake_acc_,
+           blend_time_, blend_max_offset_, max_yaw_rate_, max_vel_cap_);
   nh.param("loop_correction/isLoopCorrection", isLoopCorrection, false);
+  nh.param("traj_server/max_start_lateness", max_start_lateness_, 0.5);
+  nh.param("traj_server/max_retime_offset", max_retime_offset_, 0.5);
 
   Eigen::Vector3d init_pos;
   nh.param("traj_server/init_x", init_pos[0], 0.0);

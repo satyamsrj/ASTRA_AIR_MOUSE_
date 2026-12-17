@@ -40,6 +40,12 @@ private:
   // Sensing range of camera / LiDAR
   bool is_lidar_;
   double left_angle_, right_angle_, top_angle_, max_dist_, vis_dist_;
+  // NIDAR: a LiDAR whose housing is pitched on its mount (+ = nose down). Its view is then not
+  // symmetric about the horizon and depends on yaw, so insideFOV tests the direction in the
+  // sensor frame against [lidar_el_min_, lidar_el_max_]. Off (symmetric top_angle) when the
+  // limits are not given, which is the original behaviour.
+  double lidar_pitch_, lidar_el_min_, lidar_el_max_;
+  bool lidar_tilted_model_;
   // Normal vectors of camera FOV planes in camera frame
   Vector3d n_top_, n_bottom_, n_left_, n_right_;
   // Transform between camera and body

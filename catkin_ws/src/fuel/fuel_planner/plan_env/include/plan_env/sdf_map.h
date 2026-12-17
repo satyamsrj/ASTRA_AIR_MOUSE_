@@ -7,6 +7,7 @@
 #include <queue>
 #include <ros/ros.h>
 #include <tuple>
+#include <unordered_map>
 
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
@@ -63,6 +64,38 @@ public:
   double getResolution();
   int getVoxelNum();
 
+  // ---- map liveness (WS-1, 2026-11-20) ------------------------------------------------------
+  // Seconds since the last scan was integrated (since map start if none yet). Counts integration,
+  // not change: a scan over already-known space is still an update.
+  double getMapUpdateAge();
+  // True while getMapUpdateAge() > map_ros/freeze_timeout (default 3 s). The FSM and the
+  // frontier finder use it to stop retiring frontiers and to hold off "exploration complete"
+  // while the map is not being fed (2026-11-18 s3 runs: 3/4 froze mid-flight and finished early).
+  bool isMapFrozen();
+
+  // ---- escape zone (2026-10-22) -----------------------------------------------------------
+  // obstacles_inflation (0.40 m) is about the vehicle radius (0.384 m), so a 1.0 m passage keeps
+  // a centre band of roughly one voxel. Map noise closes it, and a vehicle already standing in
+  // that pinch has no admissible cell to plan from: run 20261022_093342 sat in one for 310 s,
+  // failed A* 12,310 times and FUEL retired the whole west half of the arena.
+  //
+  // The escape zone lets the planner leave a spot the vehicle already occupies. Within `radius`
+  // of `center`, a voxel counts as passable when it is known, not occupied, and its clearance
+  // to the nearest OCCUPIED voxel (raw map, not the inflation) is at least `clearance`. The
+  // caller sets `clearance` from the clearance the vehicle has where it already is, so an
+  // escape never plans into tighter space than the vehicle already occupies. A* and the
+  // trajectory collision check both consult it, so the path A* returns is not rejected by the
+  // check that follows. It expires after `ttl` seconds if nobody renews it.
+  void setEscapeZone(const Eigen::Vector3d& center, double radius, double clearance, double ttl);
+  void clearEscapeZone();
+  bool escapeZoneActive();
+  // Inside the active zone and clear enough (see above). False when no zone is active.
+  bool isEscapePassable(const Eigen::Vector3d& pos);
+  // Distance (m) from pos to the nearest OCCUPIED voxel centre, searched out to max_r; returns
+  // max_r when none is that close. Uses the raw occupancy, not the inflated buffer or the ESDF
+  // (which measures distance to the INFLATED obstacles and is 0 throughout the band).
+  double getRawClearance(const Eigen::Vector3d& pos, double max_r);
+
 private:
   void clearAndInflateLocalMap();
   void inflatePoint(const Eigen::Vector3i& pt, int step, vector<Eigen::Vector3i>& pts);
@@ -73,10 +106,17 @@ private:
 
   unique_ptr<MapParam> mp_;
   unique_ptr<MapData> md_;
+
+  bool escape_active_ = false;
+  Eigen::Vector3d escape_center_;
+  double escape_radius_ = 0.0, escape_clearance_ = 0.0;
+  ros::Time escape_expiry_;
+  std::unordered_map<int, double> escape_clear_cache_;  // voxel address -> raw clearance
   unique_ptr<MapROS> mr_;
   unique_ptr<RayCaster> caster_;
 
   friend MapROS;
+  friend class SDFMapTestAccess;  // path_searching/test: drives clearAndInflateLocalMap()
 
 public:
   typedef std::shared_ptr<SDFMap> Ptr;
@@ -100,6 +140,9 @@ struct MapParam {
   double prob_hit_log_, prob_miss_log_, clamp_min_log_, clamp_max_log_, min_occupancy_log_;  // logit
   double max_ray_length_;
   double local_bound_inflate_;
+  // 2026-11-02: >0 decouples clearAndInflateLocalMap + ESDF from the per-scan raycast and runs
+  // them at this rate (Hz); 0 keeps the original inflate-every-scan behaviour.
+  double inflate_esdf_rate_;
   int local_map_margin_;
   double unknown_flag_;
 };
@@ -118,6 +161,9 @@ struct MapData {
   char raycast_num_;
   queue<int> cache_voxel_;
   Eigen::Vector3i local_bound_min_, local_bound_max_;
+  // True while local_bound_* holds scans that have been raycast but not yet inflated/ESDF'd
+  // (only used when inflate_esdf_rate_ > 0); the next scan then merges into it, not overwrites.
+  bool bound_pending_;
   Eigen::Vector3d update_min_, update_max_;
   bool reset_updated_box_;
 

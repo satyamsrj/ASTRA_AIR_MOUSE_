@@ -25,6 +25,17 @@ void Astar::init(ros::NodeHandle& nh, const EDTEnvironment::Ptr& env) {
   // Default sized to just over one inflation radius: enough to step out of the inflated band
   // around a wall, not enough to jump the vehicle through one.
   nh.param("astar/escape_radius", escape_radius_, 0.6);
+  // Escape zone (SDFMap::setEscapeZone): radius around a blocked start in which raw clearance
+  // (distance to the nearest occupied voxel centre) replaces the inflation test. The clearance
+  // it demands is what the vehicle already has there minus escape_margin, clamped to
+  // [escape_min_clearance, escape_max_clearance]: never tighter than where the vehicle already
+  // is, and never more than 5 cm below the 0.40 m inflation -- one voxel of map noise, which is
+  // what sealed the 1.0 m corridor in run 20261022_093342. 0 radius disables it.
+  nh.param("astar/escape_zone_radius", escape_zone_radius_, 1.0);
+  nh.param("astar/escape_margin", escape_margin_, 0.0);
+  nh.param("astar/escape_min_clearance", escape_min_clearance_, 0.30);
+  nh.param("astar/escape_max_clearance", escape_max_clearance_, 0.35);
+  nh.param("astar/escape_ttl", escape_ttl_, 10.0);
 
   tie_breaker_ = 1.0 + 1.0 / 1000;
 
@@ -50,10 +61,15 @@ void Astar::setResolution(const double& res) {
   this->inv_resolution_ = 1.0 / resolution_;
 }
 
+bool Astar::isFree(const Eigen::Vector3d& pt, bool allow_escape) {
+  const auto& map = edt_env_->sdf_map_;
+  if (!map->isInBox(pt) || map->getOccupancy(pt) == SDFMap::UNKNOWN) return false;
+  if (map->getInflateOccupancy(pt) != 1) return true;
+  return allow_escape && allow_escape_ && map->isEscapePassable(pt);
+}
+
 bool Astar::isAdmissible(const Eigen::Vector3d& pt) {
-  return edt_env_->sdf_map_->isInBox(pt) &&
-      edt_env_->sdf_map_->getInflateOccupancy(pt) != 1 &&
-      edt_env_->sdf_map_->getOccupancy(pt) != SDFMap::UNKNOWN;
+  return isFree(pt, true);
 }
 
 bool Astar::findNearestAdmissible(const Eigen::Vector3d& from, Eigen::Vector3d& out) {
@@ -66,7 +82,7 @@ bool Astar::findNearestAdmissible(const Eigen::Vector3d& from, Eigen::Vector3d& 
   for (int r = 1; r <= max_ring; ++r) {
     for (int i = -r; i <= r; ++i)
       for (int j = -r; j <= r; ++j)
-        for (int k = -r; k <= r; ++k) {
+        for (int k = (planar_ ? 0 : -r); k <= (planar_ ? 0 : r); ++k) {
           // shell only -- interior rings were covered by earlier iterations
           if (std::max({ std::abs(i), std::abs(j), std::abs(k) }) != r) continue;
           Eigen::Vector3d cand = from + resolution_ * Eigen::Vector3d(i, j, k);
@@ -82,34 +98,70 @@ bool Astar::findNearestAdmissible(const Eigen::Vector3d& from, Eigen::Vector3d& 
 int Astar::search(const Eigen::Vector3d& start_pt, const Eigen::Vector3d& end_pt) {
   // A* only ever tests NEIGHBOURS for admissibility, never the start itself. When the vehicle
   // is parked inside the inflated obstacle band every neighbour is rejected, the open set
-  // empties immediately and this returns NO_PATH on every single replan -- with no log line
-  // distinguishing it from a genuinely disconnected goal.
+  // empties immediately and this returns NO_PATH on every single replan.
   //
   // 2026-09-05, measured: after entering this arena the vehicle sat 0.340 m from a wall (inside
   // its own 0.384 m radius, in a 0.63 m corridor) and produced 33320 consecutive "No path to
-  // next viewpoint" against 2 successful plans. Nudging the plan origin to the nearest
-  // admissible cell is the general fix; tuning where the entry module stops the vehicle is not,
-  // because it re-breaks whenever the arena geometry changes.
+  // next viewpoint" against 2 successful plans. The first fix nudged the plan origin to the
+  // nearest admissible cell.
   //
-  // The true start is prepended to the path afterwards, so the returned trajectory still begins
-  // at the vehicle and the caller sees no discontinuity.
+  // 2026-10-22, measured (run 20261022_093342): the nearest admissible cell can be on the WRONG
+  // side of a pinch. The vehicle stood in the narrow west end of a 1.0 m corridor; the nudge
+  // always went 0.40 m back down the corridor, the pinch it was standing in sealed every route
+  // onward, and 12,310 searches failed over 310 s. So a blocked start now first searches from
+  // where the vehicle really is, through an escape zone that accepts any cell with at least the
+  // clearance the vehicle already has (SDFMap::setEscapeZone). The nudge is the fallback.
+  //
+  // Either way the true start is the first path point, so the trajectory begins at the vehicle.
+  const auto& map = edt_env_->sdf_map_;
+  used_escape_ = false;
+  start_blocked_ = !isFree(start_pt, false);
+
+  if (manage_escape_) {
+    if (!start_blocked_) {
+      map->clearEscapeZone();  // out of the band: the zone has done its job
+    } else if (escape_zone_radius_ > 0.0 && map->getOccupancy(start_pt) == SDFMap::FREE) {
+      const double have = map->getRawClearance(start_pt, escape_min_clearance_ + 0.5);
+      if (have >= escape_min_clearance_) {
+        const double need =
+            std::max(escape_min_clearance_, std::min(escape_max_clearance_, have - escape_margin_));
+        map->setEscapeZone(start_pt, escape_zone_radius_, need, escape_ttl_);
+        ROS_WARN_THROTTLE(2.0,
+                          "[Astar] start (%.2f %.2f %.2f) is inside the inflated band with %.2f m "
+                          "raw clearance; escape zone r=%.1f m, clearance >= %.2f m.",
+                          start_pt.x(), start_pt.y(), start_pt.z(), have, escape_zone_radius_,
+                          need);
+      }
+    }
+  }
+
+  if (isFree(start_pt, true)) {
+    const int r = searchCore(start_pt, end_pt, false, start_pt);
+    if (r == REACH_END || !start_blocked_) {
+      used_escape_ = (r == REACH_END) && start_blocked_;
+      return r;
+    }
+    reset();  // the escape search found nothing: fall back to the nudge below
+  }
+
   Eigen::Vector3d search_start = start_pt;
-  const bool nudged = !isAdmissible(start_pt);
-  if (nudged && !findNearestAdmissible(start_pt, search_start)) {
+  if (!findNearestAdmissible(start_pt, search_start)) {
     ROS_WARN_THROTTLE(2.0,
                       "[Astar] start (%.2f %.2f %.2f) is blocked and no admissible cell within "
                       "%.2f m; cannot plan.",
                       start_pt.x(), start_pt.y(), start_pt.z(), escape_radius_);
     return NO_PATH;
   }
-  if (nudged) {
-    ROS_WARN_THROTTLE(2.0,
-                      "[Astar] start (%.2f %.2f %.2f) was inside the inflated band; planning "
-                      "from nearest free cell (%.2f %.2f %.2f), %.2f m away.",
-                      start_pt.x(), start_pt.y(), start_pt.z(), search_start.x(),
-                      search_start.y(), search_start.z(), (search_start - start_pt).norm());
-  }
+  ROS_WARN_THROTTLE(2.0,
+                    "[Astar] start (%.2f %.2f %.2f) was inside the inflated band; planning "
+                    "from nearest free cell (%.2f %.2f %.2f), %.2f m away.",
+                    start_pt.x(), start_pt.y(), start_pt.z(), search_start.x(), search_start.y(),
+                    search_start.z(), (search_start - start_pt).norm());
+  return searchCore(search_start, end_pt, true, start_pt);
+}
 
+int Astar::searchCore(const Eigen::Vector3d& search_start, const Eigen::Vector3d& end_pt,
+                      bool nudged, const Eigen::Vector3d& start_pt) {
   NodePtr cur_node = path_node_pool_[0];
   cur_node->parent = NULL;
   cur_node->position = search_start;
@@ -159,12 +211,10 @@ int Astar::search(const Eigen::Vector3d& start_pt, const Eigen::Vector3d& end_pt
         for (double dz = -resolution_; dz <= resolution_ + 1e-3; dz += resolution_) {
           step << dx, dy, dz;
           if (step.norm() < 1e-3) continue;
+          if (planar_ && std::abs(dz) > 1e-6) continue;
           nbr_pos = cur_pos + step;
-          // Check safety
-          if (!edt_env_->sdf_map_->isInBox(nbr_pos)) continue;
-          if (edt_env_->sdf_map_->getInflateOccupancy(nbr_pos) == 1 ||
-              edt_env_->sdf_map_->getOccupancy(nbr_pos) == SDFMap::UNKNOWN)
-            continue;
+          // Check safety (same test as isAdmissible)
+          if (!isFree(nbr_pos, true)) continue;
 
           bool safe = true;
           Vector3d dir = nbr_pos - cur_pos;
@@ -172,8 +222,7 @@ int Astar::search(const Eigen::Vector3d& start_pt, const Eigen::Vector3d& end_pt
           dir.normalize();
           for (double l = 0.1; l < len; l += 0.1) {
             Vector3d ckpt = cur_pos + l * dir;
-            if (edt_env_->sdf_map_->getInflateOccupancy(ckpt) == 1 ||
-                edt_env_->sdf_map_->getOccupancy(ckpt) == SDFMap::UNKNOWN) {
+            if (!isFree(ckpt, true)) {
               safe = false;
               break;
             }

@@ -13,6 +13,7 @@ find_package(catkin REQUIRED COMPONENTS
   roscpp
   std_msgs
   geometry_msgs
+  nav_msgs
   quadrotor_msgs
   plan_env
   path_searching
@@ -45,6 +46,7 @@ add_executable(exploration_node
   src/exploration_node.cpp 
   src/fast_exploration_fsm.cpp
   src/fast_exploration_manager.cpp
+  src/plan_home_service.cpp
   )
 target_link_libraries(exploration_node 
   ${catkin_LIBRARIES}

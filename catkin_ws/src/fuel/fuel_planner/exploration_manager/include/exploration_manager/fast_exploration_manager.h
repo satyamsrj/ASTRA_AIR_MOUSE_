@@ -56,6 +56,20 @@ private:
 
   void shortenPath(vector<Vector3d>& path);
 
+  // Stuck detection (ExplorationData::stuck_).
+  void recordTrail(const Vector3d& pos);
+  // Can A* reach the trail point >= stuck_probe_back_ behind the vehicle? Cached for
+  // stuck_probe_interval_. True when the vehicle has not yet travelled that far.
+  bool vehicleMobile(const Vector3d& pos);
+  void setStuck(bool stuck, const Vector3d& pos, const char* why);
+  ros::Publisher stuck_pub_;
+  // /exploration/stuck_clear (latched Bool): true while /exploration/stuck is only held for
+  // stuck_min_hold_ although planning already says the vehicle is free (route found / start
+  // clear); false otherwise. The mission tree does not back off on a held flag (2026-11-28).
+  void publishStuckClear(bool clear);
+  ros::Publisher stuck_clear_pub_;
+  bool stuck_clear_ = false;
+
 public:
   typedef shared_ptr<FastExplorationManager> Ptr;
 };

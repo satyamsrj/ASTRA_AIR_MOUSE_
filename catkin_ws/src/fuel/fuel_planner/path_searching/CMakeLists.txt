@@ -42,4 +42,11 @@ add_library( path_searching
     )
 target_link_libraries( path_searching
     ${catkin_LIBRARIES} 
-    )  
+    )
+
+if (CATKIN_ENABLE_TESTING)
+  find_package(rostest REQUIRED)
+  # Escape zone: run 20261022_093342 reproduced on a synthetic corridor (needs a ROS master).
+  add_rostest_gtest(test_astar_escape test/astar_escape.test test/test_astar_escape.cpp)
+  target_link_libraries(test_astar_escape path_searching ${catkin_LIBRARIES})
+endif()
