@@ -1,0 +1,602 @@
+<?xml version="1.0" ?>
+<!--
+  F450 prototype frame (2026-11-20), Gazebo Classic. Same structure and plugin blocks as x500.sdf
+  (the plugin section at the end is copied from it: lockstep, mavlink TCP 4560, motor topics, IMU),
+  with this airframe's geometry, mass and rotor constants. Simple shapes only: the 738 MB CAD file
+  ("F450  main assembly.STL", mm, Y up, nose +X, centre x = z = 322.55) was measured, not imported.
+  Derivations: PLANNING_DOCS/patches/2026-11-20_f450/f450_notes.md.
+
+  base_link origin = estimated centre of mass, 0.1546 m above STL y = 0; the ground is the lowest
+  landing-gear point (STL y = 2.3 mm), so base_link rests 0.152 m above the ground.
+    * rotors: arms at +-45 / +-135 deg, hubs 0.220 m from centre = (+-0.15556, +-0.15556); prop
+      plane at STL y = 193 mm (top of the motor bells) = +0.0384. 7 in props (r 0.0889), so the
+      prop-tip reach is 0.3089 m. The larger props drawn in the STL are ignored.
+    * landing gear: four feet under the arms at (+-0.125, +-0.125), bottom at -0.1523.
+    * centre plates (STL y 134-176): collision box 0.15 x 0.15 x 0.042 at z 0.
+    * battery 6S2P Samsung 50S under the frame (STL y 62-110, x -60..65, y -32..38 mm).
+  Mass: 2.80 kg all-up = base_link 2.370 + 4 props 0.010 + FC IMU link 0.015 + Mid-360 0.265 +
+  A8 mini camera 0.095 + flow 0.010 + rangefinder 0.005 (the last four are in f450_mid360.sdf).
+  The base_link inertial is offset (-0.005, 0, -0.0166) so the vehicle CoM is at (0.003, 0, 0).
+  Thrust (F90 KV1500 + 7 in tri-blade, 6S), ASSUMED 2.1 kgf = 20.6 N per motor at omega 1000:
+  motorConstant = 20.6 / 1000^2 = 2.06e-05; total 82.4 N, T/W 3.0 at 2.8 kg (27.47 N);
+  hover omega = sqrt(6.87 / 2.06e-5) = 577.5, u = (577.5 - 100) / 1000 = 0.48 (MPC_THR_HOVER).
+-->
+<sdf version="1.6">
+  <model name="f450">
+    <link name="base_link">
+      <velocity_decay/>
+      <inertial>
+        <pose>-0.005 0 -0.0166 0 0 0</pose>
+        <mass>2.370</mass>
+        <inertia>
+          <ixx>0.0176</ixx><ixy>0</ixy><ixz>0</ixz>
+          <iyy>0.0170</iyy><iyz>0</iyz>
+          <izz>0.0229</izz>
+        </inertia>
+      </inertial>
+      <visual name="centre_plates_visual">
+        <geometry><box><size>0.15 0.15 0.042</size></box></geometry>
+        <material><script><name>Gazebo/White</name><uri>file://media/materials/scripts/gazebo.material</uri></script></material>
+      </visual>
+      <visual name="battery_visual">
+        <pose>0.0025 0.003 -0.0686 0 0 0</pose>
+        <geometry><box><size>0.125 0.07 0.048</size></box></geometry>
+        <material><script><name>Gazebo/Blue</name><uri>file://media/materials/scripts/gazebo.material</uri></script></material>
+      </visual>
+      <visual name="upper_deck_visual">
+        <!-- the deck seen in the STL at y 200-240 mm (companion computer); visual only -->
+        <pose>0 0 0.065 0 0 0</pose>
+        <geometry><box><size>0.10 0.09 0.03</size></box></geometry>
+        <material><script><name>Gazebo/DarkGrey</name><uri>file://media/materials/scripts/gazebo.material</uri></script></material>
+      </visual>
+      <visual name="arm_0">
+        <pose>0.0778 0.0778 -0.004 0 0 0.785398</pose>
+        <geometry><box><size>0.22 0.025 0.012</size></box></geometry>
+        <material><script><name>Gazebo/White</name><uri>file://media/materials/scripts/gazebo.material</uri></script></material>
+      </visual>
+      <visual name="motor_mount_0">
+        <pose>0.15556 0.15556 0.012 0 0 0</pose>
+        <geometry><cylinder><radius>0.017</radius><length>0.03</length></cylinder></geometry>
+        <material><script><name>Gazebo/DarkGrey</name><uri>file://media/materials/scripts/gazebo.material</uri></script></material>
+      </visual>
+      <visual name="gear_leg_0">
+        <pose>0.1300 0.1300 -0.075 0 0 0</pose>
+        <geometry><cylinder><radius>0.006</radius><length>0.15</length></cylinder></geometry>
+        <material><script><name>Gazebo/DarkGrey</name><uri>file://media/materials/scripts/gazebo.material</uri></script></material>
+      </visual>
+      <collision name="gear_foot_0">
+        <pose>0.1250 0.1250 -0.1473 0 0 0</pose>
+        <geometry><box><size>0.03 0.03 0.01</size></box></geometry>
+        <surface>
+          <contact><ode><min_depth>0.001</min_depth><max_vel>0</max_vel></ode></contact>
+          <friction><ode/></friction>
+        </surface>
+      </collision>
+      <visual name="arm_1">
+        <pose>-0.0778 0.0778 -0.004 0 0 2.356194</pose>
+        <geometry><box><size>0.22 0.025 0.012</size></box></geometry>
+        <material><script><name>Gazebo/White</name><uri>file://media/materials/scripts/gazebo.material</uri></script></material>
+      </visual>
+      <visual name="motor_mount_1">
+        <pose>-0.15556 0.15556 0.012 0 0 0</pose>
+        <geometry><cylinder><radius>0.017</radius><length>0.03</length></cylinder></geometry>
+        <material><script><name>Gazebo/DarkGrey</name><uri>file://media/materials/scripts/gazebo.material</uri></script></material>
+      </visual>
+      <visual name="gear_leg_1">
+        <pose>-0.1300 0.1300 -0.075 0 0 0</pose>
+        <geometry><cylinder><radius>0.006</radius><length>0.15</length></cylinder></geometry>
+        <material><script><name>Gazebo/DarkGrey</name><uri>file://media/materials/scripts/gazebo.material</uri></script></material>
+      </visual>
+      <collision name="gear_foot_1">
+        <pose>-0.1250 0.1250 -0.1473 0 0 0</pose>
+        <geometry><box><size>0.03 0.03 0.01</size></box></geometry>
+        <surface>
+          <contact><ode><min_depth>0.001</min_depth><max_vel>0</max_vel></ode></contact>
+          <friction><ode/></friction>
+        </surface>
+      </collision>
+      <visual name="arm_2">
+        <pose>0.0778 -0.0778 -0.004 0 0 -0.785398</pose>
+        <geometry><box><size>0.22 0.025 0.012</size></box></geometry>
+        <material><script><name>Gazebo/White</name><uri>file://media/materials/scripts/gazebo.material</uri></script></material>
+      </visual>
+      <visual name="motor_mount_2">
+        <pose>0.15556 -0.15556 0.012 0 0 0</pose>
+        <geometry><cylinder><radius>0.017</radius><length>0.03</length></cylinder></geometry>
+        <material><script><name>Gazebo/DarkGrey</name><uri>file://media/materials/scripts/gazebo.material</uri></script></material>
+      </visual>
+      <visual name="gear_leg_2">
+        <pose>0.1300 -0.1300 -0.075 0 0 0</pose>
+        <geometry><cylinder><radius>0.006</radius><length>0.15</length></cylinder></geometry>
+        <material><script><name>Gazebo/DarkGrey</name><uri>file://media/materials/scripts/gazebo.material</uri></script></material>
+      </visual>
+      <collision name="gear_foot_2">
+        <pose>0.1250 -0.1250 -0.1473 0 0 0</pose>
+        <geometry><box><size>0.03 0.03 0.01</size></box></geometry>
+        <surface>
+          <contact><ode><min_depth>0.001</min_depth><max_vel>0</max_vel></ode></contact>
+          <friction><ode/></friction>
+        </surface>
+      </collision>
+      <visual name="arm_3">
+        <pose>-0.0778 -0.0778 -0.004 0 0 -2.356194</pose>
+        <geometry><box><size>0.22 0.025 0.012</size></box></geometry>
+        <material><script><name>Gazebo/White</name><uri>file://media/materials/scripts/gazebo.material</uri></script></material>
+      </visual>
+      <visual name="motor_mount_3">
+        <pose>-0.15556 -0.15556 0.012 0 0 0</pose>
+        <geometry><cylinder><radius>0.017</radius><length>0.03</length></cylinder></geometry>
+        <material><script><name>Gazebo/DarkGrey</name><uri>file://media/materials/scripts/gazebo.material</uri></script></material>
+      </visual>
+      <visual name="gear_leg_3">
+        <pose>-0.1300 -0.1300 -0.075 0 0 0</pose>
+        <geometry><cylinder><radius>0.006</radius><length>0.15</length></cylinder></geometry>
+        <material><script><name>Gazebo/DarkGrey</name><uri>file://media/materials/scripts/gazebo.material</uri></script></material>
+      </visual>
+      <collision name="gear_foot_3">
+        <pose>-0.1250 -0.1250 -0.1473 0 0 0</pose>
+        <geometry><box><size>0.03 0.03 0.01</size></box></geometry>
+        <surface>
+          <contact><ode><min_depth>0.001</min_depth><max_vel>0</max_vel></ode></contact>
+          <friction><ode/></friction>
+        </surface>
+      </collision>
+      <collision name="base_link_collision_0">
+        <geometry><box><size>0.15 0.15 0.042</size></box></geometry>
+        <surface>
+          <contact><ode><min_depth>0.001</min_depth><max_vel>0</max_vel></ode></contact>
+          <friction><ode/></friction>
+        </surface>
+      </collision>
+      <collision name="battery_collision">
+        <pose>0.0025 0.003 -0.0686 0 0 0</pose>
+        <geometry><box><size>0.125 0.07 0.048</size></box></geometry>
+        <surface>
+          <contact><ode><min_depth>0.001</min_depth><max_vel>0</max_vel></ode></contact>
+          <friction><ode/></friction>
+        </surface>
+      </collision>
+    </link>
+
+    <link name='/imu_link'>
+      <!-- flight controller on the stack above the lower plate (STL y ~160 mm) -->
+      <pose>0 0 0.006 0 0 0</pose>
+      <inertial>
+        <pose>0 0 0 0 0 0</pose>
+        <mass>0.015</mass>
+        <inertia>
+          <ixx>1e-05</ixx><ixy>0</ixy><ixz>0</ixz>
+          <iyy>1e-05</iyy><iyz>0</iyz>
+          <izz>1e-05</izz>
+        </inertia>
+      </inertial>
+    </link>
+
+    <joint name='/imu_joint' type='revolute'>
+      <child>/imu_link</child>
+      <parent>base_link</parent>
+      <axis>
+        <xyz>1 0 0</xyz>
+        <limit><lower>0</lower><upper>0</upper><effort>0</effort><velocity>0</velocity></limit>
+        <dynamics><spring_reference>0</spring_reference><spring_stiffness>0</spring_stiffness></dynamics>
+        <use_parent_model_frame>1</use_parent_model_frame>
+      </axis>
+    </joint>
+
+    <link name="rotor_0">
+      <gravity>true</gravity>
+      <self_collide>false</self_collide>
+      <velocity_decay/>
+      <pose>0.15556 -0.15556 0.0384 0 0 0</pose>
+      <inertial>
+        <!-- 7 in prop + nut, 0.010 kg; izz = rod m L^2 / 12 with L = 0.178 m (x1.3 for 3 blades) -->
+        <mass>0.010</mass>
+        <inertia>
+          <ixx>1.3e-05</ixx><ixy>0</ixy><ixz>0</ixz>
+          <iyy>1.3e-05</iyy><iyz>0</iyz>
+          <izz>2.6e-05</izz>
+        </inertia>
+      </inertial>
+      <visual name="rotor_0_visual">
+        <geometry><cylinder><radius>0.0889</radius><length>0.003</length></cylinder></geometry>
+        <material><script><name>Gazebo/Blue</name><uri>file://media/materials/scripts/gazebo.material</uri></script></material>
+        <transparency>0.5</transparency>
+      </visual>
+      <visual name="rotor_0_visual_motor_bell">
+        <pose>0 0 -0.012 0 0 0</pose>
+        <geometry><cylinder><radius>0.017</radius><length>0.022</length></cylinder></geometry>
+        <material><script><name>Gazebo/DarkGrey</name><uri>file://media/materials/scripts/gazebo.material</uri></script></material>
+      </visual>
+      <collision name="rotor_0_collision">
+        <!-- a disc, not a spinning box: see x500.sdf (a fast-spinning box teleports through walls) -->
+        <pose>0 0 0 0 0 0</pose>
+        <geometry><cylinder><radius>0.0889</radius><length>0.005</length></cylinder></geometry>
+        <surface><contact><ode/></contact><friction><ode/></friction></surface>
+      </collision>
+    </link>
+
+    <joint name="rotor_0_joint" type="revolute">
+      <parent>base_link</parent>
+      <child>rotor_0</child>
+      <axis>
+        <xyz>0 0 1</xyz>
+        <limit><lower>-1e16</lower><upper>1e16</upper></limit>
+        <dynamics><spring_reference>0</spring_reference><spring_stiffness>0</spring_stiffness></dynamics>
+      </axis>
+      <physics><ode><implicit_spring_damper>1</implicit_spring_damper></ode></physics>
+    </joint>
+
+    <link name="rotor_1">
+      <gravity>true</gravity>
+      <self_collide>false</self_collide>
+      <velocity_decay/>
+      <pose>-0.15556 0.15556 0.0384 0 0 0</pose>
+      <inertial>
+        <!-- 7 in prop + nut, 0.010 kg; izz = rod m L^2 / 12 with L = 0.178 m (x1.3 for 3 blades) -->
+        <mass>0.010</mass>
+        <inertia>
+          <ixx>1.3e-05</ixx><ixy>0</ixy><ixz>0</ixz>
+          <iyy>1.3e-05</iyy><iyz>0</iyz>
+          <izz>2.6e-05</izz>
+        </inertia>
+      </inertial>
+      <visual name="rotor_1_visual">
+        <geometry><cylinder><radius>0.0889</radius><length>0.003</length></cylinder></geometry>
+        <material><script><name>Gazebo/Blue</name><uri>file://media/materials/scripts/gazebo.material</uri></script></material>
+        <transparency>0.5</transparency>
+      </visual>
+      <visual name="rotor_1_visual_motor_bell">
+        <pose>0 0 -0.012 0 0 0</pose>
+        <geometry><cylinder><radius>0.017</radius><length>0.022</length></cylinder></geometry>
+        <material><script><name>Gazebo/DarkGrey</name><uri>file://media/materials/scripts/gazebo.material</uri></script></material>
+      </visual>
+      <collision name="rotor_1_collision">
+        <!-- a disc, not a spinning box: see x500.sdf (a fast-spinning box teleports through walls) -->
+        <pose>0 0 0 0 0 0</pose>
+        <geometry><cylinder><radius>0.0889</radius><length>0.005</length></cylinder></geometry>
+        <surface><contact><ode/></contact><friction><ode/></friction></surface>
+      </collision>
+    </link>
+
+    <joint name="rotor_1_joint" type="revolute">
+      <parent>base_link</parent>
+      <child>rotor_1</child>
+      <axis>
+        <xyz>0 0 1</xyz>
+        <limit><lower>-1e16</lower><upper>1e16</upper></limit>
+        <dynamics><spring_reference>0</spring_reference><spring_stiffness>0</spring_stiffness></dynamics>
+      </axis>
+      <physics><ode><implicit_spring_damper>1</implicit_spring_damper></ode></physics>
+    </joint>
+
+    <link name="rotor_2">
+      <gravity>true</gravity>
+      <self_collide>false</self_collide>
+      <velocity_decay/>
+      <pose>0.15556 0.15556 0.0384 0 0 0</pose>
+      <inertial>
+        <!-- 7 in prop + nut, 0.010 kg; izz = rod m L^2 / 12 with L = 0.178 m (x1.3 for 3 blades) -->
+        <mass>0.010</mass>
+        <inertia>
+          <ixx>1.3e-05</ixx><ixy>0</ixy><ixz>0</ixz>
+          <iyy>1.3e-05</iyy><iyz>0</iyz>
+          <izz>2.6e-05</izz>
+        </inertia>
+      </inertial>
+      <visual name="rotor_2_visual">
+        <geometry><cylinder><radius>0.0889</radius><length>0.003</length></cylinder></geometry>
+        <material><script><name>Gazebo/Red</name><uri>file://media/materials/scripts/gazebo.material</uri></script></material>
+        <transparency>0.5</transparency>
+      </visual>
+      <visual name="rotor_2_visual_motor_bell">
+        <pose>0 0 -0.012 0 0 0</pose>
+        <geometry><cylinder><radius>0.017</radius><length>0.022</length></cylinder></geometry>
+        <material><script><name>Gazebo/DarkGrey</name><uri>file://media/materials/scripts/gazebo.material</uri></script></material>
+      </visual>
+      <collision name="rotor_2_collision">
+        <!-- a disc, not a spinning box: see x500.sdf (a fast-spinning box teleports through walls) -->
+        <pose>0 0 0 0 0 0</pose>
+        <geometry><cylinder><radius>0.0889</radius><length>0.005</length></cylinder></geometry>
+        <surface><contact><ode/></contact><friction><ode/></friction></surface>
+      </collision>
+    </link>
+
+    <joint name="rotor_2_joint" type="revolute">
+      <parent>base_link</parent>
+      <child>rotor_2</child>
+      <axis>
+        <xyz>0 0 1</xyz>
+        <limit><lower>-1e16</lower><upper>1e16</upper></limit>
+        <dynamics><spring_reference>0</spring_reference><spring_stiffness>0</spring_stiffness></dynamics>
+      </axis>
+      <physics><ode><implicit_spring_damper>1</implicit_spring_damper></ode></physics>
+    </joint>
+
+    <link name="rotor_3">
+      <gravity>true</gravity>
+      <self_collide>false</self_collide>
+      <velocity_decay/>
+      <pose>-0.15556 -0.15556 0.0384 0 0 0</pose>
+      <inertial>
+        <!-- 7 in prop + nut, 0.010 kg; izz = rod m L^2 / 12 with L = 0.178 m (x1.3 for 3 blades) -->
+        <mass>0.010</mass>
+        <inertia>
+          <ixx>1.3e-05</ixx><ixy>0</ixy><ixz>0</ixz>
+          <iyy>1.3e-05</iyy><iyz>0</iyz>
+          <izz>2.6e-05</izz>
+        </inertia>
+      </inertial>
+      <visual name="rotor_3_visual">
+        <geometry><cylinder><radius>0.0889</radius><length>0.003</length></cylinder></geometry>
+        <material><script><name>Gazebo/Red</name><uri>file://media/materials/scripts/gazebo.material</uri></script></material>
+        <transparency>0.5</transparency>
+      </visual>
+      <visual name="rotor_3_visual_motor_bell">
+        <pose>0 0 -0.012 0 0 0</pose>
+        <geometry><cylinder><radius>0.017</radius><length>0.022</length></cylinder></geometry>
+        <material><script><name>Gazebo/DarkGrey</name><uri>file://media/materials/scripts/gazebo.material</uri></script></material>
+      </visual>
+      <collision name="rotor_3_collision">
+        <!-- a disc, not a spinning box: see x500.sdf (a fast-spinning box teleports through walls) -->
+        <pose>0 0 0 0 0 0</pose>
+        <geometry><cylinder><radius>0.0889</radius><length>0.005</length></cylinder></geometry>
+        <surface><contact><ode/></contact><friction><ode/></friction></surface>
+      </collision>
+    </link>
+
+    <joint name="rotor_3_joint" type="revolute">
+      <parent>base_link</parent>
+      <child>rotor_3</child>
+      <axis>
+        <xyz>0 0 1</xyz>
+        <limit><lower>-1e16</lower><upper>1e16</upper></limit>
+        <dynamics><spring_reference>0</spring_reference><spring_stiffness>0</spring_stiffness></dynamics>
+      </axis>
+      <physics><ode><implicit_spring_damper>1</implicit_spring_damper></ode></physics>
+    </joint>
+
+    <!-- Motor model: thrust = motorConstant * omega^2, omega = 100 + 1000 * u (mavlink_interface
+         below), clamped at maxRotVelocity 1000. momentConstant 0.0125 m = 7 in prop torque/thrust
+         ratio (Cp / (2 pi Ct) * D with Cp/Ct ~ 0.45, D 0.178 m). Time constants as the x500. -->
+    <plugin name='front_right_motor_model' filename='libgazebo_motor_model.so'>
+      <robotNamespace/>
+      <jointName>rotor_0_joint</jointName>
+      <linkName>rotor_0</linkName>
+      <turningDirection>ccw</turningDirection>
+      <timeConstantUp>0.0125</timeConstantUp>
+      <timeConstantDown>0.025</timeConstantDown>
+      <maxRotVelocity>1000</maxRotVelocity>
+      <motorConstant>2.06e-05</motorConstant>
+      <momentConstant>0.0125</momentConstant>
+      <commandSubTopic>/gazebo/command/motor_speed</commandSubTopic>
+      <motorNumber>0</motorNumber>
+      <rotorDragCoefficient>8.06428e-05</rotorDragCoefficient>
+      <rollingMomentCoefficient>1e-06</rollingMomentCoefficient>
+      <motorSpeedPubTopic>/motor_speed/0</motorSpeedPubTopic>
+      <rotorVelocitySlowdownSim>10</rotorVelocitySlowdownSim>
+    </plugin>
+    <plugin name='back_left_motor_model' filename='libgazebo_motor_model.so'>
+      <robotNamespace/>
+      <jointName>rotor_1_joint</jointName>
+      <linkName>rotor_1</linkName>
+      <turningDirection>ccw</turningDirection>
+      <timeConstantUp>0.0125</timeConstantUp>
+      <timeConstantDown>0.025</timeConstantDown>
+      <maxRotVelocity>1000</maxRotVelocity>
+      <motorConstant>2.06e-05</motorConstant>
+      <momentConstant>0.0125</momentConstant>
+      <commandSubTopic>/gazebo/command/motor_speed</commandSubTopic>
+      <motorNumber>1</motorNumber>
+      <rotorDragCoefficient>8.06428e-05</rotorDragCoefficient>
+      <rollingMomentCoefficient>1e-06</rollingMomentCoefficient>
+      <motorSpeedPubTopic>/motor_speed/1</motorSpeedPubTopic>
+      <rotorVelocitySlowdownSim>10</rotorVelocitySlowdownSim>
+    </plugin>
+    <plugin name='front_left_motor_model' filename='libgazebo_motor_model.so'>
+      <robotNamespace/>
+      <jointName>rotor_2_joint</jointName>
+      <linkName>rotor_2</linkName>
+      <turningDirection>cw</turningDirection>
+      <timeConstantUp>0.0125</timeConstantUp>
+      <timeConstantDown>0.025</timeConstantDown>
+      <maxRotVelocity>1000</maxRotVelocity>
+      <motorConstant>2.06e-05</motorConstant>
+      <momentConstant>0.0125</momentConstant>
+      <commandSubTopic>/gazebo/command/motor_speed</commandSubTopic>
+      <motorNumber>2</motorNumber>
+      <rotorDragCoefficient>8.06428e-05</rotorDragCoefficient>
+      <rollingMomentCoefficient>1e-06</rollingMomentCoefficient>
+      <motorSpeedPubTopic>/motor_speed/2</motorSpeedPubTopic>
+      <rotorVelocitySlowdownSim>10</rotorVelocitySlowdownSim>
+    </plugin>
+    <plugin name='back_right_motor_model' filename='libgazebo_motor_model.so'>
+      <robotNamespace/>
+      <jointName>rotor_3_joint</jointName>
+      <linkName>rotor_3</linkName>
+      <turningDirection>cw</turningDirection>
+      <timeConstantUp>0.0125</timeConstantUp>
+      <timeConstantDown>0.025</timeConstantDown>
+      <maxRotVelocity>1000</maxRotVelocity>
+      <motorConstant>2.06e-05</motorConstant>
+      <momentConstant>0.0125</momentConstant>
+      <commandSubTopic>/gazebo/command/motor_speed</commandSubTopic>
+      <motorNumber>3</motorNumber>
+      <rotorDragCoefficient>8.06428e-05</rotorDragCoefficient>
+      <rollingMomentCoefficient>1e-06</rollingMomentCoefficient>
+      <motorSpeedPubTopic>/motor_speed/3</motorSpeedPubTopic>
+      <rotorVelocitySlowdownSim>10</rotorVelocitySlowdownSim>
+    </plugin>
+    <plugin name='rosbag' filename='libgazebo_multirotor_base_plugin.so'>
+      <robotNamespace/>
+      <linkName>base_link</linkName>
+      <rotorVelocitySlowdownSim>10</rotorVelocitySlowdownSim>
+    </plugin>
+    <plugin name='groundtruth_plugin' filename='libgazebo_groundtruth_plugin.so'>
+      <robotNamespace/>
+    </plugin>
+    <plugin name='magnetometer_plugin' filename='libgazebo_magnetometer_plugin.so'>
+      <robotNamespace/>
+      <pubRate>100</pubRate>
+      <noiseDensity>0.0004</noiseDensity>
+      <randomWalk>6.4e-06</randomWalk>
+      <biasCorrelationTime>600</biasCorrelationTime>
+      <magTopic>/mag</magTopic>
+    </plugin>
+    <plugin name='barometer_plugin' filename='libgazebo_barometer_plugin.so'>
+      <robotNamespace/>
+      <pubRate>50</pubRate>
+      <baroTopic>/baro</baroTopic>
+      <baroDriftPaPerSec>0</baroDriftPaPerSec>
+    </plugin>
+    <plugin name='mavlink_interface' filename='libgazebo_mavlink_interface.so'>
+      <robotNamespace/>
+      <imuSubTopic>/imu</imuSubTopic>
+      <magSubTopic>/mag</magSubTopic>
+      <baroSubTopic>/baro</baroSubTopic>
+      <mavlink_addr>INADDR_ANY</mavlink_addr>
+      <mavlink_tcp_port>4560</mavlink_tcp_port>
+      <mavlink_udp_port>14560</mavlink_udp_port>
+      <serialEnabled>0</serialEnabled>
+      <serialDevice>/dev/ttyACM0</serialDevice>
+      <baudRate>921600</baudRate>
+      <qgc_addr>INADDR_ANY</qgc_addr>
+      <qgc_udp_port>14550</qgc_udp_port>
+      <sdk_addr>INADDR_ANY</sdk_addr>
+      <sdk_udp_port>14540</sdk_udp_port>
+      <hil_mode>0</hil_mode>
+      <hil_state_level>0</hil_state_level>
+      <send_vision_estimation>0</send_vision_estimation>
+      <send_odometry>1</send_odometry>
+      <enable_lockstep>1</enable_lockstep>
+      <use_tcp>1</use_tcp>
+      <motorSpeedCommandPubTopic>/gazebo/command/motor_speed</motorSpeedCommandPubTopic>
+      <control_channels>
+        <channel name='rotor1'>
+          <input_index>0</input_index>
+          <input_offset>0</input_offset>
+          <input_scaling>1000</input_scaling>
+          <zero_position_disarmed>0</zero_position_disarmed>
+          <zero_position_armed>100</zero_position_armed>
+          <joint_control_type>velocity</joint_control_type>
+        </channel>
+        <channel name='rotor2'>
+          <input_index>1</input_index>
+          <input_offset>0</input_offset>
+          <input_scaling>1000</input_scaling>
+          <zero_position_disarmed>0</zero_position_disarmed>
+          <zero_position_armed>100</zero_position_armed>
+          <joint_control_type>velocity</joint_control_type>
+        </channel>
+        <channel name='rotor3'>
+          <input_index>2</input_index>
+          <input_offset>0</input_offset>
+          <input_scaling>1000</input_scaling>
+          <zero_position_disarmed>0</zero_position_disarmed>
+          <zero_position_armed>100</zero_position_armed>
+          <joint_control_type>velocity</joint_control_type>
+        </channel>
+        <channel name='rotor4'>
+          <input_index>3</input_index>
+          <input_offset>0</input_offset>
+          <input_scaling>1000</input_scaling>
+          <zero_position_disarmed>0</zero_position_disarmed>
+          <zero_position_armed>100</zero_position_armed>
+          <joint_control_type>velocity</joint_control_type>
+        </channel>
+        <channel name='rotor5'>
+          <input_index>4</input_index>
+          <input_offset>1</input_offset>
+          <input_scaling>324.6</input_scaling>
+          <zero_position_disarmed>0</zero_position_disarmed>
+          <zero_position_armed>0</zero_position_armed>
+          <joint_control_type>velocity</joint_control_type>
+          <joint_control_pid>
+            <p>0.1</p>
+            <i>0</i>
+            <d>0</d>
+            <iMax>0.0</iMax>
+            <iMin>0.0</iMin>
+            <cmdMax>2</cmdMax>
+            <cmdMin>-2</cmdMin>
+          </joint_control_pid>
+          <joint_name>zephyr_delta_wing::propeller_joint</joint_name>
+        </channel>
+        <channel name='rotor6'>
+          <input_index>5</input_index>
+          <input_offset>0</input_offset>
+          <input_scaling>0.524</input_scaling>
+          <zero_position_disarmed>0</zero_position_disarmed>
+          <zero_position_armed>0</zero_position_armed>
+          <joint_control_type>position</joint_control_type>
+          <joint_name>zephyr_delta_wing::flap_left_joint</joint_name>
+          <joint_control_pid>
+            <p>10.0</p>
+            <i>0</i>
+            <d>0</d>
+            <iMax>0</iMax>
+            <iMin>0</iMin>
+            <cmdMax>20</cmdMax>
+            <cmdMin>-20</cmdMin>
+          </joint_control_pid>
+        </channel>
+        <channel name='rotor7'>
+          <input_index>6</input_index>
+          <input_offset>0</input_offset>
+          <input_scaling>0.524</input_scaling>
+          <zero_position_disarmed>0</zero_position_disarmed>
+          <zero_position_armed>0</zero_position_armed>
+          <joint_control_type>position</joint_control_type>
+          <joint_name>zephyr_delta_wing::flap_right_joint</joint_name>
+          <joint_control_pid>
+            <p>10.0</p>
+            <i>0</i>
+            <d>0</d>
+            <iMax>0</iMax>
+            <iMin>0</iMin>
+            <cmdMax>20</cmdMax>
+            <cmdMin>-20</cmdMin>
+          </joint_control_pid>
+        </channel>
+        <channel name='rotor8'>
+          <input_index>7</input_index>
+          <input_offset>0</input_offset>
+          <input_scaling>0.524</input_scaling>
+          <zero_position_disarmed>0</zero_position_disarmed>
+          <zero_position_armed>0</zero_position_armed>
+          <joint_control_type>position</joint_control_type>
+        </channel>
+      </control_channels>
+    </plugin>
+    <plugin name='rotors_gazebo_imu_plugin' filename='libgazebo_imu_plugin.so'>
+      <robotNamespace/>
+      <linkName>/imu_link</linkName>
+      <imuTopic>/imu</imuTopic>
+      <gyroscopeNoiseDensity>0.00018665</gyroscopeNoiseDensity>
+      <gyroscopeRandomWalk>3.8785e-05</gyroscopeRandomWalk>
+      <gyroscopeBiasCorrelationTime>1000.0</gyroscopeBiasCorrelationTime>
+      <gyroscopeTurnOnBiasSigma>0.0087</gyroscopeTurnOnBiasSigma>
+      <accelerometerNoiseDensity>0.00186</accelerometerNoiseDensity>
+      <accelerometerRandomWalk>0.006</accelerometerRandomWalk>
+      <accelerometerBiasCorrelationTime>300.0</accelerometerBiasCorrelationTime>
+      <accelerometerTurnOnBiasSigma>0.196</accelerometerTurnOnBiasSigma>
+      <!-- Rotor vibration on the FC IMU: same model and (estimated) amplitudes as the x500, re-scaled
+           to this airframe. F90 KV1500, 7 in, 2.8 kg: datasheet hover 10,978 rpm = 1150 rad/s
+           (T-Motor data, per the 2026-11-20 review); this model hovers at ~578 rad/s, so freqScale 1.99.
+           ESTIMATES until a real F450 hover log exists. -->
+      <vibration>
+        <rotorJoints>rotor_0_joint rotor_1_joint rotor_2_joint rotor_3_joint</rotorJoints>
+        <rotorVelocitySlowdownSim>10</rotorVelocitySlowdownSim>
+        <refRotorSpeed>578</refRotorSpeed>
+        <freqScale>1.99</freqScale>
+        <accelImbalance>1.5</accelImbalance>
+        <accelBladePass>2.0</accelBladePass>
+        <gyroImbalance>0.04</gyroImbalance>
+        <accelBroadband>0.8</accelBroadband>
+        <gyroBroadband>0.02</gyroBroadband>
+        <cutoffHz>80</cutoffHz>
+        <bladeCount>3</bladeCount>
+        <seed>5</seed>
+      </vibration>
+    </plugin>
+  </model>
+</sdf>
