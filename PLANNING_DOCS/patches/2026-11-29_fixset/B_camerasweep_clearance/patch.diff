@@ -1,0 +1,361 @@
+--- a/catkin_ws/src/fuel/fuel_planner/exploration_manager/src/plan_home_service.cpp
++++ b/catkin_ws/src/fuel/fuel_planner/exploration_manager/src/plan_home_service.cpp
+@@ -40,7 +40,12 @@
+   ros::param::get("/nidar/return/planner/min_clear_m", clear_cfg);
+   ph.param("min_clear", min_clear_, clear_cfg);
+   ph.param("goal_tolerance", default_tol_, 0.6);
+-  ph.param("max_goal_tolerance", max_tol_, 0.6);  // a request may not ask for more
++  // A request may not ask for more. 29 Nov: ~plan_home/max_goal_tolerance, else the mission
++  // config's /nidar/return/planner/max_goal_tolerance_m, else 0.6 (the old fixed cap). The snapped
++  // cell still has to meet min_clear_ and be reachable over known-free cells (nearestStrict).
++  double max_tol_cfg = 0.6;
++  ros::param::get("/nidar/return/planner/max_goal_tolerance_m", max_tol_cfg);
++  ph.param("max_goal_tolerance", max_tol_, max_tol_cfg);
+   ph.param("check_step", step_, 0.05);
+   // Leaving the vehicle's own spot inside the band: known free with at least
+   // max(relax_min_clear, clearance at the start - relax_margin).
+--- a/catkin_ws/src/nidar_config/config/mission_config.yaml
++++ b/catkin_ws/src/nidar_config/config/mission_config.yaml
+@@ -634,6 +634,8 @@
+       enabled: true
+       service: /planning/plan_home
+       min_clear_m: 0.45       # also read by the service (shortcut segments)
++      max_goal_tolerance_m: 1.5  # 29 Nov: largest goal snap radius a request may ask for (was the
++                              # service's hard-coded 0.6); the snapped cell still needs min_clear_m
+       resample_m: 0.3         # planned path resampled to this spacing (corners kept)
+       interior_accept_m: 0.15 # planned points accepted this close (no corner cutting);
+                               # the door tail keeps descend/return accept 0.35
+@@ -1556,7 +1558,14 @@
+     plan_timeout_s: 4.0          # wait for a plan_home answer (service budget 2.6 s)
+     len_bias_m: 1.0              # goal score = gain / (straight distance + len_bias_m)
+     visited_radius_m: 0.5        # goals this close to a visited / failed one are skipped
+-    goal_tol_m: 0.4              # plan_home tolerance (snaps to a clear cell; the service caps it at 0.6)
++    goal_tol_m: 0.4              # plan_home tolerance (snaps to a clear cell; the service caps it at
++                                 # return.planner.max_goal_tolerance_m)
++    # 29 Nov (batch10 sweep goals failed: "no known-free cell with 0.45 m clearance within 0.40 m of
++    # the goal"): a goal with no clear cell within goal_tol_m is asked again with each radius here
++    # (plan_home still demands return.planner.min_clear_m and never snaps across a wall), then
++    # skipped with a note. [] = old behaviour (fail after goal_tol_m).
++    goal_snap_radii_m: [0.9, 1.5]
++    goal_snap_max_m: 1.5         # no radius above this (also <= return.planner.max_goal_tolerance_m)
+     accept_m: 0.25               # leg end acceptance radius
+     yaw_rate: 0.5                # rad/s while turning in place
+     yaw_tol_deg: 10.0
+Binary files /dev/null and b/catkin_ws/src/nidar_config/scripts/__pycache__/apply_mission_config.cpython-38.pyc differ
+--- a/catkin_ws/src/nidar_config/scripts/apply_mission_config.py
++++ b/catkin_ws/src/nidar_config/scripts/apply_mission_config.py
+@@ -329,6 +329,23 @@
+     errors, warnings = [], []
+     planner = cfg['planner']
+ 
++    # camera_search snap radii (29 Nov fix B): ascending, never above the service's own cap, and
++    # min_clear_m is a floor the sweep must not undercut (the snap widens the SEARCH radius only).
++    cs = cfg.get('camera_search') or {}
++    rp = (cfg.get('return') or {}).get('planner') or {}
++    radii = [float(r) for r in (cs.get('goal_snap_radii_m') or [])]
++    cap = float(rp.get('max_goal_tolerance_m', 0.6))
++    if radii != sorted(radii):
++        errors.append('camera_search.goal_snap_radii_m %s must be ascending' % radii)
++    if radii and max(radii) > min(float(cs.get('goal_snap_max_m', 1.5)), cap) + 1e-9:
++        errors.append('camera_search.goal_snap_radii_m max %.2f exceeds goal_snap_max_m %.2f / '
++                      'return.planner.max_goal_tolerance_m %.2f (the service would clamp it and '
++                      'the retry would repeat the failing request)' % (
++                          max(radii), float(cs.get('goal_snap_max_m', 1.5)), cap))
++    if float(rp.get('min_clear_m', 0.45)) < 0.45 - 1e-9:
++        errors.append('return.planner.min_clear_m %.2f < 0.45: the camera sweep must not lower '
++                      'plan_home clearance' % float(rp['min_clear_m']))
++
+     # Mid-360 mount: the lowest ray must clear the prop tips (same rule as the VLP-16 mast).
+     if cfg['vehicle']['model'] == 'x500_mid360':
+         m3 = cfg['lidar_mid360']
+--- /dev/null
++++ b/catkin_ws/src/nidar_config/test/test_snap_radii_validation.py
+@@ -0,0 +1,43 @@
++#!/usr/bin/env python3
++"""29 Nov fix B: apply_mission_config.validate rejects camera_search snap radii the plan_home
++service would clamp (repeating the failing request) and any min_clear_m below 0.45."""
++import copy
++import os
++import sys
++import unittest
++
++import yaml
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++sys.path.insert(0, os.path.join(HERE, '..', 'scripts'))
++import apply_mission_config as amc  # noqa: E402
++
++CFG = yaml.safe_load(open(os.path.join(HERE, '..', 'config', 'mission_config.yaml')))['nidar']
++
++
++def errs(cfg):
++    return [e for e in amc.validate(cfg)[0] if 'camera_search' in e or 'min_clear_m' in e]
++
++
++class SnapRadii(unittest.TestCase):
++    def test_shipped_is_clean(self):
++        self.assertEqual(errs(CFG), [])
++
++    def test_descending_rejected(self):
++        c = copy.deepcopy(CFG)
++        c['camera_search']['goal_snap_radii_m'] = [1.5, 0.9]
++        self.assertTrue(any('ascending' in e for e in errs(c)))
++
++    def test_over_service_cap_rejected(self):
++        c = copy.deepcopy(CFG)
++        c['return']['planner']['max_goal_tolerance_m'] = 0.6
++        self.assertTrue(any('exceeds' in e for e in errs(c)))
++
++    def test_lowered_min_clear_rejected(self):
++        c = copy.deepcopy(CFG)
++        c['return']['planner']['min_clear_m'] = 0.3
++        self.assertTrue(any('min_clear_m' in e for e in errs(c)))
++
++
++if __name__ == '__main__':
++    unittest.main()
+--- a/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/behaviours.py
++++ b/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/behaviours.py
+@@ -1133,6 +1133,10 @@
+         self.yaw = None
+         self.stage_t = None
+         self.hold_xy = None
++        self.retry = None           # goal re-asked with a wider snap radius (clearance)
++        self.snap_i = 0             # 0 = goal_tol_m, k = goal_snap_radii_m[k - 1]
++        self.tol = None             # tolerance of the outstanding request
++        self.skipped = []           # goals skipped for clearance (no clear cell within the radius)
+ 
+     # -- helpers --------------------------------------------------------------------------------
+     @staticmethod
+@@ -1217,6 +1221,26 @@
+             ctx.p.camera_search['max_plan_failures']))
+         self.stage, self.goal = 'select', None
+ 
++    def _snap_tol(self, i):
++        """Snap radius of attempt i: goal_tol_m, then goal_snap_radii_m."""
++        cs = self.ctx.p.camera_search
++        radii = [cs['goal_tol_m']] + list(cs.get('goal_snap_radii_m') or ())
++        return radii[min(i, len(radii) - 1)]
++
++    def _can_widen(self):
++        cs = self.ctx.p.camera_search
++        return self.snap_i < len(cs.get('goal_snap_radii_m') or ())
++
++    def _skip_clear(self, why):
++        """The goal has no known-free cell with plan_home's min_clear within the widest snap
++        radius: skip it (never lower min_clear), note why, go on with the next goal."""
++        ctx, g = self.ctx, self.goal
++        self.skipped.append((g['x'], g['y']))
++        self.failed.append((g['x'], g['y']))        # _pick will not offer it (or a neighbour) again
++        ctx.note('CAMERA SWEEP goal (%.2f, %.2f) skipped: %s; %d skipped, next goal' % (
++            g['x'], g['y'], why, len(self.skipped)))
++        self.stage, self.goal, self.retry, self.snap_i = 'select', None, None, 0
++
+     def _pick(self):
+         c, cs = self.ctx.c, self.ctx.p.camera_search
+         x, y = c.pose[0], c.pose[1]
+@@ -1261,15 +1285,19 @@
+             return self._finish(why)
+         stage = self.stage
+         if stage == 'select':
+-            g = self._pick()
++            g = self.retry or self._pick()
+             if g is None:
+                 return self._finish('no goal left')
++            if self.retry is None:
++                self.snap_i = 0
++            self.retry = None
+             ask = getattr(ctx.out, 'plan_home', None)
+             self.goal, self.hold_xy = g, (c.pose[0], c.pose[1])
+             self.yaw = c.yaw if c.yaw is not None else self.yaw
+             rp = p.return_planner
++            self.tol = self._snap_tol(self.snap_i)
+             req = ask((c.pose[0], c.pose[1]), (g['x'], g['y']), rp['service'], rp['service_wait_s'],
+-                      p.cruise_z_camera_init, cs['goal_tol_m']) if ask is not None else None
++                      p.cruise_z_camera_init, self.tol) if ask is not None else None
+             if req is None:
+                 self._fail('planner service unavailable')
+                 return Status.RUNNING
+@@ -1286,11 +1314,26 @@
+                 return Status.RUNNING
+             self.pending = None
+             g = self.goal
++            tol = self.tol if self.tol is not None else cs['goal_tol_m']
+             if pts:
+                 miss = math.hypot(pts[-1][0] - g['x'], pts[-1][1] - g['y'])
+-                if miss > cs['goal_tol_m'] + 1e-6:
++                if miss > tol + 1e-6:
+                     pts, why = None, 'plan ends %.2f m from the goal' % miss
+             if not pts:
++                # an EMPTY answer is the service's "no known-free cell with min_clear within tol of
++                # the goal": ask again with a wider snap radius, then skip the goal (not a failure).
++                # A timeout / missing service is a real failure and is counted as before.
++                if why == 'empty plan' and cs.get('goal_snap_radii_m'):
++                    if self._can_widen():
++                        self.snap_i += 1
++                        ctx.note('CAMERA SWEEP goal (%.2f, %.2f): no clear cell within %.2f m; '
++                                 'asking again within %.2f m' % (g['x'], g['y'], tol,
++                                                                 self._snap_tol(self.snap_i)))
++                        self.retry, self.stage = g, 'select'
++                        return Status.RUNNING
++                    self._skip_clear('no known-free cell with the planner min_clear within %.2f m '
++                                     'of it (min_clear not lowered)' % tol)
++                    return Status.RUNNING
+                 self._fail(why)
+                 return Status.RUNNING
+             route = logic.resample([tuple(q) for q in pts], 0.3)
+--- a/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/params.py
++++ b/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/params.py
+@@ -99,6 +99,14 @@
+         'len_bias_m': 1.0,            # score = gain / (straight distance + len_bias_m)
+         'visited_radius_m': 0.5,      # goals this close to a visited / failed one are skipped
+         'goal_tol_m': 0.4,            # plan_home tolerance (snaps to a clear cell), <= 0.6
++        # 29 Nov: clearance-aware goals. plan_home snaps a goal to the nearest known-free cell with
++        # return.planner.min_clear_m clearance within the requested tolerance (never across a wall,
++        # min_clear is NOT lowered). When none exists within goal_tol_m the SAME goal is asked again
++        # with each next radius here (ascending, each <= goal_snap_max_m and <= the service's
++        # return.planner.max_goal_tolerance_m); when none helps the goal is SKIPPED with a note and
++        # the sweep moves on (a skip does not count as a plan failure). [] = old behaviour.
++        'goal_snap_radii_m': [],     # the shipped mission_config.yaml sets [0.9, 1.5]
++        'goal_snap_max_m': 1.5,
+         'accept_m': 0.25,             # leg end acceptance radius
+         'yaw_rate': 0.5,              # rad/s commanded while turning in place (guard caps more)
+         'yaw_tol_deg': 10.0,
+@@ -383,6 +391,12 @@
+             val = [val] if isinstance(val, str) else list(val or [])
+         p.camera_search[k] = type(v)(val)
+     p.camera_search['goal_tol_m'] = min(max(p.camera_search['goal_tol_m'], 0.05), 0.6)
++    gmax = min(max(p.camera_search['goal_snap_max_m'], 0.05), 3.0)
++    p.camera_search['goal_snap_max_m'] = gmax
++    p.camera_search['goal_snap_radii_m'] = sorted(
++        {round(min(max(float(r), p.camera_search['goal_tol_m']), gmax), 3)
++         for r in p.camera_search['goal_snap_radii_m']
++         if float(r) > p.camera_search['goal_tol_m'] + 1e-9})
+     p.descend_accept = float(get('/nidar/descend/accept_radius', p.descend_accept))
+     p.descend_timeout = float(get('/nidar/descend/timeout', p.descend_timeout))
+ 
+--- /dev/null
++++ b/catkin_ws/src/nidar_mission_bt/test/test_camerasweep_clearance.py
+@@ -0,0 +1,122 @@
++#!/usr/bin/env python3
++"""29 Nov fix B: CameraSweep goals are clearance-aware. A goal with no known-free cell meeting
++plan_home's min_clear within goal_tol_m is asked again with a wider snap radius
++(goal_snap_radii_m), and skipped with a logged reason when none helps; min_clear is never lowered
++(the BT only widens the SEARCH tolerance) and a skip is not a plan failure."""
++import os
++import sys
++import unittest
++
++sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'src'))
++sys.path.insert(0, os.path.dirname(__file__))
++
++from py_trees.common import Status                                          # noqa: E402
++
++import test_planhome as th                                                  # noqa: E402
++from test_camerasweep import SweepSim, goal                                 # noqa: E402
++
++
++def clear_within(sim, radius_needed):
++    """A plan_home stand-in: the goal has a clear cell `radius_needed` m away. A request with a
++    tolerance below that gets the service's empty answer, otherwise a straight plan that ends
++    within the requested tolerance."""
++    def reply():
++        a, b, tol = sim.fake.calls[-1][0], sim.fake.calls[-1][1], sim.fake.calls[-1][5]
++        if tol + 1e-9 < radius_needed:
++            return th.Req(None, error='empty plan')
++        return th.Req(th.line(a, (b[0] - radius_needed, b[1]), 0.5))
++    return reply
++
++
++class TestClearanceAware(unittest.TestCase):
++    RADII = [0.9, 1.5]
++
++    def sim(self, need, goals=None, **cfg):
++        holder = {}
++        s = SweepSim(goals or [goal(9.0, 0.0)], goal_snap_radii_m=list(self.RADII),
++                     replies=[lambda: holder['reply']()], **cfg)
++        holder['reply'] = clear_within(s, need)
++        return s
++
++    def test_goal_with_a_clear_cell_in_tolerance_is_asked_once(self):
++        s = self.sim(0.3)
++        self.assertEqual(s.run(120), Status.SUCCESS)
++        self.assertEqual([c[5] for c in s.fake.calls], [s.s.p.camera_search['goal_tol_m']])
++        self.assertEqual(s.s.ctx.sweep_goals, 1)
++        self.assertFalse(s.notes('asking again'))
++
++    def test_widens_until_a_clear_cell_exists(self):
++        s = self.sim(1.2)                       # nothing within 0.4 / 0.9, a clear cell at 1.2 m
++        self.assertEqual(s.run(200), Status.SUCCESS)
++        self.assertEqual([c[5] for c in s.fake.calls], [0.4, 0.9, 1.5])
++        self.assertEqual(len({c[1] for c in s.fake.calls}), 1, 'the SAME goal each time')
++        self.assertEqual(s.s.ctx.sweep_goals, 1)
++        self.assertEqual(len(s.notes('asking again')), 2)
++        self.assertEqual(s.leaf.fails, 0)
++
++    def test_plan_end_is_checked_against_the_widened_tolerance(self):
++        s = self.sim(1.2)
++        s.run(200)
++        self.assertFalse(s.notes('plan ends'), 'a 1.2 m snap is legal at tol 1.5, not a miss')
++
++    def test_skipped_with_reason_and_next_goal_flown(self):
++        holder = {}
++
++        def reply():
++            g = s.fake.calls[-1][1]
++            return holder['bad']() if g == (9.0, 0.0) else holder['good']()
++        s = SweepSim([goal(9.0, 0.0, gain=20.0), goal(9.0, 3.0, gain=5.0)],
++                     goal_snap_radii_m=list(self.RADII), replies=[reply])
++        holder['bad'] = clear_within(s, 9.9)    # never clear
++        holder['good'] = clear_within(s, 0.0)
++        self.assertEqual(s.run(300), Status.SUCCESS)
++        skip = s.notes('skipped')
++        self.assertEqual(len(skip), 1)
++        self.assertIn('(9.00, 0.00)', skip[0])
++        self.assertIn('min_clear not lowered', skip[0])
++        self.assertEqual(s.s.ctx.sweep_goals, 1, 'the second goal was flown')
++        self.assertEqual(s.leaf.fails, 0, 'a clearance skip is not a plan failure')
++        self.assertEqual(s.s.ctx.sweep_end_reason, 'no goal left')
++        tols = [c[5] for c in s.fake.calls if c[1] == (9.0, 0.0)]
++        self.assertEqual(tols, [0.4, 0.9, 1.5])
++
++    def test_all_goals_skipped_ends_with_no_goal_left_not_plan_failures(self):
++        s = self.sim(9.9, goals=[goal(9.0, 0.0), goal(9.0, 3.0), goal(9.0, -3.0), goal(7.0, 5.0)])
++        self.assertEqual(s.run(300), Status.SUCCESS)
++        self.assertEqual(s.s.ctx.sweep_end_reason, 'no goal left')
++        self.assertEqual(len(s.notes('skipped')), 4)
++
++    def test_empty_radii_is_the_old_behaviour(self):
++        h = {}
++        s = SweepSim([goal(9.0, 0.0)], goal_snap_radii_m=[], max_plan_failures=3,
++                     replies=[lambda: h['r']()])
++        h['r'] = clear_within(s, 9.9)
++        s.run(60)
++        self.assertEqual([c[5] for c in s.fake.calls], [0.4])
++        self.assertTrue(s.notes('failed (empty plan)'))
++        self.assertEqual(s.leaf.fails, 1)
++
++    def test_timeout_is_still_a_counted_failure_not_a_widen(self):
++        s = SweepSim([goal(9.0, 0.0)], goal_snap_radii_m=list(self.RADII),
++                     replies=[th.Req(None, done=False)], plan_timeout_s=1.0)
++        s.run(10)
++        self.assertEqual(len(s.fake.calls), 1)
++        self.assertGreaterEqual(s.leaf.fails, 1)
++        self.assertFalse(s.notes('asking again'))
++
++
++class TestShippedConfig(unittest.TestCase):
++    def test_shipped_yaml_radii_valid(self):
++        import yaml
++        here = os.path.dirname(os.path.abspath(__file__))
++        y = os.path.join(here, '..', '..', 'nidar_config', 'config', 'mission_config.yaml')
++        cfg = yaml.safe_load(open(y))['nidar']
++        cs, rp = cfg['camera_search'], cfg['return']['planner']
++        self.assertEqual(cs['goal_snap_radii_m'], sorted(cs['goal_snap_radii_m']))
++        self.assertLessEqual(max(cs['goal_snap_radii_m']), rp['max_goal_tolerance_m'])
++        self.assertLessEqual(max(cs['goal_snap_radii_m']), cs['goal_snap_max_m'])
++        self.assertGreaterEqual(rp['min_clear_m'], 0.45)
++
++
++if __name__ == '__main__':
++    unittest.main()

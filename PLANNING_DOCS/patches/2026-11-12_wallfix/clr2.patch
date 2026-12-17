@@ -1,0 +1,589 @@
+--- a/catkin_ws/src/nidar_safety/scripts/clearance.py
++++ b/catkin_ws/src/nidar_safety/scripts/clearance.py
+@@ -13,11 +13,13 @@
+ CODE_PUSH = 'CLEARANCE_PUSH'
+ 
+ 
+-def crop_scan(xyz, body_half_m=0.30, z_band_m=0.15, r_min_m=0.10, r_max_m=2.0):
++def crop_scan(xyz, body_half_m=0.12, z_band_m=0.15, r_min_m=0.20, r_max_m=2.0):
+     """(N,3) body-frame points -> (M,2) xy of the obstacles that matter for horizontal motion.
+ 
+     Keeps |z| < z_band_m and r_min_m <= range <= r_max_m, and drops the vehicle's own body box
+-    (|x| and |y| < body_half_m: props, landing gear, mounts).
++    (|x| and |y| < body_half_m: props, landing gear, mounts). Defaults: body box 0.12 m (the
++    old 0.30 left the guard blind exactly where contacts happen, 0.16-0.25 m) and r_min 0.20 m,
++    FAST-LIO's own blind radius.
+     """
+     xyz = np.asarray(xyz, dtype=np.float64).reshape(-1, 3)
+     if xyz.shape[0] == 0:
+@@ -91,27 +93,91 @@
+     return vx + excess * n_away[0], vy + excess * n_away[1]
+ 
+ 
++def sector_obstacles(pts, r_slow, n_sectors=12, spread_m=0.05):
++    """Per-angular-sector nearest obstacle within r_slow: list of (d, n_away).
++
++    Corners have two walls; the velocity/accel caps must see both, not just the nearest.
++    Computed once per scan. Empty list when nothing is within r_slow.
++    """
++    if pts.shape[0] == 0:
++        return []
++    d = np.hypot(pts[:, 0], pts[:, 1])
++    m = d < r_slow
++    if not m.any():
++        return []
++    p, d = pts[m], d[m]
++    k = (np.floor((np.arctan2(p[:, 1], p[:, 0]) + np.pi) / (2 * np.pi) * n_sectors)
++         .astype(int) % n_sectors)
++    out = []
++    for s in np.unique(k):
++        sel = k == s
++        dn, n = nearest_obstacle(p[sel], spread_m)
++        out.append((dn, n))
++    return out
++
++
++def cap_velocity_sectors(vel_xy, sectors, r_hard, r_slow, gain):
++    """cap_velocity applied for every sector obstacle (each only limits its own toward part)."""
++    v = (float(vel_xy[0]), float(vel_xy[1]))
++    for d, n in sectors:
++        v = cap_velocity(v, d, n, r_hard, r_slow, gain)
++    return v
++
++
++def cap_accel_sectors(acc_xy, sectors, r_slow):
++    a = (float(acc_xy[0]), float(acc_xy[1]))
++    for d, n in sectors:
++        a = cap_accel(a, d, n, r_slow)
++    return a
++
++
++def cap_accel(acc_xy, d_min, n_away, r_slow):
++    """Zero the acceleration component toward the obstacle below r_slow (where the velocity cap
++    can be active); along-wall and away components pass. Returns (ax, ay)."""
++    ax, ay = float(acc_xy[0]), float(acc_xy[1])
++    if n_away is None or d_min >= r_slow:
++        return ax, ay
++    toward = -(ax * n_away[0] + ay * n_away[1])
++    if toward <= 0.0:
++        return ax, ay
++    return ax + toward * n_away[0], ay + toward * n_away[1]
++
++
+ def apply_clearance(pts, cmd_xy, vel_xy, r_hard=0.32, r_slow=0.60, gain=1.2, step_m=0.05,
+-                    near=None):
++                    near=None, sectors=None):
+     """Apply the clearance rules to one command.
+ 
+     pts: (M,2) cropped scan (crop_scan). cmd_xy: displacement vehicle -> setpoint, body frame.
+     vel_xy: feed-forward velocity, body frame.
+     near: optional precomputed nearest_obstacle(pts) (the guard caches it once per scan).
++    sectors: optional sector_obstacles(...) for the velocity cap (default: just the nearest).
+     Returns (cmd_xy, vel_xy, code) with code None / CODE_CLAMP / CODE_PUSH.
+     """
+     d_min, n = near if near is not None else nearest_obstacle(pts)
+     code = None
+     if d_min < r_hard:
+         # Already inside the hard radius: move away from the nearest points until clear.
++        # Keep the planner's command and only add the outward component it is missing, so FUEL
++        # can still steer away from the wall (replacing it with a pure push = "hover here").
+         push = r_hard - d_min
+-        cmd = (n[0] * push, n[1] * push)
++        cx, cy = float(cmd_xy[0]), float(cmd_xy[1])
++        add = max(0.0, push - (cx * n[0] + cy * n[1]))
++        cmd = (cx + add * n[0], cy + add * n[1])
++        # The origin is already inside r_hard, so clamp against the current clearance instead:
++        # the segment may not approach any point closer than it already is.
++        r_cur = max(d_min - 0.005, 0.0)
++        cmd, _ = clamp_segment(pts, cmd, r_cur, step_m)
++        if cmd[0] * n[0] + cmd[1] * n[1] < push - 1e-9:
++            # Corner: the clamp cut the outward part. Fall back to the pure push, clamped.
++            cmd, _ = clamp_segment(pts, (n[0] * push, n[1] * push), r_cur, step_m)
+         code = CODE_PUSH
+     else:
+         cmd, clamped = clamp_segment(pts, cmd_xy, r_hard, step_m)
+         if clamped:
+             code = CODE_CLAMP
+-    vel = cap_velocity(vel_xy, d_min, n, r_hard, r_slow, gain)
++    if sectors is None:
++        sectors = [(d_min, n)]
++    vel = cap_velocity_sectors(vel_xy, sectors, r_hard, r_slow, gain)
+     return cmd, vel, code
+ 
+ 
+--- a/catkin_ws/src/nidar_safety/scripts/flight_envelope_guard.py
++++ b/catkin_ws/src/nidar_safety/scripts/flight_envelope_guard.py
+@@ -175,10 +175,17 @@
+         self.clearance_slow_m = rospy.get_param(param_ns + 'clearance_slow_m', 0.60)
+         self.clearance_gain = rospy.get_param(param_ns + 'clearance_gain', 1.2)
+         self.clearance_stale_s = rospy.get_param(param_ns + 'clearance_stale_s', 0.3)
++        # Scan crop: own-body box half-width and minimum range (FAST-LIO blind radius 0.2 m).
++        self.clearance_body_half_m = rospy.get_param(param_ns + 'clearance_body_half_m', 0.12)
++        self.clearance_r_min_m = rospy.get_param(param_ns + 'clearance_r_min_m', 0.20)
++        # Acceleration feed-forward magnitude limits (horizontal norm, vertical abs), m/s^2.
++        self.max_accel_ff_xy = rospy.get_param(param_ns + 'max_accel_ff_xy', 1.0)
++        self.max_accel_ff_z = rospy.get_param(param_ns + 'max_accel_ff_z', 0.5)
+         self.clearance_cloud_topic = rospy.get_param(param_ns + 'clearance_cloud_topic',
+                                                      '/cloud_registered_body')
+         self.clearance_pts = np.zeros((0, 2))
+         self.clearance_near = (float('inf'), None)   # nearest_obstacle(clearance_pts), per scan
++        self.clearance_sectors = []                  # clr.sector_obstacles, per scan
+         self.clearance_scan_time = rospy.Time(0)
+         self.clearance_state = 'OK'    # OK | OFF | NO_SCAN | STALE (NO_SCAN/STALE only in flight)
+         self.clearance_event_count = 0
+@@ -315,6 +322,7 @@
+             'world_xw', 'world_yw', 'world_zw',
+             'sent_xc', 'sent_yc', 'sent_zc', 'sent_vxc', 'sent_vyc', 'sent_vzc',
+             'pose_world_xw', 'pose_world_yw', 'pose_world_zw',
++            'sent_axc', 'sent_ayc', 'sent_azc',
+         ])
+         rospy.loginfo(f"[FlightEnvelopeGuard] Diagnostic log: {log_path}")
+ 
+@@ -403,23 +411,35 @@
+ 
+     def cloud_cb(self, msg):
+         """Cache the cropped body-frame scan (done once per scan, not per command)."""
+-        self.clearance_pts = clr.crop_scan(cloud_to_xyz(msg))
++        self.clearance_pts = clr.crop_scan(cloud_to_xyz(msg),
++                                           body_half_m=self.clearance_body_half_m,
++                                           r_min_m=self.clearance_r_min_m)
+         self.clearance_near = clr.nearest_obstacle(self.clearance_pts)
++        self.clearance_sectors = clr.sector_obstacles(self.clearance_pts, self.clearance_slow_m)
+         stamp = msg.header.stamp
+         self.clearance_scan_time = stamp if stamp.to_sec() > 0.0 else rospy.Time.now()
+ 
+-    def _clearance_filter(self, pose_w, xw, yw, vx_w, vy_w):
++    def _sectors(self):
++        """Per-sector obstacles for the caps; falls back to the nearest one alone."""
++        sec = getattr(self, 'clearance_sectors', None)
++        if sec:
++            return sec
++        d, n = self.clearance_near
++        return [(d, n)] if n is not None else []
++
++    def _clearance_filter(self, pose_w, xw, yw, vx_w, vy_w, ax_w=0.0, ay_w=0.0):
+         """Apply the body-frame clearance rules to a world-frame setpoint and velocity.
+ 
+-        Returns (xw, yw, vx_w, vy_w, code); code is None (inputs returned unchanged) or
++        Returns (xw, yw, vx_w, vy_w, ax_w, ay_w, code); the acceleration loses its component
++        toward the wall below clearance_slow_m. code is None (inputs returned unchanged) or
+         CLEARANCE_CLAMP / CLEARANCE_PUSH. Inactive (no change) while landing, with no pose, or
+         with a missing/stale scan.
+         """
+         if not self.clearance_enable:
+             self.clearance_state = 'OFF'
+-            return xw, yw, vx_w, vy_w, None
++            return xw, yw, vx_w, vy_w, ax_w, ay_w, None
+         if self.landing or pose_w is None or self.current_pose is None:
+-            return xw, yw, vx_w, vy_w, None
++            return xw, yw, vx_w, vy_w, ax_w, ay_w, None
+         st = self.current_state
+         in_flight = st is not None and st.armed and st.mode == 'OFFBOARD'
+         if self.clearance_scan_time.to_sec() == 0.0:
+@@ -434,7 +454,7 @@
+                 rospy.logwarn_throttle(
+                     10.0, f"[FlightEnvelopeGuard] CLEARANCE INACTIVE: {what} -- armed in OFFBOARD "
+                           f"without the wall-clearance check")
+-            return xw, yw, vx_w, vy_w, None
++            return xw, yw, vx_w, vy_w, ax_w, ay_w, None
+         self.clearance_state = 'OK'
+         q = self.current_pose.pose.orientation
+         _, _, yaw_c = euler_from_quaternion([q.x, q.y, q.z, q.w])
+@@ -446,7 +466,7 @@
+         cmd_o, vel_o, code = clr.apply_clearance(
+             self.clearance_pts, cmd_b, vel_b,
+             self.clearance_hard_m, self.clearance_slow_m, self.clearance_gain,
+-            near=self.clearance_near)
++            near=self.clearance_near, sectors=self._sectors())
+         if code is not None:
+             xw = pose_w[0] + c * cmd_o[0] - s * cmd_o[1]
+             yw = pose_w[1] + s * cmd_o[0] + c * cmd_o[1]
+@@ -454,10 +474,15 @@
+             rospy.logwarn_throttle(
+                 1.0, f"[FlightEnvelopeGuard] {code}: requested body=({cmd_b[0]:.2f},{cmd_b[1]:.2f}) "
+                      f"-> ({cmd_o[0]:.2f},{cmd_o[1]:.2f}); {self.clearance_event_count} so far")
++        acc_b = (c * ax_w + s * ay_w, -s * ax_w + c * ay_w)
++        acc_o = clr.cap_accel_sectors(acc_b, self._sectors(), self.clearance_slow_m)
++        if acc_o != acc_b:
++            ax_w = c * acc_o[0] - s * acc_o[1]
++            ay_w = s * acc_o[0] + c * acc_o[1]
+         if vel_o != vel_b:
+             vx_w = c * vel_o[0] - s * vel_o[1]
+             vy_w = s * vel_o[0] + c * vel_o[1]
+-        return xw, yw, vx_w, vy_w, code
++        return xw, yw, vx_w, vy_w, ax_w, ay_w, code
+ 
+     def validate_command(self, cmd):
+         """
+@@ -674,7 +699,9 @@
+ 
+         # NaN/inf anywhere in the command would pass every comparison below (all False) and
+         # reach PX4 as a setpoint.
+-        vals = (xc, yc, zc, msg.velocity.x, msg.velocity.y, msg.velocity.z, msg.yaw)
++        vals = (xc, yc, zc, msg.velocity.x, msg.velocity.y, msg.velocity.z, msg.yaw,
++                msg.acceleration.x, msg.acceleration.y,
++                msg.acceleration.z)
+         if not all(math.isfinite(v) for v in vals):
+             self.rejected_count += 1
+             rospy.logwarn_throttle(
+@@ -750,12 +777,8 @@
+             target.header.frame_id = "map"
+             target.coordinate_frame = PositionTarget.FRAME_LOCAL_NED
+ 
+-            target.type_mask = (
+-                PositionTarget.IGNORE_AFX |
+-                PositionTarget.IGNORE_AFY |
+-                PositionTarget.IGNORE_AFZ |
+-                PositionTarget.IGNORE_YAW_RATE
+-            )
++            # pos + vel + acc (PX4 offboard accepts all three); only yaw rate is ignored.
++            target.type_mask = PositionTarget.IGNORE_YAW_RATE
+ 
+             # Clamp position in world frame (single source of truth)
+             xw_clamped = min(max(xw, self.eff_xw_min), self.eff_xw_max)
+@@ -788,10 +811,13 @@
+             vx_w = -msg.velocity.y
+             vy_w = msg.velocity.x
+             vz = msg.velocity.z
++            ax_w = -msg.acceleration.y
++            ay_w = msg.acceleration.x
++            az = msg.acceleration.z
+ 
+             # Body-frame clearance guard (P2): after the step limiter, before the velocity clamp.
+-            xw_clamped, yw_clamped, vx_w, vy_w, clr_code = self._clearance_filter(
+-                pose_w, xw_clamped, yw_clamped, vx_w, vy_w)
++            xw_clamped, yw_clamped, vx_w, vy_w, ax_w, ay_w, clr_code = self._clearance_filter(
++                pose_w, xw_clamped, yw_clamped, vx_w, vy_w, ax_w, ay_w)
+             if clr_code is None and self.clearance_state in ('NO_SCAN', 'STALE'):
+                 clr_code = 'CLEARANCE_' + self.clearance_state   # diag/status only, not a clamp
+             if clr_code is not None:
+@@ -813,29 +839,52 @@
+             # Directional velocity clamping near world-frame boundary margins
+             if xw_clamped <= self.eff_xw_min + 0.3:
+                 vx_w = max(0.0, vx_w)
++                ax_w = max(0.0, ax_w)
+             elif xw_clamped >= self.eff_xw_max - 0.3:
+                 vx_w = min(0.0, vx_w)
++                ax_w = min(0.0, ax_w)
+ 
+             if yw_clamped <= self.eff_yw_min + 0.3:
+                 vy_w = max(0.0, vy_w)
++                ay_w = max(0.0, ay_w)
+             elif yw_clamped >= self.eff_yw_max - 0.3:
+                 vy_w = min(0.0, vy_w)
++                ay_w = min(0.0, ay_w)
+ 
+             # Z velocity clamping near boundaries (world frame Z = camera Z + 0.1, no rotation)
+             if self._z_floor() < self.eff_zw_min:
+                 pass                # Mission landing: descending through the floor is the point
+             elif zw_clamped <= self.eff_zw_min + 0.3:
+                 vz = max(0.0, vz)   # Near floor: only allow upward velocity
++                az = max(0.0, az)
+             elif zw_clamped >= self.eff_zw_max - 0.3:
+                 vz = min(0.0, vz)   # Near ceiling: only allow downward velocity
++                az = min(0.0, az)
+ 
+             if land_cap is not None:
+                 vz = min(vz, 0.0)   # camera_init z is up: no upward feed-forward while landing
++                az = min(az, 0.0)
++
++            # Acceleration feed-forward: none while landing; otherwise bounded in magnitude
++            # (applied last, after every other accel filter).
++            if self.landing or land_cap is not None:
++                ax_w = ay_w = az = 0.0
++                target.type_mask |= (PositionTarget.IGNORE_AFX | PositionTarget.IGNORE_AFY |
++                                     PositionTarget.IGNORE_AFZ)
++            else:
++                a_xy = math.hypot(ax_w, ay_w)
++                if a_xy > self.max_accel_ff_xy:
++                    k = self.max_accel_ff_xy / a_xy
++                    ax_w, ay_w = ax_w * k, ay_w * k
++                az = min(max(az, -self.max_accel_ff_z), self.max_accel_ff_z)
+ 
+             # Transform velocities back to camera_init frame
+             target.velocity.x = vy_w
+             target.velocity.y = -vx_w
+             target.velocity.z = vz
++            target.acceleration_or_force.x = ay_w
++            target.acceleration_or_force.y = -ax_w
++            target.acceleration_or_force.z = az
+ 
+             target.yaw = self._slew_limit_yaw(msg.yaw)
+ 
+@@ -864,6 +913,8 @@
+                 xw, yw, zw,
+                 px_c, py_c, pz_c, target.velocity.x, target.velocity.y, target.velocity.z,
+                 pose_w[0] if pose_w else '', pose_w[1] if pose_w else '', pose_w[2] if pose_w else '',
++                target.acceleration_or_force.x, target.acceleration_or_force.y,
++                target.acceleration_or_force.z,
+             ])
+         else:
+             self.rejected_count += 1
+--- a/catkin_ws/src/nidar_safety/test/test_clearance.py
++++ b/catkin_ws/src/nidar_safety/test/test_clearance.py
+@@ -26,7 +26,7 @@
+             [0.80, 0.0, 0.00],      # wall return: kept
+             [0.80, 0.0, 0.40],      # above the z band
+             [0.80, 0.0, -0.40],     # floor
+-            [0.20, 0.10, 0.0],      # inside the body box
++            [0.15, 0.10, 0.0],      # r 0.18 < r_min 0.20: dropped
+             [0.05, 0.05, 0.0],      # inside the body box (and < r_min)
+             [2.50, 0.0, 0.0],       # beyond 2 m
+             [np.nan, 0.0, 0.0],
+@@ -38,6 +38,13 @@
+         np.testing.assert_allclose(sorted(map(tuple, out.tolist())),
+                                    sorted([(0.80, 0.0), (0.0, -0.45), (0.31, 0.0)]))
+ 
++    def test_sees_point_at_018_to_025(self):
++        xyz = np.array([[0.0, 0.22, 0.0], [0.25, 0.0, 0.0], [0.15, 0.15, 0.0], [0.18, 0.0, 0.0]])
++        out = clr.crop_scan(xyz)
++        self.assertEqual(out.shape, (3, 2))                 # 0.18 m is below FAST-LIO's 0.2 m
++        out2 = clr.crop_scan(np.array([[0.18, 0.0, 0.0]]), r_min_m=0.10)
++        self.assertEqual(out2.shape, (1, 2))                # no longer blinded by a 0.30 box
++
+     def test_empty(self):
+         self.assertEqual(clr.crop_scan(np.zeros((0, 3))).shape, (0, 2))
+ 
+@@ -136,10 +143,73 @@
+     def test_push_out_when_inside_hard_radius(self):
+         cmd, vel, code = clr.apply_clearance(wall_x(0.25 + 0.05), (0.3, 0.0), (0.4, 0.0))
+         self.assertEqual(code, clr.CODE_PUSH)
+-        self.assertAlmostEqual(cmd[0], -(0.32 - 0.30), places=2)    # away from the wall
++        # command (0.3, 0) moves toward the wall: the missing outward part is added, so the
++        # result is cmd + (push - cmd.n) n = (0.3,0) + (0.02 + 0.3) * (-1,0), then clamped
++        self.assertAlmostEqual(cmd[0], 0.3 - (0.02 + 0.3), places=2)
+         self.assertAlmostEqual(cmd[1], 0.0, places=2)
+         self.assertAlmostEqual(vel[0], 0.0, places=6)               # no motion toward it
+ 
++    def test_push_keeps_outward_command_unchanged(self):
++        # wall ahead at 0.30; the planner already steers away by more than the push needs
++        cmd, vel, code = clr.apply_clearance(wall_x(0.30), (-0.2, 0.1), (-0.3, 0.0))
++        self.assertEqual(code, clr.CODE_PUSH)
++        self.assertAlmostEqual(cmd[0], -0.2, places=6)
++        self.assertAlmostEqual(cmd[1], 0.1, places=6)
++        self.assertAlmostEqual(vel[0], -0.3, places=6)      # velocity away from wall untouched
++
++    def test_push_adds_only_missing_component(self):
++        # outward 0.005 of the 0.02 needed, plus a free lateral component that must survive
++        cmd, _, code = clr.apply_clearance(wall_x(0.30), (-0.005, 0.15), (0.0, 0.2))
++        self.assertEqual(code, clr.CODE_PUSH)
++        self.assertAlmostEqual(cmd[0], -0.02, places=6)
++        self.assertAlmostEqual(cmd[1], 0.15, places=6)
++
++    def test_cap_velocity_only_wall_normal(self):
++        vx, vy = clr.cap_velocity((0.4, 0.3), 0.25, (-1.0, 0.0), 0.32, 0.60, 1.2)
++        self.assertAlmostEqual(vx, 0.0)
++        self.assertAlmostEqual(vy, 0.3)                     # along-wall untouched
++
++    def test_cap_accel(self):
++        n = (-1.0, 0.0)
++        self.assertEqual(clr.cap_accel((0.5, 0.2), 0.5, n, 0.6), (0.0, 0.2))
++        self.assertEqual(clr.cap_accel((-0.5, 0.2), 0.5, n, 0.6), (-0.5, 0.2))   # away: kept
++        self.assertEqual(clr.cap_accel((0.5, 0.2), 0.9, n, 0.6), (0.5, 0.2))     # beyond slow_m
++        self.assertEqual(clr.cap_accel((0.5, 0.2), float('inf'), None, 0.6), (0.5, 0.2))
++
++    def test_push_corner_falls_back_to_clamped_push(self):
++        # walls at x=0.25 (ahead) and x=-0.33 (behind): push 0.07 would cross toward the rear wall
++        pts = np.concatenate([wall_x(0.25), wall_x(-0.33)])
++        cmd, _, code = clr.apply_clearance(pts, (0.3, 0.0), (0.0, 0.0))
++        self.assertEqual(code, clr.CODE_PUSH)
++        self.assertLessEqual(cmd[0], 0.0)                   # moves away from the near wall
++        self.assertGreater(cmd[0], -0.07 - 1e-9)
++        self.assertGreater(0.33 + cmd[0], 0.25 - 0.01)      # not closer to the rear wall than now
++
++    def test_sector_caps_see_both_walls(self):
++        pts = np.concatenate([wall_x(0.45), np.stack([np.linspace(-1, 1, 81),
++                                                      np.full(81, 0.40)], axis=1)])
++        sec = clr.sector_obstacles(pts, 0.60)
++        near = clr.nearest_obstacle(pts)                    # nearest is the side wall (0.40)
++        v_near = clr.cap_velocity_sectors((0.6, 0.6), [near], 0.32, 0.60, 1.2)
++        v_all = clr.cap_velocity_sectors((0.6, 0.6), sec, 0.32, 0.60, 1.2)
++        self.assertGreater(v_near[0], 0.3)                  # nearest-only misses the front wall
++        self.assertLess(v_all[0], 0.2)
++        self.assertLess(v_all[1], 0.2)
++        a = clr.cap_accel_sectors((0.5, 0.5), sec, 0.60)
++        self.assertLess(a[0], 0.05)
++        self.assertLess(a[1], 0.05)
++
++    def test_sector_cost(self):
++        rng = np.random.RandomState(0)
++        pts = rng.uniform(-2.0, 2.0, size=(3000, 2))
++        pts = pts[np.hypot(pts[:, 0], pts[:, 1]) > 0.4]
++        sec = clr.sector_obstacles(pts, 0.6)
++        t0 = time.perf_counter()
++        for _ in range(100):
++            clr.apply_clearance(pts, (0.5, 0.1), (0.4, 0.0), sectors=sec,
++                                near=clr.nearest_obstacle(pts))
++        self.assertLess((time.perf_counter() - t0) / 100, 0.005)
++
+     def test_push_out_is_directional(self):
+         pts = np.array([[0.0, 0.31], [0.05, 0.31], [-0.05, 0.31]])  # wall on the left
+         cmd, _, code = clr.apply_clearance(pts, (0.0, 0.3), (0.0, 0.0))
+--- a/catkin_ws/src/nidar_safety/test/test_flight_envelope_guard.py
++++ b/catkin_ws/src/nidar_safety/test/test_flight_envelope_guard.py
+@@ -132,10 +132,13 @@
+         g.clearance_enable = False
+         g.clearance_hard_m, g.clearance_slow_m, g.clearance_gain = 0.32, 0.60, 1.2
+         g.clearance_stale_s = 0.3
++        g.clearance_body_half_m, g.clearance_r_min_m = 0.12, 0.20
+         g.clearance_pts = np.zeros((0, 2))
+         g.clearance_scan_time = rospy.Time(0)
+         g.clearance_event_count = 0
+         g.clearance_near = (float('inf'), None)
++        g.clearance_sectors = []
++        g.max_accel_ff_xy, g.max_accel_ff_z = 1.0, 0.5
+         g.clearance_state = 'OK'
+         g.clearance_cloud_topic = '/cloud_registered_body'
+         g.diag_writer, g.diag_file = _Null(), _Null()
+@@ -688,6 +691,114 @@
+         g.cloud_cb(m)
+         self.assertAlmostEqual(g.clearance_scan_time.to_sec(), self.t)
+ 
++    def test_accel_passed_through_with_consistent_type_mask(self):
++        g = self.g
++        self.world_pose(0.0, 0.0, 1.5)
++        m = self.cmd(0.0, 0.3, 1.5)
++        m.velocity.x = 0.4
++        m.acceleration.x, m.acceleration.y, m.acceleration.z = 0.7, -0.2, 0.1
++        g.fuel_cb(m)
++        t = self.all_sent[0]
++        self.assertEqual((t.acceleration_or_force.x, t.acceleration_or_force.y,
++                          t.acceleration_or_force.z), (0.7, -0.2, 0.1))
++        for bit in (PositionTarget.IGNORE_AFX, PositionTarget.IGNORE_AFY,
++                    PositionTarget.IGNORE_AFZ, PositionTarget.IGNORE_VX,
++                    PositionTarget.IGNORE_PX):
++            self.assertEqual(t.type_mask & bit, 0)
++        self.assertTrue(t.type_mask & PositionTarget.IGNORE_YAW_RATE)
++
++    def test_accel_zeroed_in_hold_resend(self):
++        g = self.g
++        self.world_pose(0.0, 0.0, 1.5)
++        m = self.cmd(0.0, 0.3, 1.5)
++        m.acceleration.x = 0.7
++        g.fuel_cb(m)
++        self.t += 0.20
++        self.tick()
++        t = self.all_sent[1]
++        for bit in (PositionTarget.IGNORE_AFX, PositionTarget.IGNORE_AFY, PositionTarget.IGNORE_AFZ):
++            self.assertNotEqual(t.type_mask & bit, 0)
++        self.assertEqual(t.acceleration_or_force.x, 0.0)
++
++    def test_accel_zeroed_in_mission_lost_hold(self):
++        g = self.g
++        self.world_pose(0.0, 0.0, 1.5)
++        g.mission_lost, g.mission_lost_hold = True, (0.0, 0.0, 1.5, 0.0)
++        g.mission_lost_since = rospy.Time.from_sec(self.t)
++        self.state()
++        g.last_mission_hb = rospy.Time.from_sec(self.t)
++        self.tick()
++        t = self.all_sent[-1]
++        for bit in (PositionTarget.IGNORE_AFX, PositionTarget.IGNORE_AFY, PositionTarget.IGNORE_AFZ):
++            self.assertNotEqual(t.type_mask & bit, 0)
++        self.assertEqual(t.acceleration_or_force.x, 0.0)
++
++    def test_accel_toward_wall_zeroed_when_clearance_cap_active(self):
++        g = self.g
++        self.world_pose(0.0, 0.0, 1.5)
++        self.scan_wall_ahead(0.50)            # wall ahead (body x = camera_init x)
++        m = self.cmd(0.0, 0.0, 1.5)
++        m.acceleration.x, m.acceleration.y = 0.8, 0.3      # toward wall + along wall
++        g.fuel_cb(m)
++        t = self.all_sent[0]
++        self.assertAlmostEqual(t.acceleration_or_force.x, 0.0, places=6)
++        self.assertAlmostEqual(t.acceleration_or_force.y, 0.3, places=6)
++        m2 = self.cmd(0.0, 0.0, 1.5)
++        m2.acceleration.x = -0.8                            # away from the wall: kept
++        g.fuel_cb(m2)
++        self.assertAlmostEqual(self.all_sent[1].acceleration_or_force.x, -0.8, places=6)
++
++    def test_accel_magnitude_clamped(self):
++        g = self.g
++        self.world_pose(0.0, 0.0, 1.5)
++        m = self.cmd(0.0, 0.3, 1.5)
++        m.acceleration.x, m.acceleration.y, m.acceleration.z = 3.0, 4.0, 2.0
++        g.fuel_cb(m)
++        a = self.all_sent[0].acceleration_or_force
++        self.assertAlmostEqual(math.hypot(a.x, a.y), 1.0, places=6)
++        self.assertAlmostEqual(a.x / a.y, 0.75, places=6)        # direction kept
++        self.assertAlmostEqual(a.z, 0.5, places=6)
++
++    def test_accel_zero_and_ignored_while_landing(self):
++        g = self.g
++        self.world_pose(0.0, 0.0, 1.5)
++        g.landing = True
++        m = self.cmd(0.0, 0.3, 1.5)
++        m.acceleration.x, m.acceleration.y, m.acceleration.z = 0.5, 0.2, -0.3
++        g.fuel_cb(m)
++        t = self.all_sent[0]
++        self.assertEqual((t.acceleration_or_force.x, t.acceleration_or_force.y,
++                          t.acceleration_or_force.z), (0.0, 0.0, 0.0))
++        for bit in (PositionTarget.IGNORE_AFX, PositionTarget.IGNORE_AFY, PositionTarget.IGNORE_AFZ):
++            self.assertNotEqual(t.type_mask & bit, 0)
++
++    def test_accel_sector_cap_in_corner(self):
++        g = self.g
++        self.world_pose(0.0, 0.0, 1.5)
++        front = np.stack([np.full(41, 0.50), np.linspace(-0.5, 0.5, 41)], axis=1)
++        side = np.stack([np.linspace(-0.5, 0.5, 41), np.full(41, 0.45)], axis=1)  # left wall
++        g.clearance_pts = np.concatenate([front, side])
++        g.clearance_near = feg.clr.nearest_obstacle(g.clearance_pts)
++        g.clearance_sectors = feg.clr.sector_obstacles(g.clearance_pts, 0.60)
++        g.clearance_scan_time = rospy.Time.from_sec(self.t)
++        g.clearance_enable = True
++        m = self.cmd(0.0, 0.0, 1.5)
++        m.acceleration.x, m.acceleration.y = 0.4, 0.4     # body x fwd (front wall), +y left (side wall)
++        g.fuel_cb(m)
++        a = self.all_sent[0].acceleration_or_force
++        self.assertLess(a.x, 0.1)                          # front wall seen (nearest-only: 0.4)
++        self.assertLess(a.y, 0.1)                          # and the side wall
++
++    def test_nan_accel_rejected(self):
++        g = self.g
++        self.world_pose(0.0, 0.0, 1.5)
++        m = self.cmd(0.0, 0.3, 1.5)
++        m.acceleration.y = float('nan')
++        g.fuel_cb(m)
++        self.assertEqual(g.accepted_count, 0)
++        self.assertEqual(g.rejected_count, 1)
++        self.assertEqual(len(self.all_sent), 0)
++
+     def test_non_finite_command_rejected(self):
+         g = self.g
+         self.world_pose(0.0, 0.0, 1.5)
+--- a/catkin_ws/src/nidar_config/config/mission_config.yaml
++++ b/catkin_ws/src/nidar_config/config/mission_config.yaml
+@@ -887,6 +887,10 @@
+       gain: 1.2
+       cloud_topic: /cloud_registered_body
+       stale_s: 0.3
++      body_half_m: 0.12     # own-body box cropped from the scan (was 0.30: blind at 0.16-0.25 m)
++      r_min_m: 0.20         # FAST-LIO blind radius
++      max_accel_ff_xy: 1.0  # m/s^2 cap on the horizontal acceleration feed-forward norm
++      max_accel_ff_z: 0.5   # m/s^2 cap on |vertical acceleration feed-forward|
+ 
+   # ---------------------------------------------------------------------------
+   # SURVIVOR DETECTION  (Phase 4)
+--- a/catkin_ws/src/nidar_config/config/flight_envelope_guard.yaml
++++ b/catkin_ws/src/nidar_config/config/flight_envelope_guard.yaml
+@@ -75,3 +75,8 @@
+   clearance_gain: 1.2
+   clearance_cloud_topic: /cloud_registered_body
+   clearance_stale_s: 0.3
++  clearance_body_half_m: 0.12
++  clearance_r_min_m: 0.2
++  # Acceleration feed-forward limits (GENERATED from nidar/guard by apply_mission_config.py)
++  max_accel_ff_xy: 1.0
++  max_accel_ff_z: 0.5
+--- a/catkin_ws/src/nidar_config/scripts/apply_mission_config.py
++++ b/catkin_ws/src/nidar_config/scripts/apply_mission_config.py
+@@ -882,6 +882,10 @@
+     e.sub(r'^\s*clearance_gain:\s*([0-9.]+)', cl['gain'], 'clearance_gain')
+     e.sub(r'^\s*clearance_cloud_topic:\s*(\S+)', cl['cloud_topic'], 'clearance_cloud_topic')
+     e.sub(r'^\s*clearance_stale_s:\s*([0-9.]+)', cl['stale_s'], 'clearance_stale_s')
++    e.sub(r'^\s*clearance_body_half_m:\s*([0-9.]+)', cl['body_half_m'], 'clearance_body_half_m')
++    e.sub(r'^\s*clearance_r_min_m:\s*([0-9.]+)', cl['r_min_m'], 'clearance_r_min_m')
++    e.sub(r'^\s*max_accel_ff_xy:\s*([0-9.]+)', cl['max_accel_ff_xy'], 'max_accel_ff_xy')
++    e.sub(r'^\s*max_accel_ff_z:\s*([0-9.]+)', cl['max_accel_ff_z'], 'max_accel_ff_z')
+     total += e.flush(args.check)
+ 
+     # --- Gazebo world -------------------------------------------------------

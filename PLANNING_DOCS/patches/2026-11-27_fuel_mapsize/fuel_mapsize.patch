@@ -1,0 +1,77 @@
+--- a/catkin_ws/src/nidar_config/scripts/apply_mission_config.py	2026-11-27 17:54:08.764280202 +0000
++++ b/catkin_ws/src/nidar_config/scripts/apply_mission_config.py	2026-11-27 17:54:08.788280655 +0000
+@@ -59,6 +59,19 @@
+                                    'nidar_sim_mid360.yaml')
+ MID360_URDF = os.path.join(REPO, 'catkin_ws', 'src', 'nidar_slam', 'config', 'x500_mid360.urdf')
+ 
++
++def fuel_map_size(bmin_x, bmax_x, bmin_y, bmax_y, base_x=36.0, base_y=16.0, margin=0.5):
++    """FUEL's SDFMap is CENTRED on the camera_init origin (sdf_map.cpp: origin = -size/2), i.e.
++    on the launch pad. The map must therefore reach max(|box|) + margin on both sides of the pad
++    along each axis, or scans outside it are dropped ("pose outside map") and that part of the
++    arena can never be explored. 27 Nov: the maze15 pad moved to the SW corner put the box at
++    camera_init y -14.0..0.1 while the fixed 16 m map only reached -8, so the east ~6 m of the
++    maze was unmappable (coverage stuck at 68-79 %%). Never shrinks below the old 36 x 16."""
++    import math as _m
++    need_x = 2.0 * max(abs(bmin_x), abs(bmax_x)) + 2.0 * margin
++    need_y = 2.0 * max(abs(bmin_y), abs(bmax_y)) + 2.0 * margin
++    return float(max(base_x, _m.ceil(need_x))), float(max(base_y, _m.ceil(need_y)))
++
+ def mid360_mount(m3):
+     """Pose of the Mid-360 housing on base_link: pitch about y (+ = nose down, 0 = upright, axis
+     vertical) as a 3x3 rotation housing -> base_link, and the lowest elevation (deg, base_link) its
+@@ -751,6 +764,10 @@
+     e.sub(r'name="box_max_x"\s+value="(-?[0-9.]+)"', round(ex['y_max'] - m - off, 3), 'box_max_x (camera_init)')
+     e.sub(r'name="box_min_y"\s+value="(-?[0-9.]+)"', round(off_x - (ex['x_max'] - m), 3), 'box_min_y (camera_init)')
+     e.sub(r'name="box_max_y"\s+value="(-?[0-9.]+)"', round(off_x - (ex['x_min'] + m), 3), 'box_max_y (camera_init)')
++    msx, msy = fuel_map_size(ex['y_min'] + m - off, ex['y_max'] - m - off,
++                             off_x - (ex['x_max'] - m), off_x - (ex['x_min'] + m))
++    e.sub(r'name="map_size_x"\s+default="([0-9.]+)"', msx, 'map_size_x (centred on the pad)')
++    e.sub(r'name="map_size_y"\s+default="([0-9.]+)"', msy, 'map_size_y (centred on the pad)')
+     e.sub(r'name="box_min_z"\s+value="([0-9.]+)"', round(slab_c - zhalf, 3), 'box_min_z (camera_init)')
+     e.sub(r'name="box_max_z"\s+value="([0-9.]+)"', round(slab_c + zhalf, 3), 'box_max_z (camera_init)')
+     e.sub(r'name="traj_server/z_cruise"\s+value="([0-9.]+)"', round(cruise_ci, 3), 'traj_server/z_cruise')
+@@ -1147,6 +1164,10 @@
+           round(off_x - (ex['x_max'] - m), 3), 'box_min_y (camera_init)')
+     e.sub(r'name="box_max_y"\s+value="(-?[0-9.]+)"',
+           round(off_x - (ex['x_min'] + m), 3), 'box_max_y (camera_init)')
++    msx, msy = fuel_map_size(ey['y_min'] + m - off, ey['y_max'] - m - off,
++                             off_x - (ex['x_max'] - m), off_x - (ex['x_min'] + m))
++    e.sub(r'name="map_size_x"\s+default="([0-9.]+)"', msx, 'map_size_x (centred on the pad)')
++    e.sub(r'name="map_size_y"\s+default="([0-9.]+)"', msy, 'map_size_y (centred on the pad)')
+     # Every FUEL altitude lives in camera_init, whose origin is base_link at FAST-LIO init,
+     # i.e. the spawn height. Derive them all from one world-frame number rather than letting
+     # five camera_init literals go stale the next time the airframe changes.
+--- a/catkin_ws/src/nidar_bringup/launch/nidar_fuel_upstream_airmouse_mid360.launch	2026-11-27 17:54:08.773280372 +0000
++++ b/catkin_ws/src/nidar_bringup/launch/nidar_fuel_upstream_airmouse_mid360.launch	2026-11-27 17:54:14.675391662 +0000
+@@ -8,7 +8,7 @@
+        49 B each (~9.8 GB); 36 x 16 x 4 m is 18.4 M (~0.9 GB) and still holds the box with the
+        0.5 m apply_hardware_config.py asks for (x to 16.55, y to +/-7.05). -->
+   <arg name="map_size_x" default="36.0"/>
+-  <arg name="map_size_y" default="16.0"/>
++  <arg name="map_size_y" default="30.0"/>
+   <!-- 2026-10-29: 4.0 -> 2.0 with sdf_map/ground_height 0.3 (algorithm.xml): z 0.3..2.3. -->
+   <arg name="map_size_z" default="2.0"/>
+ 
+--- a/catkin_ws/src/nidar_bringup/launch/nidar_fuel_upstream.launch	2026-11-27 17:54:08.767280259 +0000
++++ b/catkin_ws/src/nidar_bringup/launch/nidar_fuel_upstream.launch	2026-11-27 17:54:14.664391455 +0000
+@@ -7,7 +7,7 @@
+        49 B each (~9.8 GB); 36 x 16 x 4 m is 18.4 M (~0.9 GB) and still holds the box with the
+        0.5 m apply_hardware_config.py asks for (x to 16.55, y to +/-7.05). -->
+   <arg name="map_size_x" default="36.0"/>
+-  <arg name="map_size_y" default="16.0"/>
++  <arg name="map_size_y" default="30.0"/>
+   <!-- 2026-10-29: 4.0 -> 2.0 with sdf_map/ground_height 0.3 (algorithm.xml): z 0.3..2.3. -->
+   <arg name="map_size_z" default="2.0"/>
+ 
+--- a/catkin_ws/src/nidar_bringup/launch/nidar_fuel_upstream_f450_mid360.launch	2026-11-27 17:54:08.770280315 +0000
++++ b/catkin_ws/src/nidar_bringup/launch/nidar_fuel_upstream_f450_mid360.launch	2026-11-27 17:54:14.680391756 +0000
+@@ -8,7 +8,7 @@
+        49 B each (~9.8 GB); 36 x 16 x 4 m is 18.4 M (~0.9 GB) and still holds the box with the
+        0.5 m apply_hardware_config.py asks for (x to 16.55, y to +/-7.05). -->
+   <arg name="map_size_x" default="36.0"/>
+-  <arg name="map_size_y" default="16.0"/>
++  <arg name="map_size_y" default="30.0"/>
+   <!-- 2026-10-29: 4.0 -> 2.0 with sdf_map/ground_height 0.3 (algorithm.xml): z 0.3..2.3. -->
+   <arg name="map_size_z" default="2.0"/>
+ 

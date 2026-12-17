@@ -1,0 +1,377 @@
+--- a/catkin_ws/src/nidar_mission_bt/scripts/mission_bt_node.py
++++ b/catkin_ws/src/nidar_mission_bt/scripts/mission_bt_node.py
+@@ -219,6 +219,7 @@
+ 
+ 
+ class MissionBTNode(object):
++    HEARTBEAT_PERIOD_S = 0.2            # /mission/bt_heartbeat, 5 Hz (active mode)
+     TICK_WINDOW = 20000                 # tick-time samples kept for the p95 (~33 min at 10 Hz)
+ 
+     def __init__(self):
+@@ -283,6 +284,10 @@
+             self.pub_vision_cut = rospy.Publisher('/mission/vision_cut', Bool, queue_size=1,
+                                                   latch=True)
+             self.pub_landing = rospy.Publisher('/mission/landing', Bool, queue_size=1, latch=True)
++            # Liveness for flight_envelope_guard (fault test M): it stops and lands the vehicle
++            # when this stops while airborne. Published from tick() so a hung tick stops it too.
++            # Active mode only: in shadow the EDM flies and this node's death must not land it.
++            self.pub_heartbeat = rospy.Publisher('/mission/bt_heartbeat', Bool, queue_size=1)
+             # Height band tripped: relay_odometry switches PX4's height to the rangefinder.
+             self.pub_height_fault = rospy.Publisher('/localization/height_fault', Bool, queue_size=1,
+                                                     latch=True)
+@@ -290,6 +295,7 @@
+         else:
+             S('/edm/mission_state', String, self.edm_cb, queue_size=5)
+ 
++        self.last_heartbeat = -1e9
+         self.pub_phase = rospy.Publisher('/mission/bt_phase', String, queue_size=1, latch=True)
+         self.pub_status = rospy.Publisher('/mission/bt_status', String, queue_size=1)
+ 
+@@ -461,6 +467,9 @@
+ 
+         if self.active:
+             self.ctx.out.service()
++            if self.c.now - self.last_heartbeat >= self.HEARTBEAT_PERIOD_S:
++                self.last_heartbeat = self.c.now
++                self.pub_heartbeat.publish(Bool(data=True))
+         if self.last_report is None:
+             self.last_report = self.c.now
+         elif self.c.now - self.last_report >= 30.0:
+--- a/catkin_ws/src/nidar_safety/scripts/flight_envelope_guard.py
++++ b/catkin_ws/src/nidar_safety/scripts/flight_envelope_guard.py
+@@ -275,6 +275,22 @@
+         self.last_cmd_rx_time = rospy.Time(0)   # last command from the lease owner (any verdict)
+         self.offboard_since = rospy.Time(0)
+ 
++        # Mission-node watchdog (fault test M, 2026-11-12). The mission tree (active mode) publishes
++        # /mission/bt_heartbeat at 5 Hz. FUEL keeps streaming commands when the tree is killed, so
++        # command-loss never fires and the vehicle flew on for minutes. Armed only after the first
++        # heartbeat (setups without the tree are unaffected). When it then goes silent for
++        # mission_heartbeat_timeout_s while airborne in OFFBOARD: latch MISSION_LOST, drop planner
++        # commands, hold the pose for mission_lost_hold_s, then stop streaming so PX4's
++        # offboard-loss failsafe lands (same path as the command-loss watchdog). Never un-latches
++        # until disarm: a restarted tree must not take over mid-air. <= 0 disables.
++        self.mission_hb_timeout = rospy.get_param(param_ns + 'mission_heartbeat_timeout_s', 1.0)
++        self.mission_lost_hold_s = rospy.get_param(param_ns + 'mission_lost_hold_s', 1.5)
++        self.mission_lost_min_alt_m = 0.5        # airborne: camera_init z (above spawn) over this
++        self.last_mission_hb = rospy.Time(0)
++        self.mission_lost = False
++        self.mission_lost_since = rospy.Time(0)
++        self.mission_lost_hold = None            # (x, y, z, yaw) camera_init, captured at the trip
++
+         # An accepted command is published by fuel_cb with velocity feed-forward; timer_cb skips
+         # its position-only re-send while the last one is younger than this (P1).
+         self.ff_fresh_s = rospy.get_param(param_ns + 'ff_fresh_s', 0.15)
+@@ -310,6 +326,8 @@
+         self.sub_fuel = rospy.Subscriber('/planning/pos_cmd', PositionCommand, self.fuel_cb, queue_size=10)
+         self.sub_owner = rospy.Subscriber('/mission/cmd_owner', String, self.owner_cb, queue_size=1)
+         self.sub_landing = rospy.Subscriber('/mission/landing', Bool, self.landing_cb, queue_size=1)
++        self.sub_heartbeat = rospy.Subscriber('/mission/bt_heartbeat', Bool, self.heartbeat_cb,
++                                              queue_size=1)
+         if self.clearance_enable:
+             self.sub_cloud = rospy.Subscriber(self.clearance_cloud_topic, PointCloud2,
+                                               self.cloud_cb, queue_size=1, buff_size=2 ** 24)
+@@ -578,10 +596,61 @@
+             self.last_cmd_rx_time = rospy.Time.now()
+         self.cmd_owner = msg.data
+ 
++    def heartbeat_cb(self, msg):
++        self.last_mission_hb = rospy.Time.now()
++
++    def _check_mission_lost(self, now):
++        """Latch MISSION_LOST when the mission heartbeat (seen before) is silent while airborne
++        in OFFBOARD. Returns self.mission_lost."""
++        if self.mission_lost:
++            return True
++        if self.mission_hb_timeout <= 0.0 or self.last_mission_hb.to_sec() == 0.0:
++            return False
++        st = self.current_state
++        if st is None or not st.armed or st.mode != 'OFFBOARD':
++            return False
++        age = (now - self.last_mission_hb).to_sec()
++        if age <= self.mission_hb_timeout:
++            return False
++        pose = self.current_pose
++        if pose is not None and pose.pose.position.z <= self.mission_lost_min_alt_m:
++            return False                      # on the ground: nothing to land
++        self.mission_lost = True
++        self.mission_lost_since = now
++        if pose is not None:
++            q = pose.pose.orientation
++            _, _, yaw = euler_from_quaternion([q.x, q.y, q.z, q.w])
++            p = pose.pose.position
++            self.mission_lost_hold = (p.x, p.y, p.z, yaw)
++        rospy.logerr(f"[FlightEnvelopeGuard] MISSION_LOST: no /mission/bt_heartbeat for {age:.2f}s "
++                     f"> {self.mission_hb_timeout:.2f}s while airborne in OFFBOARD -- planner "
++                     f"commands dropped, holding {self.mission_lost_hold_s:.1f}s then stopping "
++                     f"the stream so PX4 lands")
++        self.pub_status.publish(f"FAULT: code=MISSION_LOST | age={age:.2f}s")
++        self.diag_writer.writerow([now.to_sec(), 'FAULT', 'MISSION_LOST'] + [''] * 18)
++        self.diag_file.flush()
++        return True
++
+     def fuel_cb(self, msg):
+         xc, yc, zc = msg.position.x, msg.position.y, msg.position.z
+         pose_w = self._current_pose_world()
+ 
++        if self._check_mission_lost(rospy.Time.now()):
++            self.rejected_count += 1
++            rospy.logwarn_throttle(
++                5.0, "[FlightEnvelopeGuard] REJECT [MISSION_LOST]: mission node is dead; "
++                     "planner commands are not forwarded")
++            self.pub_status.publish("REJECT: code=MISSION_LOST")
++            self.diag_writer.writerow([
++                rospy.Time.now().to_sec(), 'REJECT', 'MISSION_LOST',
++                xc, yc, zc, msg.velocity.x, msg.velocity.y, msg.velocity.z,
++                '', '', '',
++                '', '', '', '', '', '',
++                pose_w[0] if pose_w else '', pose_w[1] if pose_w else '', pose_w[2] if pose_w else '',
++            ])
++            self.diag_file.flush()
++            return
++
+         if self.cmd_owner is not None:
+             caller = getattr(msg, '_connection_header', {}).get('callerid', '')
+             if caller != self.owner_nodes[self.cmd_owner]:
+@@ -819,15 +888,27 @@
+         before that PX4 needs the stream to accept the OFFBOARD switch (AUTO.TAKEOFF, arm,
+         OFFBOARD), and on the ground nothing must stop."""
+         st = self.current_state
+-        if st is not None and not st.armed:
++        # 2026-11-12: also require `connected`. On an FCU link drop mavros reports
++        # connected=False, armed=False; that must not clear the latches mid-air.
++        if st is not None and st.connected and not st.armed:
+             # Disarmed: forget the previous flight so the next takeoff streams from the start.
+             self.stream_stopped = False
+             self.last_valid_time = rospy.Time(0)
+             self.last_cmd_rx_time = rospy.Time(0)
+             self.landing = False    # a latched /mission/landing must not cap the next flight
++            self.mission_lost = False
++            self.mission_lost_hold = None
++            self.last_mission_hb = rospy.Time(0)   # re-arms on the next flight's first heartbeat
+             return False
+         if self.stream_stopped:
+             return True
++        if self._check_mission_lost(now):
++            if (now - self.mission_lost_since).to_sec() > self.mission_lost_hold_s:
++                rospy.logerr("[FlightEnvelopeGuard] MISSION_LOST: hold elapsed, streaming STOPPED "
++                             "so PX4 offboard-loss failsafe lands the vehicle")
++                self.stream_stopped = True
++                return True
++            return False
+         if st is None or st.mode != 'OFFBOARD' or self.last_valid_time.to_sec() == 0.0:
+             return False
+         if self.cmd_owner != 'mission':
+@@ -857,6 +938,17 @@
+         target.header.frame_id = "map"
+         target.coordinate_frame = PositionTarget.FRAME_LOCAL_NED
+ 
++        if self.mission_lost and self.mission_lost_hold is not None:
++            # Mission node dead: brake and hold the pose captured at the trip, zero velocity.
++            target.type_mask = (
++                PositionTarget.IGNORE_VX | PositionTarget.IGNORE_VY | PositionTarget.IGNORE_VZ |
++                PositionTarget.IGNORE_AFX | PositionTarget.IGNORE_AFY | PositionTarget.IGNORE_AFZ |
++                PositionTarget.IGNORE_YAW_RATE)
++            (target.position.x, target.position.y, target.position.z,
++             target.yaw) = self.mission_lost_hold
++            self.pub_target.publish(target)
++            return
++
+         has_recent_valid = (
+             self.last_valid_command is not None and
+             (now - self.last_valid_time).to_sec() < 2.0
+--- a/catkin_ws/src/nidar_safety/test/test_flight_envelope_guard.py
++++ b/catkin_ws/src/nidar_safety/test/test_flight_envelope_guard.py
+@@ -126,6 +126,9 @@
+         g.offboard_since = rospy.Time(0)
+         g.accepted_count = g.rejected_count = 0
+         g.ff_fresh_s = 0.15
++        g.mission_hb_timeout, g.mission_lost_hold_s, g.mission_lost_min_alt_m = 1.0, 1.5, 0.5
++        g.last_mission_hb = rospy.Time(0)
++        g.mission_lost, g.mission_lost_since, g.mission_lost_hold = False, rospy.Time(0), None
+         g.clearance_enable = False
+         g.clearance_hard_m, g.clearance_slow_m, g.clearance_gain = 0.32, 0.60, 1.2
+         g.clearance_stale_s = 0.3
+@@ -167,9 +170,9 @@
+         m._connection_header = {'callerid': '/mission_bt'}
+         return m
+ 
+-    def state(self, armed=True, mode='OFFBOARD'):
++    def state(self, armed=True, mode='OFFBOARD', connected=True):
+         st = State()
+-        st.armed, st.mode = armed, mode
++        st.armed, st.mode, st.connected = armed, mode, connected
+         self.g.state_cb(st)
+ 
+     def tick(self):
+@@ -247,6 +250,132 @@
+         self.tick()
+         self.assertEqual(len(self.sent), 1)                    # nothing more published
+ 
++    # -- mission node watchdog (fault test M) ----------------------------------------------
++    def fly(self, hb=True):
++        """Airborne in OFFBOARD at 1.5 m with a command accepted and (optionally) a heartbeat."""
++        g = self.g
++        self.state()
++        self.world_pose(0.0, 0.0, 1.5)
++        g.fuel_cb(self.cmd(0.0, 0.0, 1.5))
++        if hb:
++            g.heartbeat_cb(None)
++
++    def test_mission_never_seen_never_trips(self):
++        g = self.g
++        self.fly(hb=False)
++        self.t += 30.0
++        g.last_vision_time = g.last_range_time = rospy.Time.from_sec(self.t)
++        g.fuel_cb(self.cmd(0.0, 0.0, 1.5))
++        self.tick()
++        self.assertFalse(g.mission_lost)
++        self.assertFalse(g.stream_stopped)
++        self.assertEqual(g.accepted_count, 2)
++
++    def test_mission_heartbeat_ok_no_trip(self):
++        g = self.g
++        self.fly()
++        self.t += 0.8
++        self.tick()
++        self.assertFalse(g.mission_lost)
++
++    def test_mission_lost_airborne_drops_planner_holds_then_stops(self):
++        g = self.g
++        self.fly()
++        self.world_pose(0.0, 1.0, 1.5)
++        self.t += 1.2                                   # heartbeat silent > 1.0 s
++        g.last_vision_time = g.last_range_time = rospy.Time.from_sec(self.t)
++        n = g.accepted_count
++        g.fuel_cb(self.cmd(0.0, 3.0, 1.5))             # FUEL keeps publishing
++        self.assertTrue(g.mission_lost)
++        self.assertEqual(g.accepted_count, n)          # not forwarded
++        self.assertEqual(len(self.all_sent), n)
++        self.tick()                                     # braking hold at the trip pose
++        self.assertEqual(len(self.sent), 1)
++        h = self.sent[0]
++        self.assertAlmostEqual(h.position.x, 1.0)       # world y=1 -> camera x=1
++        self.assertAlmostEqual(h.position.z, 1.5)
++        self.assertEqual((h.velocity.x, h.velocity.y, h.velocity.z), (0.0, 0.0, 0.0))
++        self.assertTrue(h.type_mask & feg.PositionTarget.IGNORE_VX)
++        self.t += 1.0
++        self.tick()
++        self.assertEqual(len(self.sent), 2)             # still holding inside the hold window
++        self.t += 1.0                                   # 2.2 s after the trip > 1.5 s
++        g.last_vision_time = g.last_range_time = rospy.Time.from_sec(self.t)
++        self.tick()
++        self.tick()
++        self.assertEqual(len(self.sent), 2)             # stream stopped -> PX4 failsafe lands
++        self.assertTrue(g.stream_stopped)
++
++    def test_mission_lost_is_latched_when_heartbeat_returns(self):
++        g = self.g
++        self.fly()
++        self.t += 1.2
++        g.last_vision_time = g.last_range_time = rospy.Time.from_sec(self.t)
++        g.fuel_cb(self.cmd(0.0, 0.0, 1.5))
++        self.assertTrue(g.mission_lost)
++        g.heartbeat_cb(None)                            # restarted mission node
++        n = g.accepted_count
++        g.fuel_cb(self.cmd(0.0, 0.0, 1.5))
++        self.assertTrue(g.mission_lost)
++        self.assertEqual(g.accepted_count, n)
++        self.assertFalse(g._stop_streaming(rospy.Time.now()))   # still in the hold window
++        self.t += 2.0
++        self.assertTrue(g._stop_streaming(rospy.Time.now()))
++        g.heartbeat_cb(None)
++        g.fuel_cb(self.cmd(0.0, 0.0, 1.5))
++        self.assertEqual(g.accepted_count, n)           # stream_stopped never cleared
++
++    def test_fcu_link_drop_does_not_clear_latches(self):
++        """mavros reports connected=False, armed=False on a link drop; latches must hold."""
++        self.g.stream_stopped = True
++        self.g.mission_lost = True
++        self.state(armed=False, mode='OFFBOARD', connected=False)
++        self.g._stop_streaming(rospy.Time.now())
++        self.assertTrue(self.g.stream_stopped)
++        self.assertTrue(self.g.mission_lost)
++
++    def test_mission_lost_clears_on_disarm(self):
++        g = self.g
++        self.fly()
++        self.t += 1.2
++        g.fuel_cb(self.cmd(0.0, 0.0, 1.5))
++        self.assertTrue(g.mission_lost)
++        self.state(armed=False)
++        self.tick()
++        self.assertFalse(g.mission_lost)
++        self.assertEqual(g.last_mission_hb.to_sec(), 0.0)
++
++    def test_mission_lost_on_ground_does_not_trip(self):
++        g = self.g
++        self.state()
++        self.world_pose(0.0, 0.0, 0.2)
++        g.heartbeat_cb(None)
++        self.t += 5.0
++        g.last_vision_time = g.last_range_time = rospy.Time.from_sec(self.t)
++        g.fuel_cb(self.cmd(0.0, 0.0, 1.5))
++        self.tick()
++        self.assertFalse(g.mission_lost)
++
++    def test_mission_lost_not_offboard_does_not_trip(self):
++        g = self.g
++        self.state(mode='AUTO.LOITER')
++        self.world_pose(0.0, 0.0, 1.5)
++        g.heartbeat_cb(None)
++        self.t += 5.0
++        g.last_vision_time = g.last_range_time = rospy.Time.from_sec(self.t)
++        g.fuel_cb(self.cmd(0.0, 0.0, 1.5))
++        self.tick()
++        self.assertFalse(g.mission_lost)
++
++    def test_mission_watchdog_disabled_by_zero_timeout(self):
++        g = self.g
++        g.mission_hb_timeout = 0.0
++        self.fly()
++        self.t += 30.0
++        g.last_vision_time = g.last_range_time = rospy.Time.from_sec(self.t)
++        g.fuel_cb(self.cmd(0.0, 0.0, 1.5))
++        self.assertFalse(g.mission_lost)
++
+     # -- fix 2 -------------------------------------------------------------------------------
+     def test_stream_stops_after_command_loss_in_offboard(self):
+         g = self.g
+--- a/catkin_ws/src/nidar_config/config/mission_config.yaml
++++ b/catkin_ws/src/nidar_config/config/mission_config.yaml
+@@ -867,6 +867,11 @@
+     publish_rate: 20.0
+     vision_timeout: 1.0
+     range_timeout: 1.0
++    # Mission-node watchdog (fault test M, 2026-11-12): the tree publishes /mission/bt_heartbeat at
++    # 5 Hz (active mode). After the first beat, this many seconds of silence while airborne in
++    # OFFBOARD latches MISSION_LOST in the guard: planner commands dropped, pose held, stream
++    # stopped so PX4 lands. Never un-latches until disarm. <= 0 disables.
++    mission_heartbeat_timeout_s: 1.0
+     # Body-frame clearance guard (2026-11-12, wall-strike fix P2;
+     # PLANNING_DOCS/wall_strike_fix_proposal_2026-11-12.md). Uses the current FAST-LIO body-frame
+     # scan, so it needs neither FUEL's map nor localisation, and covers FUEL and mission commands
+--- a/catkin_ws/src/nidar_config/config/flight_envelope_guard.yaml
++++ b/catkin_ws/src/nidar_config/config/flight_envelope_guard.yaml
+@@ -61,6 +61,10 @@
+   # Range-staleness watchdog (mirrors vision_timeout above) -- required now that TFmini is PX4's
+   # sole height reference (EKF2_HGT_REF=2, no automatic Vision fallback inside PX4 for height).
+   range_timeout: 1.0
++  # Mission-node watchdog (fault test M): after the first /mission/bt_heartbeat, silence for this
++  # long while airborne in OFFBOARD latches MISSION_LOST (hold, then stop streaming so PX4 lands).
++  # <= 0 disables. GENERATED from nidar/guard/mission_heartbeat_timeout_s by apply_mission_config.py.
++  mission_heartbeat_timeout_s: 1.0
+   # Body-frame clearance guard (wall-strike fix P2, 2026-11-12): setpoints stay >= hard_m from any
+   # return of the current FAST-LIO body-frame scan, velocity toward a wall is capped at
+   # gain * (d - hard_m) below slow_m, a scan older than stale_s disables the check.
+--- a/catkin_ws/src/nidar_config/scripts/apply_mission_config.py
++++ b/catkin_ws/src/nidar_config/scripts/apply_mission_config.py
+@@ -872,6 +872,8 @@
+     # rad/s. Kept in lockstep with nidar/flight so the guard cannot slew faster than the rate
+     # the rest of the stack (and FAST-LIO) is sized for.
+     e.sub(r'max_yaw_rate:\s*([0-9.]+)', flight['max_yaw_rate'], 'max_yaw_rate')
++    e.sub(r'^\s*mission_heartbeat_timeout_s:\s*([0-9.]+)', guard['mission_heartbeat_timeout_s'],
++          'mission_heartbeat_timeout_s')
+     # Body-frame clearance guard (nidar.guard.clearance).
+     cl = guard['clearance']
+     e.sub(r'^\s*clearance_enable:\s*(\S+)', str(bool(cl['enable'])).lower(), 'clearance_enable')

@@ -1,0 +1,90 @@
+diff --git a/catkin_ws/src/nidar_config/config/mission_config.yaml b/catkin_ws/src/nidar_config/config/mission_config.yaml
+index 2a422747..82a16edb 100644
+--- a/catkin_ws/src/nidar_config/config/mission_config.yaml
++++ b/catkin_ws/src/nidar_config/config/mission_config.yaml
+@@ -901,6 +901,55 @@ nidar:
+       release_m: 0.05           # push/clamp releases only above hard_m + release_m (hysteresis)
+       yaw_rate_max: 0.5         # rad/s commanded yaw rate cap while d_min < yaw_cap_m
+       yaw_cap_m: 0.55           # the yaw-rate cap acts only when the nearest return is closer than this
++      # 2026-11-17 smooth B (PLANNING_DOCS/jerky_motion_diagnosis_2026-11-17.md causes 2-3; notes and
++      # rollback: PLANNING_DOCS/patches/2026-11-17_smooth/B_notes.md). hard_m / slow_m / push unchanged.
++      # Each "off" value restores the 12 Nov behaviour of that item.
++      brake_v_dead: 0.15        # m/s dead band on the measured speed toward a wall (was 0.05) ...
++      brake_dead_s_m: 0.15      # ... shrinking to 0 over the last 0.15 m before hard_m, where the brake = exact stopping decel
++      brake_a_on: 0.6           # m/s^2 stopping decel v^2/2(d-hard-v*t_lag) at which the brake ramps in
++      brake_a_full: 1.2         # m/s^2 from here the brake equals the stopping decel; 0 = old v^2/2(d-hard) law
++      brake_t_lag_s: 0.10       # s latency allowance (filter + PX4) in the stopping distance
++      brake_tau_s: 0.08         # s low-pass on the brake; 0 = off
++      brake_jerk_on: 5.0        # m/s^3 brake onset rate; 0 = off
++      brake_jerk_off: 3.0       # m/s^3 brake release rate; 0 = off
++      brake_urgent_ttc_s: 0.35  # s: hard_m reached sooner than this (or inside it) = no filtering
++      brake_ahead_cos0: 0.17    # wall direction weight: 0 at >= 80 deg from the motion ...
++      brake_ahead_cos1: 0.5     # ... 1 at <= 60 deg (cos1 <= cos0 = off); never below urgent_ttc_s
++      accel_ramp: true          # toward-wall accel FF fades (d-hard)/(slow-hard) instead of a cut at slow_m
++      cap_rise_mps: 0.5         # velocity cap: filtered wall distance rises at most this fast; 0 = no filter
++      cap_alpha_up: 0.3         # fraction of a distance increase taken per scan (a decrease: at once)
++      cap_hyst_m: 0.05          # an engaged wall stays in the cap until slow_m + this
++      pos_lead_s: 0.1           # toward-wall position offset while the cap binds = capped speed * this
++      pos_blend_tau_s: 0.25     # s blend of the sent position (no PUSH/CLAMP jumps); 0 = off
++      ff_vel_rate: 1.5          # m/s^2 max change of the velocity FF, except toward safety; 0 = off
++      ff_jerk: 3.0              # m/s^3 max change of the accel FF, except toward safety; 0 = off
++      # 2026-11-18 rear: rear blind spot. The Mid-360 is pitched 20 deg nose-down, so behind the
++      # vehicle its lowest ray is ~+13 deg and a wall 0.45-0.85 m behind leaves NO point in the
++      # z band above (run 20261117_184516: strike flying backwards, guard read 0.72-0.79 m).
++      # Rollback notes: PLANNING_DOCS/patches/2026-11-18_rear/rear_notes.md. Neutral values
++      # (17 Nov behaviour): rear_z_max_m 0.15, rear_mem_s 0, rear_cap_mps 0.
++      rear_cone_deg: 110.0      # |bearing| from the nose at which "rear" starts (band top + memory)
++      rear_z_max_m: 0.30        # band top in the rear cone (vertical walls: upper part => wall below)
++      rear_mem_s: 20.0          # s world-frame (LIO) memory of in-band points, used only in rear bins
++      rear_mem_voxel_m: 0.05    # m memory cell (one measured point kept per cell)
++      rear_mem_radius_m: 2.0    # m memory kept around the vehicle
++      rear_mem_max: 4000        # cells kept at most (newest)
++      rear_mem_clear_m: 0.10    # m a live return must lie beyond a cell to clear it (seen through)
++      rear_cap_mps: 0.25        # m/s backward speed cap into a sector with no in-band data; 0 = off
++      rear_cap_deg: 110.0       # command direction this far off the heading = backward
++      # 2026-11-20 WS-2: guard MECHANISM change (not margins; hard_m / slow_m unchanged).
++      # PLANNING_DOCS/autonomy_fix_plan_2026-11-20.md WS-2; notes and rollback:
++      # PLANNING_DOCS/patches/2026-11-20_autonomy/ws2_notes.md. ws2_enable: false = 18 Nov behaviour.
++      ws2_enable: true          # master flag for the items below
++      wall_fit_m: 0.25          # m: sector walls get line-fitted wall normals (no along-wall limit); 0 = off
++      cap_knee_m: 0.05          # m: speed cap starts quadratically at hard_m (C1); 0 = off
++      cap_blend_m: 0.20         # m: below slow_m the cap rises smoothly to no limit (no step at slow_m); 0 = old
++      cap_soft_mps: 0.05        # m/s: soft-min half-width of the cap (no corner on engaging); 0 = plain min
++      push_normal: true         # PUSH / CLAMP change only wall-normal components (keep FUEL's along-wall part)
++      pos_protect: true         # position smoothing never moves toward walls < slow_m or unseen bins (MAJOR-5)
++      pos_rate_mps: 1.0         # m/s: rate limit of the smoothed position offset (non-protective part); 0 = off
++      unseen_min_pts: 3         # in-band points per 30 deg bin below which the bin counts as unseen
++      brake_in_stop_s: 0.2      # s: inside hard_m the brake removes even a slow creep within ~this; 0 = off
+ 
+   # ---------------------------------------------------------------------------
+   # SURVIVOR DETECTION  (Phase 4)
+diff --git a/catkin_ws/src/nidar_config/scripts/apply_mission_config.py b/catkin_ws/src/nidar_config/scripts/apply_mission_config.py
+index 77f7d876..ad62522c 100755
+--- a/catkin_ws/src/nidar_config/scripts/apply_mission_config.py
++++ b/catkin_ws/src/nidar_config/scripts/apply_mission_config.py
+@@ -893,6 +893,25 @@ def main():
+     e.sub(r'^\s*clearance_release_m:\s*([0-9.]+)', cl['release_m'], 'clearance_release_m')
+     e.sub(r'^\s*clearance_yaw_rate_max:\s*([0-9.]+)', cl['yaw_rate_max'], 'clearance_yaw_rate_max')
+     e.sub(r'^\s*clearance_yaw_cap_m:\s*([0-9.]+)', cl['yaw_cap_m'], 'clearance_yaw_cap_m')
++    # 2026-11-17 smooth B and 2026-11-18 rear keys (all optional in mission_config.yaml;
++    # absent = left as is).
++    for key in ('brake_v_dead', 'brake_dead_s_m', 'brake_a_on', 'brake_a_full', 'brake_t_lag_s',
++                'brake_tau_s', 'brake_jerk_on', 'brake_jerk_off', 'brake_urgent_ttc_s',
++                'brake_ahead_cos0', 'brake_ahead_cos1', 'accel_ramp', 'cap_rise_mps',
++                'cap_alpha_up', 'cap_hyst_m', 'pos_lead_s', 'pos_blend_tau_s', 'ff_vel_rate',
++                'ff_jerk',
++                # 2026-11-18 rear keys (optional as well)
++                'rear_cone_deg', 'rear_z_max_m', 'rear_mem_s', 'rear_mem_voxel_m',
++                'rear_mem_radius_m', 'rear_mem_max', 'rear_mem_clear_m', 'rear_cap_mps',
++                'rear_cap_deg',
++                # 2026-11-20 WS-2 keys (optional as well)
++                'ws2_enable', 'wall_fit_m', 'cap_knee_m', 'cap_blend_m', 'cap_soft_mps',
++                'push_normal', 'pos_protect', 'pos_rate_mps', 'unseen_min_pts',
++                'brake_in_stop_s'):
++        if key not in cl:
++            continue
++        val = str(bool(cl[key])).lower() if isinstance(cl[key], bool) else cl[key]
++        e.sub(r'^\s*clearance_%s:\s*(\S+)' % key, val, 'clearance_' + key)
+     e.sub(r'^\s*max_accel_ff_xy:\s*([0-9.]+)', cl['max_accel_ff_xy'], 'max_accel_ff_xy')
+     e.sub(r'^\s*max_accel_ff_z:\s*([0-9.]+)', cl['max_accel_ff_z'], 'max_accel_ff_z')
+     total += e.flush(args.check)

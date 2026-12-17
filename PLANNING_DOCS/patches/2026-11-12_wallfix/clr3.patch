@@ -1,0 +1,314 @@
+--- a/catkin_ws/src/nidar_safety/scripts/clearance.py
++++ b/catkin_ws/src/nidar_safety/scripts/clearance.py
+@@ -13,10 +13,11 @@
+ CODE_PUSH = 'CLEARANCE_PUSH'
+ 
+ 
+-def crop_scan(xyz, body_half_m=0.12, z_band_m=0.15, r_min_m=0.20, r_max_m=2.0):
++def crop_scan(xyz, body_half_m=0.12, z_min_m=-0.30, z_max_m=0.15, r_min_m=0.20, r_max_m=2.0):
+     """(N,3) body-frame points -> (M,2) xy of the obstacles that matter for horizontal motion.
+ 
+-    Keeps |z| < z_band_m and r_min_m <= range <= r_max_m, and drops the vehicle's own body box
++    Keeps z_min_m < z < z_max_m (LiDAR body frame, z up; the band is asymmetric because the
++    rotors sit ~0.20 m below the sensor) and r_min_m <= range <= r_max_m, and drops the vehicle's own body box
+     (|x| and |y| < body_half_m: props, landing gear, mounts). Defaults: body box 0.12 m (the
+     old 0.30 left the guard blind exactly where contacts happen, 0.16-0.25 m) and r_min 0.20 m,
+     FAST-LIO's own blind radius.
+@@ -27,11 +28,22 @@
+     ok = np.isfinite(xyz).all(axis=1)
+     xyz = xyz[ok]
+     r = np.hypot(xyz[:, 0], xyz[:, 1])
+-    keep = (np.abs(xyz[:, 2]) < z_band_m) & (r >= r_min_m) & (r <= r_max_m)
++    keep = (xyz[:, 2] > z_min_m) & (xyz[:, 2] < z_max_m) & (r >= r_min_m) & (r <= r_max_m)
+     keep &= ~((np.abs(xyz[:, 0]) < body_half_m) & (np.abs(xyz[:, 1]) < body_half_m))
+     return xyz[keep, :2]
+ 
+ 
++def effective_z_min(z_min_m, height_above_pad_m, low_alt_m=0.60, floor_margin_m=0.10):
++    """Raise z_min near the floor so floor returns are never kept.
++
++    Below low_alt_m above the pad/takeoff height, z_min = max(z_min, -(height - floor_margin)).
++    height_above_pad_m None (unknown) leaves z_min unchanged.
++    """
++    if height_above_pad_m is None or height_above_pad_m >= low_alt_m:
++        return z_min_m
++    return max(z_min_m, -(height_above_pad_m - floor_margin_m))
++
++
+ def nearest_obstacle(pts, spread_m=0.05):
+     """(d_min, n_away) for the vehicle at the origin.
+ 
+--- a/catkin_ws/src/nidar_safety/scripts/flight_envelope_guard.py
++++ b/catkin_ws/src/nidar_safety/scripts/flight_envelope_guard.py
+@@ -178,6 +178,12 @@
+         # Scan crop: own-body box half-width and minimum range (FAST-LIO blind radius 0.2 m).
+         self.clearance_body_half_m = rospy.get_param(param_ns + 'clearance_body_half_m', 0.12)
+         self.clearance_r_min_m = rospy.get_param(param_ns + 'clearance_r_min_m', 0.20)
++        # Asymmetric body-z crop band (LiDAR body frame): the rotors are ~0.20 m below the sensor.
++        # Below clearance_low_alt_m above the takeoff height z_min is raised to
++        # -(height - 0.10) so floor returns are never kept.
++        self.clearance_z_min_m = rospy.get_param(param_ns + 'clearance_z_min_m', -0.30)
++        self.clearance_z_max_m = rospy.get_param(param_ns + 'clearance_z_max_m', 0.15)
++        self.clearance_low_alt_m = rospy.get_param(param_ns + 'clearance_low_alt_m', 0.60)
+         # Acceleration feed-forward magnitude limits (horizontal norm, vertical abs), m/s^2.
+         self.max_accel_ff_xy = rospy.get_param(param_ns + 'max_accel_ff_xy', 1.0)
+         self.max_accel_ff_z = rospy.get_param(param_ns + 'max_accel_ff_z', 0.5)
+@@ -187,6 +193,7 @@
+         self.clearance_near = (float('inf'), None)   # nearest_obstacle(clearance_pts), per scan
+         self.clearance_sectors = []                  # clr.sector_obstacles, per scan
+         self.clearance_scan_time = rospy.Time(0)
++        self.clearance_z_min_used = None             # effective z_min of the last crop (diag)
+         self.clearance_state = 'OK'    # OK | OFF | NO_SCAN | STALE (NO_SCAN/STALE only in flight)
+         self.clearance_event_count = 0
+         # Odometry body in base_link (FLU), metres. FUEL plans for the odometry body (FAST-LIO's
+@@ -323,6 +330,7 @@
+             'sent_xc', 'sent_yc', 'sent_zc', 'sent_vxc', 'sent_vyc', 'sent_vzc',
+             'pose_world_xw', 'pose_world_yw', 'pose_world_zw',
+             'sent_axc', 'sent_ayc', 'sent_azc',
++            'clr_dmin', 'clr_nx', 'clr_ny', 'clr_scan_age_s', 'clr_npts',
+         ])
+         rospy.loginfo(f"[FlightEnvelopeGuard] Diagnostic log: {log_path}")
+ 
+@@ -350,6 +358,24 @@
+ 
+         rospy.on_shutdown(self.diag_file.close)
+ 
++    _DIAG_BASE_COLS = 24     # columns before the clr_* ones; short REJECT rows are padded to it
++
++    def _clr_diag_fields(self):
++        """[clr_dmin, clr_nx, clr_ny, clr_scan_age_s, clr_npts]; all blank with no scan."""
++        t = getattr(self, 'clearance_scan_time', None)
++        if t is None or t.to_sec() == 0.0:
++            return [''] * 5
++        age = round((rospy.Time.now() - t).to_sec(), 3)
++        d, n = self.clearance_near
++        npts = int(self.clearance_pts.shape[0])
++        if n is None or not math.isfinite(d):
++            return ['', '', '', age, npts]
++        return [round(d, 4), round(n[0], 4), round(n[1], 4), age, npts]
++
++    def _diag_row(self, row):
++        row = list(row) + [''] * (self._DIAG_BASE_COLS - len(row))
++        self.diag_writer.writerow(row + self._clr_diag_fields())
++
+     def camera_to_world(self, xc, yc, zc):
+         """Rigid transformation from camera_init to Gazebo world frame.
+ 
+@@ -411,8 +437,15 @@
+ 
+     def cloud_cb(self, msg):
+         """Cache the cropped body-frame scan (done once per scan, not per command)."""
++        # Crop is in the LiDAR body frame (/cloud_registered_body: x fwd, y left, z up, rolls and
++        # pitches with the vehicle). Height above the takeoff point = camera_init pose z.
++        h = self.current_pose.pose.position.z if self.current_pose is not None else None
++        self.clearance_z_min_used = clr.effective_z_min(
++            self.clearance_z_min_m, h, self.clearance_low_alt_m)
+         self.clearance_pts = clr.crop_scan(cloud_to_xyz(msg),
+                                            body_half_m=self.clearance_body_half_m,
++                                           z_min_m=self.clearance_z_min_used,
++                                           z_max_m=self.clearance_z_max_m,
+                                            r_min_m=self.clearance_r_min_m)
+         self.clearance_near = clr.nearest_obstacle(self.clearance_pts)
+         self.clearance_sectors = clr.sector_obstacles(self.clearance_pts, self.clearance_slow_m)
+@@ -652,7 +685,7 @@
+                      f"commands dropped, holding {self.mission_lost_hold_s:.1f}s then stopping "
+                      f"the stream so PX4 lands")
+         self.pub_status.publish(f"FAULT: code=MISSION_LOST | age={age:.2f}s")
+-        self.diag_writer.writerow([now.to_sec(), 'FAULT', 'MISSION_LOST'] + [''] * 18)
++        self._diag_row([now.to_sec(), 'FAULT', 'MISSION_LOST'] + [''] * 18)
+         self.diag_file.flush()
+         return True
+ 
+@@ -666,7 +699,7 @@
+                 5.0, "[FlightEnvelopeGuard] REJECT [MISSION_LOST]: mission node is dead; "
+                      "planner commands are not forwarded")
+             self.pub_status.publish("REJECT: code=MISSION_LOST")
+-            self.diag_writer.writerow([
++            self._diag_row([
+                 rospy.Time.now().to_sec(), 'REJECT', 'MISSION_LOST',
+                 xc, yc, zc, msg.velocity.x, msg.velocity.y, msg.velocity.z,
+                 '', '', '',
+@@ -684,7 +717,7 @@
+                     5.0,
+                     f"[FlightEnvelopeGuard] REJECT [NOT_OWNER]: {caller} does not hold the command "
+                     f"lease ({self.cmd_owner}); {self.not_owner_count} dropped so far")
+-                self.diag_writer.writerow([
++                self._diag_row([
+                     rospy.Time.now().to_sec(), 'REJECT', 'NOT_OWNER',
+                     xc, yc, zc, msg.velocity.x, msg.velocity.y, msg.velocity.z,
+                     '', '', '',
+@@ -708,7 +741,7 @@
+                 1.0, "[FlightEnvelopeGuard] REJECT [NON_FINITE]: command has a NaN/inf value | "
+                      "holding last safe position")
+             self.pub_status.publish("REJECT: code=NON_FINITE")
+-            self.diag_writer.writerow([
++            self._diag_row([
+                 rospy.Time.now().to_sec(), 'REJECT', 'NON_FINITE',
+                 xc, yc, zc, msg.velocity.x, msg.velocity.y, msg.velocity.z,
+                 '', '', '',
+@@ -730,7 +763,7 @@
+                 f"> {self.vision_timeout:.2f}s | holding last safe position"
+             )
+             self.pub_status.publish(f"REJECT: code=VISION_STALE | age={vision_age:.2f}s")
+-            self.diag_writer.writerow([
++            self._diag_row([
+                 rospy.Time.now().to_sec(), 'REJECT', 'VISION_STALE',
+                 xc, yc, zc, msg.velocity.x, msg.velocity.y, msg.velocity.z,
+                 '', '', '',
+@@ -759,7 +792,7 @@
+                 f"> {self.range_timeout:.2f}s | holding last safe position"
+             )
+             self.pub_status.publish(f"REJECT: code=RANGE_STALE | age={range_age:.2f}s")
+-            self.diag_writer.writerow([
++            self._diag_row([
+                 rospy.Time.now().to_sec(), 'REJECT', 'RANGE_STALE',
+                 xc, yc, zc, msg.velocity.x, msg.velocity.y, msg.velocity.z,
+                 '', '', '',
+@@ -907,7 +940,7 @@
+             )
+             self.pub_status.publish(f"ACCEPT: code={code} | camera=({px_c:.2f},{py_c:.2f},{pz_c:.2f}) world=({xw_clamped:.2f},{yw_clamped:.2f},{zw_clamped:.2f})")
+ 
+-            self.diag_writer.writerow([
++            self._diag_row([
+                 rospy.Time.now().to_sec(), 'ACCEPT', code,
+                 xc, yc, zc, msg.velocity.x, msg.velocity.y, msg.velocity.z,
+                 xw, yw, zw,
+@@ -924,7 +957,7 @@
+             )
+             self.pub_status.publish(f"REJECT: code={code} | reason={reason}")
+ 
+-            self.diag_writer.writerow([
++            self._diag_row([
+                 rospy.Time.now().to_sec(), 'REJECT', code,
+                 xc, yc, zc, msg.velocity.x, msg.velocity.y, msg.velocity.z,
+                 xw, yw, zw,
+--- a/catkin_ws/src/nidar_safety/test/test_clearance.py
++++ b/catkin_ws/src/nidar_safety/test/test_clearance.py
+@@ -25,7 +25,7 @@
+         xyz = np.array([
+             [0.80, 0.0, 0.00],      # wall return: kept
+             [0.80, 0.0, 0.40],      # above the z band
+-            [0.80, 0.0, -0.40],     # floor
++            [0.80, 0.0, -0.40],     # below the -0.30 band (floor)
+             [0.15, 0.10, 0.0],      # r 0.18 < r_min 0.20: dropped
+             [0.05, 0.05, 0.0],      # inside the body box (and < r_min)
+             [2.50, 0.0, 0.0],       # beyond 2 m
+@@ -48,6 +48,20 @@
+     def test_empty(self):
+         self.assertEqual(clr.crop_scan(np.zeros((0, 3))).shape, (0, 2))
+ 
++    def test_asymmetric_band_sees_rotor_height(self):
++        xyz = np.array([[0.8, 0.0, -0.25], [0.8, 0.0, -0.35], [0.8, 0.0, 0.10], [0.8, 0.0, 0.20]])
++        out = clr.crop_scan(xyz)
++        self.assertEqual(out.shape, (2, 2))                 # -0.25 and +0.10 kept
++        self.assertEqual(clr.crop_scan(xyz, z_min_m=-0.1).shape, (1, 2))   # only +0.10
++
++    def test_effective_z_min_low_altitude(self):
++        self.assertEqual(clr.effective_z_min(-0.30, 1.5), -0.30)
++        self.assertEqual(clr.effective_z_min(-0.30, 0.60), -0.30)
++        self.assertEqual(clr.effective_z_min(-0.30, None), -0.30)
++        self.assertAlmostEqual(clr.effective_z_min(-0.30, 0.30), -0.20)
++        self.assertAlmostEqual(clr.effective_z_min(-0.30, 0.0), 0.10)
++        self.assertAlmostEqual(clr.effective_z_min(-0.30, 0.50), -0.30)   # -(0.40) < -0.30
++
+ 
+ class NearestObstacleTest(unittest.TestCase):
+     def test_wall_normal_points_away(self):
+--- a/catkin_ws/src/nidar_safety/test/test_flight_envelope_guard.py
++++ b/catkin_ws/src/nidar_safety/test/test_flight_envelope_guard.py
+@@ -138,6 +138,8 @@
+         g.clearance_event_count = 0
+         g.clearance_near = (float('inf'), None)
+         g.clearance_sectors = []
++        g.clearance_z_min_m, g.clearance_z_max_m, g.clearance_low_alt_m = -0.30, 0.15, 0.60
++        g.clearance_z_min_used = None
+         g.max_accel_ff_xy, g.max_accel_ff_z = 1.0, 0.5
+         g.clearance_state = 'OK'
+         g.clearance_cloud_topic = '/cloud_registered_body'
+@@ -691,6 +693,50 @@
+         g.cloud_cb(m)
+         self.assertAlmostEqual(g.clearance_scan_time.to_sec(), self.t)
+ 
++    def _cloud(self, pts):
++        m = PointCloud2()
++        m.header.stamp = rospy.Time.from_sec(self.t)
++        pts = np.array(pts, dtype=np.float32)
++        m.height, m.width, m.point_step = 1, len(pts), 12
++        m.row_step = 12 * len(pts)
++        m.fields = [PointField(name=n, offset=4 * i, datatype=PointField.FLOAT32, count=1)
++                    for i, n in enumerate('xyz')]
++        m.data = pts.tobytes()
++        return m
++
++    def test_z_band_keeps_rotor_height_at_cruise_drops_it_near_floor(self):
++        g = self.g
++        m = self._cloud([[0.8, 0.0, -0.25]])               # 0.25 m below the LiDAR
++        self.world_pose(0.0, 0.0, 1.5)
++        g.cloud_cb(m)
++        self.assertEqual(g.clearance_pts.shape[0], 1)
++        self.world_pose(0.0, 0.0, 0.30)                    # z_min -> -0.20: floor returns out
++        g.cloud_cb(m)
++        self.assertEqual(g.clearance_pts.shape[0], 0)
++        self.assertAlmostEqual(g.clearance_z_min_used, -0.20)
++
++    def test_diag_rows_carry_clearance_fields(self):
++        g = self.g
++        rows = []
++        g.diag_writer = SimpleNamespace(writerow=rows.append)
++        self.world_pose(0.0, 0.0, 1.5)
++        g.fuel_cb(self.cmd(0.0, 0.3, 1.5))                 # no scan yet: blank clr_* columns
++        self.assertEqual(rows[-1][24:], [''] * 5)
++        self.scan_wall_ahead(0.80)
++        g.clearance_scan_time = rospy.Time.from_sec(self.t - 0.1)
++        g.fuel_cb(self.cmd(0.0, 0.3, 1.5))
++        row = rows[-1]
++        self.assertEqual(len(row), 29)
++        self.assertAlmostEqual(row[24], 0.80, places=3)
++        self.assertAlmostEqual(row[25], -1.0, places=3)    # away from the wall: body -x
++        self.assertAlmostEqual(row[26], 0.0, places=3)
++        self.assertAlmostEqual(row[27], 0.1, places=3)
++        self.assertEqual(row[28], 81)
++        g._diag_row([1.0, 'REJECT', 'X'])                  # short rows are padded, clr at the end
++        self.assertEqual(len(rows[-1]), 29)
++        self.assertEqual(rows[-1][3:24], [''] * 21)
++        self.assertEqual(rows[-1][28], 81)
++
+     def test_accel_passed_through_with_consistent_type_mask(self):
+         g = self.g
+         self.world_pose(0.0, 0.0, 1.5)
+--- a/catkin_ws/src/nidar_config/config/flight_envelope_guard.yaml
++++ b/catkin_ws/src/nidar_config/config/flight_envelope_guard.yaml
+@@ -77,6 +77,9 @@
+   clearance_stale_s: 0.3
+   clearance_body_half_m: 0.12
+   clearance_r_min_m: 0.2
++  clearance_z_min_m: -0.3
++  clearance_z_max_m: 0.15
++  clearance_low_alt_m: 0.6
+   # Acceleration feed-forward limits (GENERATED from nidar/guard by apply_mission_config.py)
+   max_accel_ff_xy: 1.0
+   max_accel_ff_z: 0.5
+--- a/catkin_ws/src/nidar_config/config/mission_config.yaml
++++ b/catkin_ws/src/nidar_config/config/mission_config.yaml
+@@ -889,6 +889,9 @@
+       stale_s: 0.3
+       body_half_m: 0.12     # own-body box cropped from the scan (was 0.30: blind at 0.16-0.25 m)
+       r_min_m: 0.20         # FAST-LIO blind radius
++      z_min_m: -0.30        # crop band in LiDAR body z: rotors sit ~0.20 m below the sensor
++      z_max_m: 0.15
++      low_alt_m: 0.60       # below this height above the pad z_min is raised to -(h - 0.10): no floor
+       max_accel_ff_xy: 1.0  # m/s^2 cap on the horizontal acceleration feed-forward norm
+       max_accel_ff_z: 0.5   # m/s^2 cap on |vertical acceleration feed-forward|
+ 
+--- a/catkin_ws/src/nidar_config/scripts/apply_mission_config.py
++++ b/catkin_ws/src/nidar_config/scripts/apply_mission_config.py
+@@ -884,6 +884,9 @@
+     e.sub(r'^\s*clearance_stale_s:\s*([0-9.]+)', cl['stale_s'], 'clearance_stale_s')
+     e.sub(r'^\s*clearance_body_half_m:\s*([0-9.]+)', cl['body_half_m'], 'clearance_body_half_m')
+     e.sub(r'^\s*clearance_r_min_m:\s*([0-9.]+)', cl['r_min_m'], 'clearance_r_min_m')
++    e.sub(r'^\s*clearance_z_min_m:\s*(-?[0-9.]+)', cl['z_min_m'], 'clearance_z_min_m')
++    e.sub(r'^\s*clearance_z_max_m:\s*(-?[0-9.]+)', cl['z_max_m'], 'clearance_z_max_m')
++    e.sub(r'^\s*clearance_low_alt_m:\s*([0-9.]+)', cl['low_alt_m'], 'clearance_low_alt_m')
+     e.sub(r'^\s*max_accel_ff_xy:\s*([0-9.]+)', cl['max_accel_ff_xy'], 'max_accel_ff_xy')
+     e.sub(r'^\s*max_accel_ff_z:\s*([0-9.]+)', cl['max_accel_ff_z'], 'max_accel_ff_z')
+     total += e.flush(args.check)

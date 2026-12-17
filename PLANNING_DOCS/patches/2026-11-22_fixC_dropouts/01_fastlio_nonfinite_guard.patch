@@ -1,0 +1,97 @@
+--- a/catkin_ws/src/FAST_LIO/src/laserMapping.cpp
++++ b/catkin_ws/src/FAST_LIO/src/laserMapping.cpp
+@@ -149,6 +149,24 @@
+ MeasureGroup Measures;
+ esekfom::esekf<state_ikfom, 12, input_ikfom> kf;
+ state_ikfom state_point;
++
++// 2026-11-22 non-finite state guard (nidar_analysis/dropouts_2026-11-22/NOTES.md). In runs
++// 20261122_121913 (t=170.808) and 20261120_153024 (t=873.964) one update left x, y, attitude and
++// velocity NaN; /Fast_LIO/odometry published that NaN once (z survived only because it is
++// replaced by the rangefinder pin), then every later scan was undistorted with the NaN state and
++// voxel-filtered to nothing ("No point, skip this scan!" to the end of the run). Nothing ever
++// recovered it. The guard keeps the last finite posterior, refuses a non-finite one, and logs
++// what went into the update so the trigger can be identified next time.
++typedef esekfom::esekf<state_ikfom, 12, input_ikfom>::cov KfCov;
++state_ikfom g_last_good_x;
++KfCov       g_last_good_P;
++bool        g_have_last_good = false;
++int         g_nonfinite_count = 0;
++inline bool state_finite(const state_ikfom &x)
++{
++    return x.pos.allFinite() && x.vel.allFinite() && x.rot.coeffs().allFinite() &&
++           x.bg.allFinite() && x.ba.allFinite();
++}
+ vect3 pos_lid;
+ 
+ nav_msgs::Path path;
+@@ -1637,7 +1655,10 @@
+ 
+             if (feats_undistort->empty() || (feats_undistort == NULL))
+             {
+-                ROS_WARN("No point, skip this scan!\n");
++                // Distinct text from the voxel-filter site below: the two used to be identical,
++                // so a log could not say whether the scan arrived empty or was filtered empty.
++                ROS_WARN("No point, skip this scan! (undistorted scan empty; raw %zu points)\n",
++                         Measures.lidar ? Measures.lidar->points.size() : (size_t)0);
+                 continue;
+             }
+ 
+@@ -1678,7 +1699,18 @@
+             /*** ICP and iterated Kalman filter update ***/
+             if (feats_down_size < 5)
+             {
+-                ROS_WARN("No point, skip this scan!\n");
++                ROS_WARN("No point, skip this scan! (%d after the voxel filter, %zu before; state %s)\n",
++                         feats_down_size, feats_undistort->points.size(),
++                         state_finite(state_point) ? "finite" : "NON-FINITE");
++                if (!state_finite(state_point) && g_have_last_good)
++                {
++                    // A NaN state voxel-filters every scan to nothing; without this the skip
++                    // above repeats for the rest of the flight (the 22 Nov / 20 Nov signature).
++                    kf.change_x(g_last_good_x);
++                    kf.change_P(g_last_good_P);
++                    state_point = kf.get_x();
++                    ROS_ERROR("[FAST-LIO] state was non-finite before the update; restored the last good one");
++                }
+                 continue;
+             }
+             
+@@ -1711,8 +1743,37 @@
+             g_zrow_now = g_zrow_en && g_range_valid &&
+                          (ros::Time::now().toSec() - g_last_range_time) < g_range_timeout;
+             const V3D pos_prior = state_point.pos;
++            const state_ikfom x_pre_update = kf.get_x();   // after IMU propagation
++            const KfCov       P_pre_update = kf.get_P();
+             kf.update_iterated_dyn_share_modified(LASER_POINT_COV, solve_H_time);
+             state_point = kf.get_x();
++            if (!state_finite(state_point) || !kf.get_P().allFinite())
++            {
++                g_nonfinite_count++;
++                const bool pre_ok = state_finite(x_pre_update) && P_pre_update.allFinite();
++                ROS_ERROR("[FAST-LIO] NON-FINITE state after the update (scan %.3f, #%d): "
++                          "pre-update %s, n_down=%d n_eff=%d flow_rows=%d dirs=%d flow_v=(%.3f,%.3f) "
++                          "sigma_d=%.4g flow_dt=%.3f z_row=%d range_z=%.3f; restoring the %s state, "
++                          "scan neither published nor mapped",
++                          lidar_end_time, g_nonfinite_count, pre_ok ? "finite" : "ALREADY NON-FINITE (IMU propagation)",
++                          feats_down_size, effct_feat_num, (int)g_flow_rows, g_flow_dirs_last,
++                          g_flow_vx, g_flow_vy, g_flow_sigma_d, g_flow_dt, (int)g_zrow_now,
++                          g_pinned_height_camera_init, pre_ok ? "pre-update" : "last good");
++                if (pre_ok)
++                {
++                    state_ikfom x = x_pre_update; KfCov P = P_pre_update;
++                    kf.change_x(x); kf.change_P(P);
++                }
++                else if (g_have_last_good)
++                {
++                    kf.change_x(g_last_good_x); kf.change_P(g_last_good_P);
++                }
++                state_point = kf.get_x();
++                continue;
++            }
++            g_last_good_x = state_point;
++            g_last_good_P = kf.get_P();
++            g_have_last_good = true;
+             if (g_flow_en)
+             {
+                 // Innovation: how far flow wanted the prior moved, vs where the update put it.

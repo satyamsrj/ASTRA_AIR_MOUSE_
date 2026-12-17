@@ -1,0 +1,3401 @@
+diff --git a/catkin_ws/src/nidar_config/config/flight_envelope_guard.yaml b/catkin_ws/src/nidar_config/config/flight_envelope_guard.yaml
+index 0b2f1cf9..7c46c755 100644
+--- a/catkin_ws/src/nidar_config/config/flight_envelope_guard.yaml
++++ b/catkin_ws/src/nidar_config/config/flight_envelope_guard.yaml
+@@ -86,6 +86,48 @@ flight_envelope_guard:
+   clearance_release_m: 0.05
+   clearance_yaw_rate_max: 0.5
+   clearance_yaw_cap_m: 0.55
++  # 2026-11-17 smooth B (GENERATED from nidar/guard/clearance by apply_mission_config.py)
++  clearance_brake_v_dead: 0.15
++  clearance_brake_dead_s_m: 0.15
++  clearance_brake_a_on: 0.6
++  clearance_brake_a_full: 1.2
++  clearance_brake_t_lag_s: 0.1
++  clearance_brake_tau_s: 0.08
++  clearance_brake_jerk_on: 5.0
++  clearance_brake_jerk_off: 3.0
++  clearance_brake_urgent_ttc_s: 0.35
++  clearance_brake_ahead_cos0: 0.17
++  clearance_brake_ahead_cos1: 0.5
++  clearance_accel_ramp: true
++  clearance_cap_rise_mps: 0.5
++  clearance_cap_alpha_up: 0.3
++  clearance_cap_hyst_m: 0.05
++  clearance_pos_lead_s: 0.1
++  clearance_pos_blend_tau_s: 0.25
++  clearance_ff_vel_rate: 1.5
++  clearance_ff_jerk: 3.0
++  # 2026-11-18 rear: rear blind spot (GENERATED from nidar/guard/clearance by apply_mission_config.py)
++  clearance_rear_cone_deg: 110.0
++  clearance_rear_z_max_m: 0.3
++  clearance_rear_mem_s: 20.0
++  clearance_rear_mem_voxel_m: 0.05
++  clearance_rear_mem_radius_m: 2.0
++  clearance_rear_mem_max: 4000
++  clearance_rear_mem_clear_m: 0.1
++  clearance_rear_cap_mps: 0.25
++  clearance_rear_cap_deg: 110.0
++  # 2026-11-20 WS-2 guard mechanism (GENERATED from nidar/guard/clearance by apply_mission_config.py)
++  clearance_ws2_enable: true
++  clearance_wall_fit_m: 0.25
++  clearance_cap_knee_m: 0.05
++  clearance_cap_blend_m: 0.2
++  clearance_cap_soft_mps: 0.05
++  clearance_push_normal: true
++  clearance_pos_protect: true
++  clearance_pos_rate_mps: 1.0
++  clearance_unseen_min_pts: 3
++  clearance_brake_in_stop_s: 0.2
++  clearance_fit_margin_m: 0.0
+   # Acceleration feed-forward limits (GENERATED from nidar/guard by apply_mission_config.py)
+   max_accel_ff_xy: 1.0
+   max_accel_ff_z: 0.5
+diff --git a/catkin_ws/src/nidar_config/config/mission_config.yaml b/catkin_ws/src/nidar_config/config/mission_config.yaml
+index 2a422747..fdfd3fde 100644
+--- a/catkin_ws/src/nidar_config/config/mission_config.yaml
++++ b/catkin_ws/src/nidar_config/config/mission_config.yaml
+@@ -901,6 +901,56 @@ nidar:
+       release_m: 0.05           # push/clamp releases only above hard_m + release_m (hysteresis)
+       yaw_rate_max: 0.5         # rad/s commanded yaw rate cap while d_min < yaw_cap_m
+       yaw_cap_m: 0.55           # the yaw-rate cap acts only when the nearest return is closer than this
++      # 2026-11-17 smooth B (PLANNING_DOCS/jerky_motion_diagnosis_2026-11-17.md causes 2-3; notes and
++      # rollback: PLANNING_DOCS/patches/2026-11-17_smooth/B_notes.md). hard_m / slow_m / push unchanged.
++      # Each "off" value restores the 12 Nov behaviour of that item.
++      brake_v_dead: 0.15        # m/s dead band on the measured speed toward a wall (was 0.05) ...
++      brake_dead_s_m: 0.15      # ... shrinking to 0 over the last 0.15 m before hard_m, where the brake = exact stopping decel
++      brake_a_on: 0.6           # m/s^2 stopping decel v^2/2(d-hard-v*t_lag) at which the brake ramps in
++      brake_a_full: 1.2         # m/s^2 from here the brake equals the stopping decel; 0 = old v^2/2(d-hard) law
++      brake_t_lag_s: 0.10       # s latency allowance (filter + PX4) in the stopping distance
++      brake_tau_s: 0.08         # s low-pass on the brake; 0 = off
++      brake_jerk_on: 5.0        # m/s^3 brake onset rate; 0 = off
++      brake_jerk_off: 3.0       # m/s^3 brake release rate; 0 = off
++      brake_urgent_ttc_s: 0.35  # s: hard_m reached sooner than this (or inside it) = no filtering
++      brake_ahead_cos0: 0.17    # wall direction weight: 0 at >= 80 deg from the motion ...
++      brake_ahead_cos1: 0.5     # ... 1 at <= 60 deg (cos1 <= cos0 = off); never below urgent_ttc_s
++      accel_ramp: true          # toward-wall accel FF fades (d-hard)/(slow-hard) instead of a cut at slow_m
++      cap_rise_mps: 0.5         # velocity cap: filtered wall distance rises at most this fast; 0 = no filter
++      cap_alpha_up: 0.3         # fraction of a distance increase taken per scan (a decrease: at once)
++      cap_hyst_m: 0.05          # an engaged wall stays in the cap until slow_m + this
++      pos_lead_s: 0.1           # toward-wall position offset while the cap binds = capped speed * this
++      pos_blend_tau_s: 0.25     # s blend of the sent position (no PUSH/CLAMP jumps); 0 = off
++      ff_vel_rate: 1.5          # m/s^2 max change of the velocity FF, except toward safety; 0 = off
++      ff_jerk: 3.0              # m/s^3 max change of the accel FF, except toward safety; 0 = off
++      # 2026-11-18 rear: rear blind spot. The Mid-360 is pitched 20 deg nose-down, so behind the
++      # vehicle its lowest ray is ~+13 deg and a wall 0.45-0.85 m behind leaves NO point in the
++      # z band above (run 20261117_184516: strike flying backwards, guard read 0.72-0.79 m).
++      # Rollback notes: PLANNING_DOCS/patches/2026-11-18_rear/rear_notes.md. Neutral values
++      # (17 Nov behaviour): rear_z_max_m 0.15, rear_mem_s 0, rear_cap_mps 0.
++      rear_cone_deg: 110.0      # |bearing| from the nose at which "rear" starts (band top + memory)
++      rear_z_max_m: 0.30        # band top in the rear cone (vertical walls: upper part => wall below)
++      rear_mem_s: 20.0          # s world-frame (LIO) memory of in-band points, used only in rear bins
++      rear_mem_voxel_m: 0.05    # m memory cell (one measured point kept per cell)
++      rear_mem_radius_m: 2.0    # m memory kept around the vehicle
++      rear_mem_max: 4000        # cells kept at most (newest)
++      rear_mem_clear_m: 0.10    # m a live return must lie beyond a cell to clear it (seen through)
++      rear_cap_mps: 0.25        # m/s backward speed cap into a sector with no in-band data; 0 = off
++      rear_cap_deg: 110.0       # command direction this far off the heading = backward
++      # 2026-11-20 WS-2: guard MECHANISM change (not margins; hard_m / slow_m unchanged).
++      # PLANNING_DOCS/autonomy_fix_plan_2026-11-20.md WS-2; notes and rollback:
++      # PLANNING_DOCS/patches/2026-11-20_autonomy/ws2_notes.md. ws2_enable: false = 18 Nov behaviour.
++      ws2_enable: true          # master flag for the items below
++      wall_fit_m: 0.25          # m: sector walls get line-fitted wall normals (no along-wall limit); 0 = off
++      cap_knee_m: 0.05          # m: speed cap starts quadratically at hard_m (C1); 0 = off
++      cap_blend_m: 0.20         # m: below slow_m the cap rises smoothly to no limit (no step at slow_m); 0 = old
++      cap_soft_mps: 0.05        # m/s: soft-min half-width of the cap (no corner on engaging); 0 = plain min
++      push_normal: true         # PUSH / CLAMP change only wall-normal components (keep FUEL's along-wall part)
++      pos_protect: true         # position smoothing never moves toward walls < slow_m or unseen bins (MAJOR-5)
++      pos_rate_mps: 1.0         # m/s: rate limit of the smoothed position offset (non-protective part); 0 = off
++      unseen_min_pts: 3         # in-band points per 30 deg bin below which the bin counts as unseen
++      brake_in_stop_s: 0.2      # s: inside hard_m the brake removes even a slow creep within ~this; 0 = off
++      fit_margin_m: 0.0         # m added to hard_m for the velocity cap on line-fitted walls only (not brake/clamp/push/jambs); 0 = off (s4: 0.12 gave no extra distance, more jerk)
+ 
+   # ---------------------------------------------------------------------------
+   # SURVIVOR DETECTION  (Phase 4)
+@@ -1108,6 +1158,7 @@ nidar:
+     recover_settle_max_s: 8.0
+     recover_spin_rate_dps: 24.0    # 360 deg in 15 s, yaw only, at the hold point
+     recover_spin_deg: 360.0
++    map_frozen_return_s: 45.0      # /sdf_map/health update_age_s this long while exploring = return home (FUEL holds without a limit when frozen). 0 = off
+     # Localisation cross-check (needs flow_sensor.enabled): FAST-LIO's velocity against the
+     # optical flow's; a smoothed disagreement over max_err for hold_s while airborne lands the
+     # vehicle in place. The 2026-10-18 eval crashes (runs 5, 13) were FAST-LIO sliding at
+diff --git a/catkin_ws/src/nidar_config/scripts/apply_mission_config.py b/catkin_ws/src/nidar_config/scripts/apply_mission_config.py
+index 77f7d876..85ebf03c 100755
+--- a/catkin_ws/src/nidar_config/scripts/apply_mission_config.py
++++ b/catkin_ws/src/nidar_config/scripts/apply_mission_config.py
+@@ -893,6 +893,25 @@ def main():
+     e.sub(r'^\s*clearance_release_m:\s*([0-9.]+)', cl['release_m'], 'clearance_release_m')
+     e.sub(r'^\s*clearance_yaw_rate_max:\s*([0-9.]+)', cl['yaw_rate_max'], 'clearance_yaw_rate_max')
+     e.sub(r'^\s*clearance_yaw_cap_m:\s*([0-9.]+)', cl['yaw_cap_m'], 'clearance_yaw_cap_m')
++    # 2026-11-17 smooth B and 2026-11-18 rear keys (all optional in mission_config.yaml;
++    # absent = left as is).
++    for key in ('brake_v_dead', 'brake_dead_s_m', 'brake_a_on', 'brake_a_full', 'brake_t_lag_s',
++                'brake_tau_s', 'brake_jerk_on', 'brake_jerk_off', 'brake_urgent_ttc_s',
++                'brake_ahead_cos0', 'brake_ahead_cos1', 'accel_ramp', 'cap_rise_mps',
++                'cap_alpha_up', 'cap_hyst_m', 'pos_lead_s', 'pos_blend_tau_s', 'ff_vel_rate',
++                'ff_jerk',
++                # 2026-11-18 rear keys (optional as well)
++                'rear_cone_deg', 'rear_z_max_m', 'rear_mem_s', 'rear_mem_voxel_m',
++                'rear_mem_radius_m', 'rear_mem_max', 'rear_mem_clear_m', 'rear_cap_mps',
++                'rear_cap_deg',
++                # 2026-11-20 WS-2 keys (optional as well)
++                'ws2_enable', 'wall_fit_m', 'cap_knee_m', 'cap_blend_m', 'cap_soft_mps',
++                'push_normal', 'pos_protect', 'pos_rate_mps', 'unseen_min_pts',
++                'brake_in_stop_s', 'fit_margin_m'):
++        if key not in cl:
++            continue
++        val = str(bool(cl[key])).lower() if isinstance(cl[key], bool) else cl[key]
++        e.sub(r'^\s*clearance_%s:\s*(\S+)' % key, val, 'clearance_' + key)
+     e.sub(r'^\s*max_accel_ff_xy:\s*([0-9.]+)', cl['max_accel_ff_xy'], 'max_accel_ff_xy')
+     e.sub(r'^\s*max_accel_ff_z:\s*([0-9.]+)', cl['max_accel_ff_z'], 'max_accel_ff_z')
+     total += e.flush(args.check)
+diff --git a/catkin_ws/src/nidar_safety/scripts/clearance.py b/catkin_ws/src/nidar_safety/scripts/clearance.py
+index c6bd5fd9..f9a5bf72 100644
+--- a/catkin_ws/src/nidar_safety/scripts/clearance.py
++++ b/catkin_ws/src/nidar_safety/scripts/clearance.py
+@@ -138,27 +138,36 @@ def cap_velocity_sectors(vel_xy, sectors, r_hard, r_slow, gain):
+     return v
+ 
+ 
+-def cap_accel_sectors(acc_xy, sectors, r_slow):
++def cap_accel_sectors(acc_xy, sectors, r_slow, r_hard=None):
+     a = (float(acc_xy[0]), float(acc_xy[1]))
+     for d, n in sectors:
+-        a = cap_accel(a, d, n, r_slow)
++        a = cap_accel(a, d, n, r_slow, r_hard)
+     return a
+ 
+ 
+-def cap_accel(acc_xy, d_min, n_away, r_slow):
+-    """Zero the acceleration component toward the obstacle below r_slow (where the velocity cap
+-    can be active); along-wall and away components pass. Returns (ax, ay)."""
++def cap_accel(acc_xy, d_min, n_away, r_slow, r_hard=None):
++    """Limit the acceleration component toward the obstacle below r_slow (where the velocity cap
++    can be active); along-wall and away components pass. Returns (ax, ay).
++
++    r_hard None: the toward component is zeroed (on/off at r_slow, the 12 Nov behaviour).
++    2026-11-17 smooth B: with r_hard given it is scaled by (d - r_hard) / (r_slow - r_hard),
++    clipped to 0..1, so it fades out between r_slow and r_hard instead of being cut at r_slow
++    (zero at and inside r_hard, as before)."""
+     ax, ay = float(acc_xy[0]), float(acc_xy[1])
+     if n_away is None or d_min >= r_slow:
+         return ax, ay
+     toward = -(ax * n_away[0] + ay * n_away[1])
+     if toward <= 0.0:
+         return ax, ay
++    if r_hard is not None and r_slow > r_hard:
++        keep = min(1.0, max(0.0, (d_min - r_hard) / (r_slow - r_hard)))
++        toward *= (1.0 - keep)
+     return ax + toward * n_away[0], ay + toward * n_away[1]
+ 
+ 
+ def apply_clearance(pts, cmd_xy, vel_xy, r_hard=0.32, r_slow=0.60, gain=1.2, step_m=0.05,
+-                    near=None, sectors=None, release_m=0.0, latched=False):
++                    near=None, sectors=None, release_m=0.0, latched=False, cap_shape=None,
++                    walls=None):
+     """Apply the clearance rules to one command.
+ 
+     pts: (M,2) cropped scan (crop_scan). cmd_xy: displacement vehicle -> setpoint, body frame.
+@@ -170,6 +179,13 @@ def apply_clearance(pts, cmd_xy, vel_xy, r_hard=0.32, r_slow=0.60, gain=1.2, ste
+     r_hard lets the planner re-accelerate into the wall: push chatter). The clamp and the velocity
+     cap always use r_hard, so a 0.95 m door (jambs ~0.415 m) stays passable.
+     Returns (cmd_xy, vel_xy, code) with code None / CODE_CLAMP / CODE_PUSH.
++    2026-11-20 WS-2 (both None = the behaviour above, unchanged):
++    cap_shape: (knee_m, blend_m, soft_mps) -> the velocity cap is cap_velocity_sectors_smooth
++      (C1 in distance, toward-wall component only).
++    walls: list of (d, n_away) wall sectors (raw, d < slow_m, wall_normal_sectors) -> PUSH and
++      CLAMP change only the wall-normal components of the command (push_normal / limit_normal);
++      the segment check clamp_segment stays as a backstop and, if it still cuts, the old result
++      is used.
+     """
+     d_min, n = near if near is not None else nearest_obstacle(pts)
+     r_push = r_hard + release_m if (latched and release_m > 0.0) else r_hard
+@@ -185,18 +201,34 @@ def apply_clearance(pts, cmd_xy, vel_xy, r_hard=0.32, r_slow=0.60, gain=1.2, ste
+         # The origin is already inside r_hard, so clamp against the current clearance instead:
+         # the segment may not approach any point closer than it already is.
+         r_cur = max(d_min - 0.005, 0.0)
+-        cmd, _ = clamp_segment(pts, cmd, r_cur, step_m)
+-        if cmd[0] * n[0] + cmd[1] * n[1] < push - 1e-9:
+-            # Corner: the clamp cut the outward part. Fall back to the pure push, clamped.
+-            cmd, _ = clamp_segment(pts, (n[0] * push, n[1] * push), r_cur, step_m)
++        done = False
++        if walls is not None:
++            # WS-2: normal components only (keep FUEL's along-wall part, also in corners).
++            c2 = push_normal(cmd, [(d_min, n)] + list(walls), r_push, r_hard)
++            _, cut = clamp_segment(pts, c2, r_cur, step_m)
++            if not cut and c2[0] * n[0] + c2[1] * n[1] >= push - 1e-9:
++                cmd, done = c2, True
++        if not done:
++            cmd, _ = clamp_segment(pts, cmd, r_cur, step_m)
++            if cmd[0] * n[0] + cmd[1] * n[1] < push - 1e-9:
++                # Corner: the clamp cut the outward part. Fall back to the pure push, clamped.
++                cmd, _ = clamp_segment(pts, (n[0] * push, n[1] * push), r_cur, step_m)
+         code = CODE_PUSH
+     else:
+         cmd, clamped = clamp_segment(pts, cmd_xy, r_hard, step_m)
+         if clamped:
+             code = CODE_CLAMP
++            if walls is not None:
++                # WS-2: remove only the toward-wall excess, keep the along-wall part; the segment
++                # check stays the backstop (it shortens the normal-limited command if needed).
++                c2 = limit_normal(cmd_xy, walls, r_hard)
++                cmd, _ = clamp_segment(pts, c2, r_hard, step_m)
+     if sectors is None:
+         sectors = [(d_min, n)]
+-    vel = cap_velocity_sectors(vel_xy, sectors, r_hard, r_slow, gain)
++    if cap_shape is not None:
++        vel = cap_velocity_sectors_smooth(vel_xy, sectors, r_hard, r_slow, gain, *cap_shape)
++    else:
++        vel = cap_velocity_sectors(vel_xy, sectors, r_hard, r_slow, gain)
+     return cmd, vel, code
+ 
+ 
+@@ -253,6 +285,298 @@ def brake_accel(acc_xy, vel_xy, sectors, r_hard, a_max, v_dead=0.05, eps=0.05):
+     return bx, by
+ 
+ 
++# ---------------------------------------------------------------------------------------------
++# 2026-11-17 smooth B: smoothing of the clearance layer (PLANNING_DOCS/jerky_motion_diagnosis_
++# 2026-11-17.md causes 2 and 3). hard_m / slow_m and the push are unchanged; every function below
++# is only used when its yaml parameter enables it (the defaults keep the 12 Nov behaviour).
++# ---------------------------------------------------------------------------------------------
++
++def brake_accel_smooth(acc_xy, vel_xy, sectors, r_hard, a_max, a_on, a_full, t_lag=0.15,
++                       v_dead=0.15, dead_s_m=0.15, cos0=0.0, cos1=0.0, urgent_ttc=0.35,
++                       eps=0.005, in_stop_s=0.0, margins=None):
++    """2026-11-17 smooth B. Bounded, continuous braking accel. Returns (bx, by, urgent).
++
++    Per sector obstacle (d, n_away), toward speed v_n, s = d - r_hard:
++    * a_req = v_n^2 / (2 * max(s - v_n * t_lag, eps)) is the constant deceleration that stops
++      the vehicle at r_hard after t_lag of latency (brake filter + PX4); continuous in v_n and d,
++      bounded by a_max (a slow creep close to r_hard asks little; a fast one the cap).
++      Inside r_hard (s <= 0) the ramp below is skipped: any closing speed gets a_req in full.
++    * Brake = a_req * clip((a_req - a_on) / (a_full - a_on), 0, 1), capped at a_max. Zero while the
++      vehicle is comfortably inside its stopping envelope (a_req < a_on), exactly a_req once
++      a_req >= a_full: if the vehicle has not slowed by then it is braked to stop at r_hard. The
++      old law braked a_req from any speed above v_dead (on/off chatter at v_dead) and jumped to
++      the cap close to r_hard.
++    * Dead band v_dead, and a_on / a_full with it, shrink linearly to 0 over the last dead_s_m
++      before r_hard: close to r_hard the brake is exactly a_req, so a slow creep cannot coast
++      into the hard zone (with the thresholds fixed it would: a_req of a 0.14 m/s creep stays
++      below a_on all the way in).
++    * Direction weight: walls oblique to the direction of motion count less; with
++      c = v_n / |v|, w = clip((c - cos0) / (cos1 - cos0), 0, 1) (cos1 <= cos0: always 1). A wall
++      reached within urgent_ttc (s / v_n) always gets w = 1.
++    * urgent = some sector is braking with s <= 0 or s / v_n < urgent_ttc: the caller must not
++      rate-limit / low-pass the output then (a genuine stop is never delayed).
++    The planner's own accel away from the wall counts (only the missing part is added); the sum
++    is capped at a_max, as in brake_accel.
++    2026-11-20 WS-2 in_stop_s > 0: inside hard_m the brake is at least v_n / in_stop_s, so a slow
++    creep (a_req = v_n^2 / 2 eps is tiny at mm/s) is stopped within ~in_stop_s instead of drifting
++    on into the hard zone. 0 = off (the law above unchanged).
++    2026-11-20 WS-2 margins: optional per-sector list m_i (aligned with sectors) of the fit margin
++    by which entry i was moved closer (d = true distance - m_i). Outside the true hard_m such an
++    entry brakes max(a1, a2): a1 = v_n^2 / 2 max(s - v_n t_lag, 0.4 m_i) stops at hard_m + m_i
++    (ramped like above while s > dead_s_m), with a distance floor instead of eps so it is the
++    same continuous formula on both sides of the shifted target (no emergency bang-bang between
++    the two walls of a corridor narrower than 2 (hard_m + m_i)); a2 is the exact stop at the true
++    hard_m. Its dead band uses the true distance. Inside the true hard_m: the law above.
++    """
++    if vel_xy is None or a_max <= 0.0:
++        return 0.0, 0.0, False
++    vx, vy = float(vel_xy[0]), float(vel_xy[1])
++    speed = math.hypot(vx, vy)
++    bx = by = 0.0
++    urgent = False
++    for i, (d, n) in enumerate(sectors):
++        if n is None:
++            continue
++        vn = toward_speed((vx, vy), n)
++        s = d - r_hard
++        m_i = float(margins[i]) if margins is not None and i < len(margins) else 0.0
++        if m_i > 0.0 and s + m_i > 0.0:
++            # Fit-margin entry (d = true distance - m_i), vehicle outside the true hard_m.
++            st = s + m_i
++            # dead band of the TRUE distance: measured-speed noise near the shifted target does
++            # not flip the brake (in a corridor narrower than 2 (hard_m + m) both walls are there)
++            vd = v_dead * (1.0 if dead_s_m <= 0.0 else min(1.0, st / dead_s_m))
++            if vn <= vd or vn <= 0.0:
++                continue
++            # stop at hard_m + m_i, with a floor eps_m on the distance instead of eps: the same
++            # formula on both sides of the shifted target (continuous, no emergency bang-bang
++            # inside the margin band) ...
++            eps_m = max(eps, 0.4 * m_i)
++            a1 = vn * vn / (2.0 * max(s - vn * t_lag, eps_m))
++            if s > dead_s_m and a_full > a_on:
++                a1 *= min(1.0, max(0.0, (a1 - a_on) / (a_full - a_on)))
++            # ... and never less than the exact stop at the true hard_m
++            a2 = vn * vn / (2.0 * max(st - vn * t_lag, eps))
++            a = min(a_max, max(a1, a2))
++            if a <= 0.0:
++                continue
++            near = (s > 0.0 and s / vn < urgent_ttc) or st / vn < urgent_ttc
++            if not near and cos1 > cos0 and speed > 1e-6:
++                c = vn / speed
++                a *= min(1.0, max(0.0, (c - cos0) / (cos1 - cos0)))
++                if a <= 0.0:
++                    continue
++            have = max(0.0, float(acc_xy[0]) * n[0] + float(acc_xy[1]) * n[1])
++            add = a - have
++            if add > 0.0:
++                bx += add * n[0]
++                by += add * n[1]
++                urgent = urgent or near
++            continue
++        if m_i > 0.0:
++            s = s + m_i                 # inside the true hard_m: the normal law on the true distance
++        ks = 1.0 if dead_s_m <= 0.0 else min(1.0, max(0.0, s) / dead_s_m)
++        vd, on, full = v_dead * ks, a_on * ks, a_full * ks
++        if vn <= vd or vn <= 0.0:
++            continue
++        se = max(s - vn * t_lag, eps)
++        a_req = vn * vn / (2.0 * se)
++        if s <= 0.0 and in_stop_s > 0.0:
++            a_req = max(a_req, vn / in_stop_s)
++        if s <= 0.0:
++            w = 1.0                     # inside hard_m: any closing speed is braked in full
++        elif full > on:
++            w = min(1.0, max(0.0, (a_req - on) / (full - on)))
++        else:
++            w = 1.0 if a_req >= on else 0.0
++        if dead_s_m > 0.0 and s < dead_s_m:
++            w = 1.0                     # last dead_s_m: brake exactly a_req (no creep through)
++        a = min(a_max, a_req * w)
++        if a <= 0.0:
++            continue
++        near = s <= 0.0 or s / vn < urgent_ttc
++        if not near and cos1 > cos0 and speed > 1e-6:
++            c = vn / speed
++            a *= min(1.0, max(0.0, (c - cos0) / (cos1 - cos0)))
++            if a <= 0.0:
++                continue
++        have = max(0.0, float(acc_xy[0]) * n[0] + float(acc_xy[1]) * n[1])
++        add = a - have
++        if add > 0.0:
++            bx += add * n[0]
++            by += add * n[1]
++            urgent = urgent or near
++    nb = math.hypot(bx, by)
++    if nb > a_max:
++        bx, by = bx * a_max / nb, by * a_max / nb
++    return bx, by, urgent
++
++
++class VectorSmoother(object):
++    """2026-11-17 smooth B. First-order low-pass (tau_s) then a rate limit on a 2-D vector:
++    magnitude growth at most rate_on per second, shrink / turn at most rate_off per second.
++    tau_s <= 0: no low-pass; rate <= 0: that limit is off. reset(v) makes the output v at once
++    (urgent brake, push, landing)."""
++
++    def __init__(self, tau_s=0.0, rate_on=0.0, rate_off=0.0):
++        self.tau_s, self.rate_on, self.rate_off = tau_s, rate_on, rate_off
++        self.lp = (0.0, 0.0)
++        self.out = (0.0, 0.0)
++
++    def reset(self, v=(0.0, 0.0)):
++        self.lp = self.out = (float(v[0]), float(v[1]))
++        return self.out
++
++    def step(self, target, dt):
++        dt = max(0.0, float(dt))
++        tx, ty = float(target[0]), float(target[1])
++        if self.tau_s > 0.0:
++            k = dt / (self.tau_s + dt) if dt > 0.0 else 0.0
++            self.lp = (self.lp[0] + (tx - self.lp[0]) * k, self.lp[1] + (ty - self.lp[1]) * k)
++        else:
++            self.lp = (tx, ty)
++        dx, dy = self.lp[0] - self.out[0], self.lp[1] - self.out[1]
++        grow = math.hypot(*self.lp) > math.hypot(*self.out)
++        rate = self.rate_on if grow else self.rate_off
++        dn = math.hypot(dx, dy)
++        if rate > 0.0 and dn > rate * dt:
++            k = rate * dt / dn
++            dx, dy = dx * k, dy * k
++        self.out = (self.out[0] + dx, self.out[1] + dy)
++        return self.out
++
++
++def limit_toward(v_out, v_ref, sectors):
++    """2026-11-17 smooth B. Protective-change override for a rate limiter's output: if v_out
++    (the smoothed value) is more toward any sector wall (d, n_away) than v_ref (the guard's
++    command), v_ref itself is returned; otherwise v_out. So only changes INTO walls, releases
++    and changes away from walls are smoothed, and every protective change (slowing toward a
++    wall, the velocity cap engaging, brake onset) passes at once. Returning v_ref (rather than
++    projecting onto each sector normal in turn) never over-corrects and never adds sideways
++    motion nobody commanded. Returns (x, y)."""
++    x, y = float(v_out[0]), float(v_out[1])
++    rx, ry = float(v_ref[0]), float(v_ref[1])
++    for _, n in sectors:
++        if n is None:
++            continue
++        if -(x * n[0] + y * n[1]) > -(rx * n[0] + ry * n[1]) + 1e-12:
++            return rx, ry
++    return x, y
++
++
++def cap_displacement_sectors(cmd_xy, vel_in, sectors, r_hard, r_slow, gain, lead_s,
++                             cap_shape=None):
++    """2026-11-17 smooth B. Position counterpart of cap_velocity_sectors: for every sector whose
++    velocity cap binds (toward speed of vel_in > gain * (d - r_hard), d < r_slow), the toward-wall
++    part of the vehicle -> setpoint displacement is limited to max(0, cap) * lead_s, so PX4's
++    position term (MPC_XY_P x error) does not push toward the wall against the capped velocity
++    feed-forward. Along-wall and away parts are untouched. Returns (x, y).
++    2026-11-20 WS-2: cap_shape (knee_m, blend_m, soft_mps) uses the C1 limit cap_speed and the
++    soft-limited speed `out` (the one cap_velocity_smooth sends) instead of gain * (d - r_hard),
++    and the allowed toward displacement is out * lead_s + (t - out * lead_s) * (out / toward)^4:
++    continuous, equal to the full displacement t while nothing is limited."""
++    x, y = float(cmd_xy[0]), float(cmd_xy[1])
++    for d, n in sectors:
++        if n is None or d >= r_slow:
++            continue
++        if cap_shape is not None:
++            knee_m, blend_m, soft_mps = cap_shape
++            cap = cap_speed(d, r_hard, r_slow, gain, knee_m, blend_m)
++            tw = toward_speed(vel_in, n)
++            out = soft_limit(tw, cap, soft_mps)
++            if out >= tw:
++                continue
++            # continuous in the speed ratio r = out / tw: the whole displacement while the cap
++            # does not bind (r = 1), down to out * lead_s once it binds hard (r -> 0); the old
++            # switch to cap * lead_s jumped by up to the full lead distance.
++            r = out / tw if tw > 1e-9 else 0.0
++            t = -(x * n[0] + y * n[1])
++            base = out * lead_s
++            allow = base + max(0.0, t - base) * r ** 4
++        else:
++            cap = max(0.0, gain * (d - r_hard))
++            if toward_speed(vel_in, n) <= cap:
++                continue
++            allow = cap * lead_s
++        t = -(x * n[0] + y * n[1])
++        if t > allow:
++            x += (t - allow) * n[0]
++            y += (t - allow) * n[1]
++    return x, y
++
++
++def filter_sectors(cur, prev, r_slow, hyst_m=0.0, alpha_up=0.3, rise_mps=0.5, dt=0.1,
++                   match_cos=0.866):
++    """2026-11-17 smooth B. Scan-to-scan filter of the sector obstacles used by the velocity cap.
++
++    cur: this scan's sector_obstacles (computed out to r_slow + hyst_m). prev: the previous
++    filtered list already moved into the current body frame (transform_sectors), or None.
++    A current sector matched to a previous one (normals within acos(match_cos)):
++    * closer than before: taken at once (an approaching wall is never delayed);
++    * farther: rises by alpha_up of the difference, at most rise_mps * dt (scan noise and a
++      wall that just left no longer make the cap flicker; the cap releases at a bounded rate);
++    * normal: half-way between the old and new normal.
++    Hysteresis: a sector at r_slow..r_slow + hyst_m is kept only if it was already engaged
++    (matched); new ones need d < r_slow. Returns the filtered list of (d, n_away).
++    """
++    out = []
++    for d, n in cur:
++        if n is None:
++            continue
++        best, best_dot = None, match_cos
++        for dp, np_ in (prev or []):
++            dot = n[0] * np_[0] + n[1] * np_[1]
++            if dot >= best_dot:
++                best, best_dot = (dp, np_), dot
++        if best is None:
++            if d < r_slow:
++                out.append((d, n))
++            continue
++        dp, np_ = best
++        if d > r_slow + hyst_m:
++            continue
++        if d <= dp:
++            df = d
++        else:
++            df = dp + min(alpha_up * (d - dp), rise_mps * max(dt, 0.0))
++        mx, my = 0.5 * (n[0] + np_[0]), 0.5 * (n[1] + np_[1])
++        nm = math.hypot(mx, my)
++        nf = (mx / nm, my / nm) if nm > 1e-6 else n
++        out.append((df, nf))
++    return out
++
++
++def transform_sectors(sectors, from_pose, to_pose, as_lines=False):
++    """Move sector obstacles (d, n_away) taken at from_pose=(x, y, yaw) into the body frame at
++    to_pose (the obstacle point is -n_away * d). Returns a list of (d, n_away).
++    2026-11-20 WS-2 as_lines: each entry is a wall line instead (wall_normal_sectors): its normal
++    turns with the yaw change only and its distance changes by the motion along the normal (a
++    point model would tilt a wall's normal while the vehicle flies along it)."""
++    if not sectors:
++        return []
++    if as_lines:
++        fx, fy, fyaw = from_pose
++        tx, ty, tyaw = to_pose
++        cf, sf = math.cos(fyaw), math.sin(fyaw)
++        ct, st = math.cos(tyaw), math.sin(tyaw)
++        out = []
++        for d, n in sectors:
++            nwx, nwy = cf * n[0] - sf * n[1], sf * n[0] + cf * n[1]
++            wx, wy = fx - nwx * d, fy - nwy * d                     # a point on the wall line
++            dn = (tx - wx) * nwx + (ty - wy) * nwy
++            if dn > 1e-6:
++                out.append((dn, (ct * nwx + st * nwy, -st * nwx + ct * nwy)))
++        return out
++    pts = np.array([[-n[0] * d, -n[1] * d] for d, n in sectors])
++    q = transform_points(pts, from_pose, to_pose)
++    out = []
++    for p in q:
++        d = float(math.hypot(p[0], p[1]))
++        if d > 1e-6:
++            out.append((d, (-p[0] / d, -p[1] / d)))
++    return out
++
++
+ def transform_points(pts, from_pose, to_pose):
+     """Re-express body-frame points taken at from_pose=(x, y, yaw) in the body frame at to_pose.
+ 
+@@ -318,3 +642,457 @@ def merge_memory(live_pts, memory, now_s, pose, memory_s, body_half_m=0.12, n_se
+ 
+ def scan_is_fresh(age_s, stale_s):
+     return age_s is not None and 0.0 <= age_s <= stale_s
++
++
++# ---------------------------------------------------------------------------------------------
++# 2026-11-18 rear: rear blind spot of the 20 deg nose-down Mid-360.
++# Behind the vehicle the lowest ray is ~+13 deg, so a wall directly behind returns in-band
++# (z < 0.15 m) points only within ~0.45 m of the sensor; 0.45-0.85 m behind is invisible to the
++# guard (run 20261117_184516: strike at t~494 s flying backwards, the guard read 0.72-0.79 m).
++# Three layers, all neutral-able from the yaml:
++#   1. crop_scan_rear: in a rear cone (|bearing| >= rear_cone) the band top is rear_z_max_m (0.30)
++#      instead of z_max (0.15): the arena walls are vertical, so their upper part implies the
++#      part at rotor height. Live data, no pose dependence.
++#   2. RearMemory: a short-lived world-frame (camera_init) obstacle memory of in-band points,
++#      used only in rear-cone bins the live scan has no in-band points in.
++#   3. rear_cap_sectors: a commanded velocity more than ~110 deg off the heading into a sector
++#      with no in-band data (live or memory) is capped (virtual cap sector), unless the memory
++#      shows that sector's wall beyond slow_m.
++# ---------------------------------------------------------------------------------------------
++
++def crop_scan_rear(xyz, rear_cone_rad, rear_z_max_m, body_half_m=0.12, z_min_m=-0.30,
++                   z_max_m=0.15, r_min_m=0.20, r_max_m=2.0):
++    """2026-11-18 rear. crop_scan with the band top raised to rear_z_max_m for points whose
++    bearing |atan2(y, x)| >= rear_cone_rad (behind the vehicle). rear_z_max_m <= z_max_m (or
++    rear_cone_rad > pi) is exactly crop_scan."""
++    if rear_z_max_m <= z_max_m or rear_cone_rad > math.pi:
++        return crop_scan(xyz, body_half_m, z_min_m, z_max_m, r_min_m, r_max_m)
++    xyz = np.asarray(xyz, dtype=np.float64).reshape(-1, 3)
++    if xyz.shape[0] == 0:
++        return np.zeros((0, 2))
++    xyz = xyz[np.isfinite(xyz).all(axis=1)]
++    x, y, z = xyz[:, 0], xyz[:, 1], xyz[:, 2]
++    r = np.hypot(x, y)
++    # |bearing| >= cone  <=>  x <= r cos(cone)  (no atan2 per point)
++    rear = x <= r * math.cos(rear_cone_rad)
++    top = np.where(rear, rear_z_max_m, z_max_m)
++    keep = (z > z_min_m) & (z < top) & (r >= r_min_m) & (r <= r_max_m)
++    keep &= ~((np.abs(x) < body_half_m) & (np.abs(y) < body_half_m))
++    return xyz[keep, :2]
++
++
++def _world_to_body(xy, pose):
++    x0, y0, yaw = pose
++    c, s = math.cos(yaw), math.sin(yaw)
++    dx, dy = xy[:, 0] - x0, xy[:, 1] - y0
++    return np.stack([c * dx + s * dy, -s * dx + c * dy], axis=1)
++
++
++def _body_to_world(pts, pose):
++    x0, y0, yaw = pose
++    c, s = math.cos(yaw), math.sin(yaw)
++    return np.stack([x0 + c * pts[:, 0] - s * pts[:, 1], y0 + s * pts[:, 0] + c * pts[:, 1]],
++                    axis=1)
++
++
++def _bin_index(pts, n_bins):
++    return _sector_index(pts, n_bins)
++
++
++class RearMemory(object):
++    """2026-11-18 rear. World-frame (camera_init) 2D obstacle memory for the rear blind cone.
++
++    update(live_pts, pose, now_s) once per scan with the cropped in-band body-frame points and the
++    LIO pose (x, y, yaw):
++      * voxels older than keep_s or farther than radius_m from the vehicle are dropped;
++      * a voxel is cleared when the live scan sees THROUGH it: its clear_bins bearing bin holds
++        live points, the nearest of them farther than the voxel + clear_margin_m;
++      * the live points (within radius_m) are inserted, one representative point per voxel_m
++        cell (the measured point, not the cell centre), stamped now;
++      * at most max_voxels are kept (newest first).
++    points_body(pose, live_pts) returns the remembered points in the current body frame that lie
++    in the rear cone (|bearing| >= cone_rad) AND in a use_bins bin where the live scan has fewer
++    than live_min_pts points -- memory never overrides a live view. The caller resets() on a
++    pose jump. Pure numpy, no KD-tree: sort/unique on int64 cell keys."""
++
++    def __init__(self, voxel_m=0.05, keep_s=20.0, radius_m=2.0, max_voxels=4000,
++                 clear_margin_m=0.10, clear_bins=180, cone_deg=110.0, use_bins=36,
++                 live_min_pts=1, body_half_m=0.12):
++        self.voxel_m = float(voxel_m)
++        self.keep_s = float(keep_s)
++        self.radius_m = float(radius_m)
++        self.max_voxels = int(max_voxels)
++        self.clear_margin_m = float(clear_margin_m)
++        self.clear_bins = int(clear_bins)
++        self.cone_rad = math.radians(float(cone_deg))
++        self.use_bins = int(use_bins)
++        self.live_min_pts = int(live_min_pts)
++        self.body_half_m = float(body_half_m)
++        self.reset()
++
++    def reset(self):
++        self.keys = np.zeros(0, dtype=np.int64)
++        self.xy = np.zeros((0, 2))
++        self.t = np.zeros(0)
++        self.n_cleared = 0
++
++    def size(self):
++        return int(self.keys.shape[0])
++
++    def _keys(self, xy):
++        ij = np.floor(xy / self.voxel_m).astype(np.int64)
++        return (ij[:, 0] << 32) + (ij[:, 1] & 0xffffffff)
++
++    def update(self, live_pts, pose, now_s):
++        if pose is None or self.keep_s <= 0.0:
++            self.reset()
++            return 0
++        live = np.asarray(live_pts, dtype=np.float64).reshape(-1, 2)
++        if self.keys.shape[0]:
++            body = _world_to_body(self.xy, pose)
++            rv = np.hypot(body[:, 0], body[:, 1])
++            keep = ((now_s - self.t) <= self.keep_s) & (self.t <= now_s + 0.5) & \
++                   (rv <= self.radius_m)
++            if live.shape[0] and keep.any():
++                # Seen through: the live scan has points in the voxel's bearing bin, all of
++                # them farther than the voxel (+ margin) -> that cell is free now.
++                nb = self.clear_bins
++                rmin = np.full(nb, np.inf)
++                np.minimum.at(rmin, _bin_index(live, nb), np.hypot(live[:, 0], live[:, 1]))
++                through = rmin[_bin_index(body, nb)] > rv + self.clear_margin_m
++                through &= np.isfinite(rmin[_bin_index(body, nb)])
++                self.n_cleared = int((keep & through).sum())
++                keep &= ~through
++            self.keys, self.xy, self.t = self.keys[keep], self.xy[keep], self.t[keep]
++        if live.shape[0]:
++            lr = np.hypot(live[:, 0], live[:, 1])
++            w = _body_to_world(live[lr <= self.radius_m], pose)
++            if w.shape[0]:
++                k = self._keys(w)
++                keys = np.concatenate([self.keys, k])
++                xy = np.concatenate([self.xy, w], axis=0)
++                t = np.concatenate([self.t, np.full(k.shape[0], float(now_s))])
++                # one entry per cell, the newest (stable sort: later = live points win ties)
++                order = np.lexsort((-t, keys))
++                ks = keys[order]
++                first = np.ones(ks.shape[0], dtype=bool)
++                first[1:] = ks[1:] != ks[:-1]
++                sel = order[first]
++                self.keys, self.xy, self.t = keys[sel], xy[sel], t[sel]
++        if self.keys.shape[0] > self.max_voxels:
++            sel = np.argsort(-self.t, kind='stable')[:self.max_voxels]
++            self.keys, self.xy, self.t = self.keys[sel], self.xy[sel], self.t[sel]
++        return self.size()
++
++    def points_body(self, pose, live_pts, now_s=None):
++        """Remembered points (body frame at pose) for the rear-cone bins the live scan cannot
++        see. (M,2); empty without memory or pose."""
++        if pose is None or self.keys.shape[0] == 0:
++            return np.zeros((0, 2))
++        xy, t = self.xy, self.t
++        if now_s is not None:
++            ok = (now_s - t) <= self.keep_s
++            xy = xy[ok]
++        if xy.shape[0] == 0:
++            return np.zeros((0, 2))
++        b = _world_to_body(xy, pose)
++        r = np.hypot(b[:, 0], b[:, 1])
++        keep = (b[:, 0] <= r * math.cos(self.cone_rad)) & (r <= self.radius_m)
++        keep &= ~((np.abs(b[:, 0]) < self.body_half_m) & (np.abs(b[:, 1]) < self.body_half_m))
++        b = b[keep]
++        if b.shape[0] == 0:
++            return b
++        live = np.asarray(live_pts, dtype=np.float64).reshape(-1, 2)
++        if live.shape[0]:
++            cnt = np.bincount(_bin_index(live, self.use_bins), minlength=self.use_bins)
++            b = b[cnt[_bin_index(b, self.use_bins)] < self.live_min_pts]
++        return b
++
++
++def rear_cap_sectors(vel_xy, live_pts, mem_pts, r_hard, r_slow, gain, v_cap, cos_back,
++                     n_sectors=12, live_min_pts=3):
++    """2026-11-18 rear. Backward-motion limit as a virtual cap sector.
++
++    vel_xy: commanded body-frame velocity. If its direction is more than acos(cos_back) off the
++    heading (+x), faster than v_cap, and the n_sectors sector it points into has fewer than
++    live_min_pts live in-band points (blind) and the memory does not show that sector's nearest
++    point beyond r_slow, returns [(d_v, -u)] with d_v = r_hard + v_cap / gain, so that
++    cap_velocity_sectors / cap_displacement_sectors limit the speed component along u to v_cap.
++    Otherwise []. It is a speed cap only: never fed to the clamp, push or brake; motion with no
++    component along u (e.g. away from a visible wall) is untouched."""
++    if v_cap <= 0.0 or gain <= 0.0:
++        return []
++    vx, vy = float(vel_xy[0]), float(vel_xy[1])
++    sp = math.hypot(vx, vy)
++    if sp <= v_cap or sp < 1e-6:
++        return []
++    ux, uy = vx / sp, vy / sp
++    if ux > cos_back:
++        return []
++    u = np.array([[ux, uy]])
++    sct = int(_sector_index(u, n_sectors)[0])
++    live = np.asarray(live_pts, dtype=np.float64).reshape(-1, 2)
++    if live.shape[0] and int((_sector_index(live, n_sectors) == sct).sum()) >= live_min_pts:
++        return []
++    mem = np.asarray(mem_pts, dtype=np.float64).reshape(-1, 2)
++    if mem.shape[0]:
++        m = mem[_sector_index(mem, n_sectors) == sct]
++        if m.shape[0] and float(np.hypot(m[:, 0], m[:, 1]).min()) >= r_slow:
++            return []
++    return [(r_hard + v_cap / gain, (-ux, -uy))]
++
++
++# ---------------------------------------------------------------------------------------------
++# 2026-11-20 WS-2 (PLANNING_DOCS/autonomy_fix_plan_2026-11-20.md): change the guard mechanism, not
++# its margins (hard_m / slow_m untouched). Every function below is used only when the guard's
++# clearance_ws2_enable flag (and the item's own key) is on; the old functions are unchanged.
++# ---------------------------------------------------------------------------------------------
++
++def wall_normal_sectors(pts, r_slow, n_sectors=12, spread_m=0.05, fit_r=0.25, max_rms=0.03,
++                        min_extent=0.05, support_m=0.08, dup_cos=0.985, dup_m=0.03,
++                        with_fitted=False):
++    """Drop-in replacement for sector_obstacles with wall normals instead of radial directions.
++
++    A flat wall fills several 30 deg sectors. In the oblique ones the nearest point is at the
++    sector edge, so sector_obstacles gives (distance to that point, radial direction): the
++    velocity cap and the brake then limit motion ALONG the wall and push sideways. Here, per
++    sector, the points within fit_r of that sector's nearest point are fitted with a line
++    (principal axes). If the fit is a clean line (rms across <= max_rms, extent >= min_extent)
++    and the foot of the perpendicular from the vehicle onto it has a scan point within support_m
++    (the wall really reaches the spot closest to the vehicle), the entry becomes
++    (perpendicular distance, wall normal). Otherwise (wall end, door jamb, pillar, corner, sparse
++    points) the sector_obstacles entry is kept, so an edge is still limited along its radial
++    direction. The perpendicular distance is never above the sector's own distance. Entries of
++    the same wall (normals within acos(dup_cos), distances within dup_m) are kept once, nearest
++    first, so the brake does not count one wall several times (only fitted entries are merged).
++    With scan noise the distance is min(perpendicular distance, the sector's nearest point).
++    Returns [(d, n_away)]; with_fitted=True: [(d, n_away, fitted)] (fitted = line-fit wall entry,
++    False = radial entry kept from sector_obstacles), for the 2026-11-20 fit margin."""
++    base = sector_obstacles(pts, r_slow, n_sectors, spread_m)
++    if not base or fit_r <= 0.0:
++        return [(d, n, False) for d, n in base] if with_fitted else base
++    d_all = np.hypot(pts[:, 0], pts[:, 1])
++    m = d_all < r_slow
++    p_in, d_in = pts[m], d_all[m]
++    k = _sector_index(p_in, n_sectors)
++    near_r = pts[d_all < r_slow + fit_r]
++    out = []
++    for sct in np.unique(k):
++        sel = k == sct
++        j = int(np.argmin(d_in[sel]))
++        p0 = p_in[sel][j]
++        d0, n0 = nearest_obstacle(p_in[sel], spread_m)
++        entry = (d0, n0)
++        q = near_r[((near_r - p0) ** 2).sum(axis=1) <= fit_r * fit_r]
++        if q.shape[0] >= 5:
++            mu = q.mean(axis=0)
++            cov = np.cov((q - mu).T)
++            w, v = np.linalg.eigh(cov)              # ascending
++            if (math.sqrt(max(w[0], 0.0)) <= max_rms
++                    and math.sqrt(max(w[1], 0.0)) >= min_extent):
++                nf = v[:, 0]
++                if float(nf @ (-mu)) < 0.0:
++                    nf = -nf
++                d_line = -float(mu @ nf)
++                if 0.0 < d_line <= d0 + 2.0 * max_rms:
++                    foot = -d_line * nf
++                    if float(((pts - foot) ** 2).sum(axis=1).min()) <= support_m * support_m:
++                        # never farther than the sector's own nearest point (scan noise)
++                        entry = (min(d_line, d0), (float(nf[0]), float(nf[1])), True)
++        out.append(entry if len(entry) == 3 else (entry[0], entry[1], False))
++    out.sort(key=lambda e: e[0])
++    kept = []
++    for d, n, fitted in out:
++        if fitted and any(fk and n[0] * nk[0] + n[1] * nk[1] >= dup_cos and abs(d - dk) <= dup_m
++                          for dk, nk, fk in kept):
++            continue                    # the same wall, already kept (nearer)
++        kept.append((d, n, fitted))
++    return kept if with_fitted else [(d, n) for d, n, _ in kept]
++
++
++def cap_speed(d, r_hard, r_slow, gain, knee_m=0.05, blend_m=0.20):
++    """C1 toward-wall speed limit as a function of the wall distance d.
++
++    s = d - r_hard, S = r_slow - r_hard:
++      s <= 0                 0
++      0 < s < knee_m         gain * s^2 / (2 knee_m)            (no corner at hard_m)
++      knee_m <= s            gain * (s - knee_m / 2)            (old slope; <= the old gain * s)
++      s > S - blend_m        + gain * (s - s_b)^2 / (S - s)     (s_b = S - blend_m; rises to
++                                                                 infinity at slow_m)
++      s >= S                 inf (no limit)
++    Value and slope are continuous everywhere below slow_m, and the limit grows without bound as
++    d -> slow_m, so a command of any finite speed is released (soft_limit below) before slow_m:
++    no step and no corner when a wall enters or leaves the slow zone. Below r_slow - blend_m the
++    limit is never above the old gain * (d - r_hard). knee_m <= 0 / blend_m <= 0 turn the knee /
++    the outer rise off (blend_m <= 0 gives the old on/off at slow_m)."""
++    s = d - r_hard
++    big_s = r_slow - r_hard
++    if s >= big_s:
++        return float('inf')
++    if s <= 0.0:
++        return 0.0
++    if knee_m > 0.0 and s < knee_m:
++        cap = gain * s * s / (2.0 * knee_m)
++    else:
++        cap = gain * (s - (knee_m / 2.0 if knee_m > 0.0 else 0.0))
++    if blend_m > 0.0:
++        s_b = big_s - blend_m
++        if s > s_b:
++            cap += gain * (s - s_b) ** 2 / max(big_s - s, 1e-9)
++    return max(0.0, cap)
++
++
++def soft_limit(v, cap, w=0.05):
++    """C1 soft minimum of v and cap: v for v <= cap - w, cap for v >= cap + w, and the quadratic
++    v - (v - cap + w)^2 / (4 w) in between. Never above cap, never above v, monotone in v. w <= 0
++    or cap infinite: plain min(v, cap)."""
++    if not math.isfinite(cap):
++        return v
++    if w <= 0.0:
++        return min(v, cap)
++    if v <= cap - w:
++        return v
++    if v >= cap + w:
++        return cap
++    e = v - cap + w
++    return v - e * e / (4.0 * w)
++
++
++def cap_velocity_smooth(vel_xy, d, n_away, r_hard, r_slow, gain, knee_m=0.05, blend_m=0.20,
++                        soft_mps=0.05):
++    """WS-2 velocity cap for one wall: only the component toward the wall (along -n_away) is
++    limited, to soft_limit(toward, cap_speed(d)); the along-wall and away components pass
++    unchanged. Continuous (C1) in d and in the commanded speed. Returns (vx, vy)."""
++    vx, vy = float(vel_xy[0]), float(vel_xy[1])
++    if n_away is None:
++        return vx, vy
++    toward = -(vx * n_away[0] + vy * n_away[1])
++    if toward <= 0.0:
++        return vx, vy
++    cap = cap_speed(d, r_hard, r_slow, gain, knee_m, blend_m)
++    out = soft_limit(toward, cap, soft_mps)
++    if out >= toward:
++        return vx, vy
++    ex = toward - out
++    return vx + ex * n_away[0], vy + ex * n_away[1]
++
++
++def cap_velocity_sectors_smooth(vel_xy, sectors, r_hard, r_slow, gain, knee_m=0.05,
++                                blend_m=0.20, soft_mps=0.05):
++    """cap_velocity_smooth for every sector obstacle (each limits only its own toward part)."""
++    v = (float(vel_xy[0]), float(vel_xy[1]))
++    for d, n in sectors:
++        v = cap_velocity_smooth(v, d, n, r_hard, r_slow, gain, knee_m, blend_m, soft_mps)
++    return v
++
++
++def limit_normal(cmd_xy, walls, r_hard, passes=3):
++    """WS-2 normal-only position limit (CLAMP): for every wall (d, n_away) the displacement
++    toward it is limited to d - r_hard (>= 0) by removing only the excess along -n_away; the
++    along-wall part of the command is kept. Repeated `passes` times for corners. Returns (x, y)."""
++    x, y = float(cmd_xy[0]), float(cmd_xy[1])
++    for _ in range(max(1, passes)):
++        moved = False
++        for d, n in walls:
++            if n is None:
++                continue
++            allow = max(0.0, d - r_hard)
++            t = -(x * n[0] + y * n[1])
++            if t > allow + 1e-9:
++                x += (t - allow) * n[0]
++                y += (t - allow) * n[1]
++                moved = True
++        if not moved:
++            break
++    return x, y
++
++
++def push_normal(cmd_xy, walls, r_push, r_hard, passes=3):
++    """WS-2 normal-only PUSH: every wall (d, n_away) closer than r_push gets an outward
++    displacement of at least r_push - d along n_away; every other wall keeps the CLAMP rule
++    (toward displacement <= d - r_hard). Only normal components are changed, the along-wall part
++    of the planner's command is kept. Returns (x, y)."""
++    x, y = float(cmd_xy[0]), float(cmd_xy[1])
++    for _ in range(max(1, passes)):
++        moved = False
++        for d, n in walls:
++            if n is None:
++                continue
++            out = x * n[0] + y * n[1]
++            if d < r_push:
++                need = r_push - d
++                if out < need - 1e-9:
++                    x += (need - out) * n[0]
++                    y += (need - out) * n[1]
++                    moved = True
++            else:
++                allow = max(0.0, d - r_hard)
++                if -out > allow + 1e-9:
++                    x += (-out - allow) * n[0]
++                    y += (-out - allow) * n[1]
++                    moved = True
++        if not moved:
++            break
++    return x, y
++
++
++def unseen_dirs(pts, n_sectors=12, min_pts=3):
++    """WS-2 (Opus MAJOR-5). Unit centre directions (body frame) of the n_sectors bins with fewer
++    than min_pts points in pts (the cropped in-band scan plus its memories): no recent LiDAR
++    return there (rear blind spot, or nothing within the crop range). Returns a list of (x, y)."""
++    pts = np.asarray(pts, dtype=np.float64).reshape(-1, 2)
++    cnt = (np.bincount(_sector_index(pts, n_sectors), minlength=n_sectors)
++           if pts.shape[0] else np.zeros(n_sectors, dtype=int))
++    out = []
++    for k in range(n_sectors):
++        if cnt[k] < min_pts:
++            a = -math.pi + (k + 0.5) * 2.0 * math.pi / n_sectors
++            out.append((math.cos(a), math.sin(a)))
++    return out
++
++
++def restrict_deviation(dev_xy, wall_normals, unseen, passes=3):
++    """WS-2 (Opus MAJOR-5). dev_xy: how far smoothing moved the setpoint away from the position
++    the clearance rules produced. Removes every component of it toward a wall (n_away in
++    wall_normals: dev . n_away must be >= 0) and toward an unseen bin (u in unseen:
++    dev . u must be <= 0), by projection; if a few passes do not satisfy every constraint (tight
++    combinations), the deviation is dropped altogether. Returns (x, y)."""
++    x, y = float(dev_xy[0]), float(dev_xy[1])
++    cons = [(-n[0], -n[1]) for n in wall_normals if n is not None] + list(unseen)
++    if not cons or (abs(x) < 1e-12 and abs(y) < 1e-12):
++        return x, y
++    for _ in range(max(1, passes)):
++        moved = False
++        for ux, uy in cons:
++            t = x * ux + y * uy
++            if t > 1e-12:
++                x -= t * ux
++                y -= t * uy
++                moved = True
++        if not moved:
++            return x, y
++    if any(x * ux + y * uy > 1e-9 for ux, uy in cons):
++        return 0.0, 0.0
++    return x, y
++
++
++def blend_protective(o_prev, o_tgt, k, normals, rate_max=0.0):
++    """WS-2 position-offset blend. o = o_prev + (o_tgt - o_prev) * k (first-order low-pass), with
++    the step limited to rate_max (> 0, metres per call), then every wall normal n_away in normals
++    on which the target is further out than the blend gets the target's component back at once
++    (protective changes are never delayed; only releases toward a wall and along-wall changes are
++    smoothed). Returns (x, y)."""
++    dx = (o_tgt[0] - o_prev[0]) * k
++    dy = (o_tgt[1] - o_prev[1]) * k
++    dn = math.hypot(dx, dy)
++    if rate_max > 0.0 and dn > rate_max:
++        dx, dy = dx * rate_max / dn, dy * rate_max / dn
++    x, y = o_prev[0] + dx, o_prev[1] + dy
++    for n in normals:
++        if n is None:
++            continue
++        gap = (o_tgt[0] - x) * n[0] + (o_tgt[1] - y) * n[1]
++        if gap > 0.0:
++            x += gap * n[0]
++            y += gap * n[1]
++    return x, y
+diff --git a/catkin_ws/src/nidar_safety/scripts/flight_envelope_guard.py b/catkin_ws/src/nidar_safety/scripts/flight_envelope_guard.py
+index 13e4f691..27008c87 100755
+--- a/catkin_ws/src/nidar_safety/scripts/flight_envelope_guard.py
++++ b/catkin_ws/src/nidar_safety/scripts/flight_envelope_guard.py
+@@ -29,6 +29,7 @@ if os.path.exists(catkin_py) and catkin_py not in sys.path:
+     sys.path.insert(0, catkin_py)
+ 
+ import csv
++import json
+ import math
+ import time
+ import numpy as np
+@@ -200,6 +201,18 @@ class FlightEnvelopeGuard:
+         self.max_accel_ff_z = rospy.get_param(param_ns + 'max_accel_ff_z', 0.5)
+         self.clearance_cloud_topic = rospy.get_param(param_ns + 'clearance_cloud_topic',
+                                                      '/cloud_registered_body')
++        # 2026-11-17 smooth B: smoothing of the clearance layer (jerky-motion diagnosis causes 2
++        # and 3). The class attributes below are the defaults (= 12 Nov behaviour); the yaml
++        # (nidar/guard/clearance in mission_config.yaml) turns the smoothing on.
++        for name in self._SMOOTH_B_PARAMS:
++            setattr(self, name, rospy.get_param(param_ns + name, getattr(type(self), name)))
++        # 2026-11-18 rear: rear blind spot of the pitched Mid-360 (class defaults below = off).
++        for name in self._REAR_PARAMS:
++            setattr(self, name, rospy.get_param(param_ns + name, getattr(type(self), name)))
++        # 2026-11-20 WS-2: guard mechanism (wall-normal-only limits, C1 cap, protective position
++        # smoothing). clearance_ws2_enable false = the behaviour before WS-2.
++        for name in self._WS2_PARAMS:
++            setattr(self, name, rospy.get_param(param_ns + name, getattr(type(self), name)))
+         self.clearance_pts = np.zeros((0, 2))
+         self.clearance_near = (float('inf'), None)   # nearest_obstacle(clearance_pts), per scan
+         self.clearance_sectors = []                  # clr.sector_obstacles, per scan
+@@ -344,6 +357,8 @@ class FlightEnvelopeGuard:
+             'sent_axc', 'sent_ayc', 'sent_azc',
+             'clr_dmin', 'clr_nx', 'clr_ny', 'clr_scan_age_s', 'clr_npts',
+             'clr_brake_ax', 'clr_brake_ay', 'clr_vn',
++            'fuel_yaw', 'sent_yaw', 'gap_hold', 'clr_brake_urgent', 'clr_pos_off_m',
++            'clr_rear_mem_n', 'clr_rear_cap',
+         ])
+         rospy.loginfo(f"[FlightEnvelopeGuard] Diagnostic log: {log_path}")
+ 
+@@ -370,6 +385,13 @@ class FlightEnvelopeGuard:
+         # ROS Publishers
+         self.pub_target = rospy.Publisher('/mavros/setpoint_raw/local', PositionTarget, queue_size=10)
+         self.pub_status = rospy.Publisher('/flight_envelope_guard/status', String, queue_size=10)
++        # 2026-11-18 GCS wall-closeness feed: small JSON String at 5 Hz, read-only view of the
++        # clearance state (never feeds back into any command). Separate timer, own try/except.
++        self.pub_clearance = rospy.Publisher('/nidar/guard/clearance', String, queue_size=1)
++        self.clearance_pub_rate = float(rospy.get_param(param_ns + 'clearance_pub_rate', 5.0))
++        if self.clearance_pub_rate > 0.0:
++            self.clearance_pub_timer = rospy.Timer(
++                rospy.Duration(1.0 / self.clearance_pub_rate), self._clearance_pub_cb)
+ 
+         # 20 Hz streaming timer for continuous PX4 OFFBOARD lock
+         timer_period = 1.0 / self.publish_rate if self.publish_rate > 0 else 0.05
+@@ -377,6 +399,73 @@ class FlightEnvelopeGuard:
+ 
+         rospy.on_shutdown(self.diag_file.close)
+ 
++    # 2026-11-17 smooth B parameter defaults: every one of these values reproduces the 12 Nov
++    # behaviour (legacy brake law, on/off accel cut, unfiltered cap, no position blend, no FF
++    # rate limit). __init__ overrides them from the yaml.
++    clearance_brake_v_dead = 0.05        # m/s dead band on the measured speed toward a wall
++    clearance_brake_dead_s_m = 0.0       # m before hard_m over which the dead band shrinks to 0
++    clearance_brake_a_on = 0.0           # m/s^2 stopping decel at which the ramped brake starts
++    clearance_brake_a_full = 0.0         # m/s^2 full brake (= stopping decel); 0 = legacy law
++    clearance_brake_t_lag_s = 0.0        # s latency allowance in the stopping distance
++    clearance_brake_tau_s = 0.0          # s low-pass on the brake vector; 0 = off
++    clearance_brake_jerk_on = 0.0        # m/s^3 brake onset rate; 0 = off
++    clearance_brake_jerk_off = 0.0       # m/s^3 brake release rate; 0 = off
++    clearance_brake_urgent_ttc_s = 0.35  # s; a wall closer than this in time bypasses the filter
++    clearance_brake_ahead_cos0 = 0.0     # direction weight 0 at cos(angle) <= cos0 ...
++    clearance_brake_ahead_cos1 = 0.0     # ... and 1 at >= cos1; cos1 <= cos0 = off
++    clearance_accel_ramp = False         # accel FF toward a wall: fade between slow and hard
++    clearance_cap_rise_mps = 0.0         # m/s max rise of the filtered wall distance; 0 = no filter
++    clearance_cap_alpha_up = 0.3         # fraction of a distance increase taken per scan
++    clearance_cap_hyst_m = 0.0           # m beyond slow_m an engaged sector stays engaged
++    clearance_pos_lead_s = 0.1           # s; toward-wall position offset = capped speed * this
++    clearance_pos_blend_tau_s = 0.0      # s blend of the sent position; 0 = off
++    clearance_ff_vel_rate = 0.0          # m/s^2 max change of the velocity FF (not into walls)
++    clearance_ff_jerk = 0.0              # m/s^3 max change of the accel FF (not into walls)
++    _SMOOTH_B_PARAMS = (
++        'clearance_brake_v_dead', 'clearance_brake_dead_s_m', 'clearance_brake_a_on',
++        'clearance_brake_a_full', 'clearance_brake_t_lag_s', 'clearance_brake_tau_s',
++        'clearance_brake_jerk_on', 'clearance_brake_jerk_off', 'clearance_brake_urgent_ttc_s',
++        'clearance_brake_ahead_cos0', 'clearance_brake_ahead_cos1', 'clearance_accel_ramp',
++        'clearance_cap_rise_mps', 'clearance_cap_alpha_up', 'clearance_cap_hyst_m',
++        'clearance_pos_lead_s', 'clearance_pos_blend_tau_s', 'clearance_ff_vel_rate',
++        'clearance_ff_jerk')
++    # 2026-11-18 rear: rear blind spot (Mid-360 pitched 20 deg nose-down: behind the vehicle the
++    # lowest ray is ~+13 deg, so a wall 0.45-0.85 m behind leaves no point in the z band). The
++    # defaults are neutral (= 17 Nov behaviour); the yaml turns the layers on. See clearance.py.
++    clearance_rear_cone_deg = 110.0      # |bearing| from the nose at which "rear" starts
++    clearance_rear_z_max_m = 0.15        # band top in the rear cone; <= z_max = off
++    clearance_rear_mem_s = 0.0           # s world-frame rear memory retention; 0 = off
++    clearance_rear_mem_voxel_m = 0.05    # m memory cell
++    clearance_rear_mem_radius_m = 2.0    # m kept around the vehicle
++    clearance_rear_mem_max = 4000        # cells, newest kept
++    clearance_rear_mem_clear_m = 0.10    # m a live return must lie beyond a cell to clear it
++    clearance_rear_cap_mps = 0.0         # m/s backward speed cap into a blind sector; 0 = off
++    clearance_rear_cap_deg = 110.0       # command direction this far off the heading = backward
++    _REAR_PARAMS = (
++        'clearance_rear_cone_deg', 'clearance_rear_z_max_m', 'clearance_rear_mem_s',
++        'clearance_rear_mem_voxel_m', 'clearance_rear_mem_radius_m', 'clearance_rear_mem_max',
++        'clearance_rear_mem_clear_m', 'clearance_rear_cap_mps', 'clearance_rear_cap_deg')
++    # 2026-11-20 WS-2 (PLANNING_DOCS/autonomy_fix_plan_2026-11-20.md, WS-2). The master flag's
++    # class default is off (= the 18 Nov behaviour, which the older unit tests exercise); the
++    # shipped yaml (nidar/guard/clearance in mission_config.yaml) turns it on. With the flag on,
++    # each item can still be switched off on its own (0 / false). hard_m / slow_m unchanged.
++    clearance_ws2_enable = False         # master flag; false = behaviour before WS-2
++    clearance_wall_fit_m = 0.25          # m: wall-normal sectors (line fit radius, clr.wall_normal_sectors); 0 = off
++    clearance_cap_knee_m = 0.05          # m: quadratic knee of the speed cap at hard_m (C1); 0 = off
++    clearance_cap_blend_m = 0.20         # m: below slow_m the cap rises smoothly to no limit; 0 = old on/off
++    clearance_cap_soft_mps = 0.05        # m/s: soft-min half-width of the cap; 0 = plain min
++    clearance_push_normal = True         # PUSH / CLAMP change only wall-normal components
++    clearance_pos_protect = True         # position smoothing never moves toward walls < slow_m / unseen bins
++    clearance_pos_rate_mps = 1.0         # m/s: max rate of the smoothed position offset (non-protective); 0 = off
++    clearance_unseen_min_pts = 3         # points per 30 deg bin below which the bin counts as unseen
++    clearance_brake_in_stop_s = 0.2      # s: inside hard_m the brake removes a creep within ~this; 0 = off
++    clearance_fit_margin_m = 0.0         # m added to hard_m for the velocity cap on line-fitted walls; 0 = off (follow-up 2)
++    _WS2_PARAMS = (
++        'clearance_ws2_enable', 'clearance_wall_fit_m', 'clearance_cap_knee_m',
++        'clearance_cap_blend_m', 'clearance_cap_soft_mps', 'clearance_push_normal',
++        'clearance_pos_protect', 'clearance_pos_rate_mps', 'clearance_unseen_min_pts',
++        'clearance_brake_in_stop_s', 'clearance_fit_margin_m')
++
+     def _init_clearance_runtime(self):
+         """Runtime state of the wall-contact fixes (also called by the unit tests)."""
+         self.pose_vel_c = None          # (vx, vy) camera_init, low-passed d/dt of the local pose (fallback)
+@@ -388,9 +477,95 @@ class FlightEnvelopeGuard:
+         self.clr_latched = False        # PUSH hysteresis (FUEL/accepted-command path)
+         self.clr_hold_latched = False   # PUSH hysteresis of the hold paths (separate state)
+         self._clr_brake_ctx = None      # (c, s, sectors, vm_b) of the last accepted-path filter call
++        self._clr_brake_margins = None  # 2026-11-20 WS-2: fit margins aligned with the brake ctx
+         self.clr_near_wall = False      # d_min < slow_m on the last filter call (yaw-rate cap)
+         self.clr_brake_w = (0.0, 0.0)   # braking accel (world), added after the FF cap
+         self.clr_diag_brake = None      # (brake_ax_c, brake_ay_c, max toward speed) of the last call
++        # 2026-11-17 smooth B runtime state
++        self.clearance_sectors_cap = []   # filtered sectors for the velocity cap (per scan)
++        self.clearance_sectors_brake = []  # 2026-11-20 WS-2: brake/cap list (fit margin applied)
++        self.clearance_brake_margins = None  # per-entry margins of clearance_sectors_brake
++        self._cap_prev = None             # (stamp_s, (x, y, yaw), filtered sectors) of the last scan
++        self._clr_pos_ctx = None          # (c, s, cap sectors, vel_b, r_slow_cap) of the last filter call
++        self.clr_pos_off = None           # world (dx, dy): sent position - FUEL position (blend state)
++        self.clr_pos_time = None
++        self.clr_brake_sm = clr.VectorSmoother()
++        self.clr_brake_time = None
++        self.clr_brake_urgent = False
++        self.ff_vel_sm = clr.VectorSmoother()
++        self.ff_acc_sm = clr.VectorSmoother()
++        self.ff_time = None
++        # 2026-11-18 rear runtime state
++        self.clearance_live_pts = np.zeros((0, 2))   # live crop of the last scan (before memories)
++        self.clr_rear_mem = clr.RearMemory()
++        self._rear_mem_last = None        # (stamp_s, (x, y, yaw)) of the last memory update
++        self.clr_rear_mem_n = 0           # remembered points merged into the last scan (diag)
++        self.clr_rear_cap = False         # backward cap applied on the last filter call (diag)
++        self.clr_code_last = None         # raw clearance code of the last accepted command (GCS feed)
++        self.clr_code_time = None         # rospy.Time of that command
++
++    @staticmethod
++    def _sector_mins(pts, n=12):
++        """Min range per sector, n sectors of 360/n deg, sector 0 centred on the nose, index
++        increasing counter-clockwise (towards the left, +y body). inf where a sector is empty."""
++        out = np.full(n, np.inf)
++        if pts is None or pts.shape[0] == 0:
++            return out
++        d = np.hypot(pts[:, 0], pts[:, 1])
++        k = np.floor(((np.arctan2(pts[:, 1], pts[:, 0]) + math.pi / n) % (2 * math.pi))
++                     / (2 * math.pi) * n).astype(int) % n
++        np.minimum.at(out, k, d)
++        return out
++
++    def clearance_snapshot(self):
++        """Dict for /nidar/guard/clearance (JSON). Read-only view of the clearance state:
++        d (nearest wall m or None), bear (deg, body frame, 0 = nose, +90 = left, None),
++        age (scan age s or None), active (clearance enabled and scan fresh), state, hard/slow,
++        cap/push/clamp/urgent/rear_cap flags, brake (m/s^2 magnitude), rear_n (remembered points
++        merged into the scan), sec (12 min ranges, sector 0 at the nose, +30 deg each, None =
++        nothing seen), mem (12 flags: that sector's minimum comes from the rear memory)."""
++        now = rospy.Time.now()
++        t = getattr(self, 'clearance_scan_time', None)
++        age = None if t is None or t.to_sec() == 0.0 else round((now - t).to_sec(), 3)
++        d, nrm = getattr(self, 'clearance_near', (float('inf'), None))
++        finite = d is not None and math.isfinite(d)
++        bear = None
++        if finite and nrm is not None:
++            bear = round(math.degrees(math.atan2(-nrm[1], -nrm[0])), 1)   # n_away -> to the wall
++        enable = bool(getattr(self, 'clearance_enable', True))
++        state = getattr(self, 'clearance_state', 'OK')
++        active = bool(enable and age is not None and clr.scan_is_fresh(age, self.clearance_stale_s)
++                      and state == 'OK')
++        sec, mem = [None] * 12, [0] * 12
++        if active:
++            comb = self._sector_mins(self.clearance_pts)
++            live = self._sector_mins(getattr(self, 'clearance_live_pts', None))
++            sec = [round(float(v), 2) if math.isfinite(v) else None for v in comb]
++            mem = [int(math.isfinite(c) and c < l - 1e-3) for c, l in zip(comb, live)]
++        code, ct = getattr(self, 'clr_code_last', None), getattr(self, 'clr_code_time', None)
++        code_fresh = code is not None and ct is not None and (now - ct).to_sec() < 0.5
++        bw = getattr(self, 'clr_brake_w', (0.0, 0.0))
++        return {
++            'd': round(d, 3) if finite else None, 'bear': bear, 'age': age,
++            'active': active, 'enabled': enable, 'state': state,
++            'hard': float(self.clearance_hard_m), 'slow': float(self.clearance_slow_m),
++            'cap': bool(active and (self.clearance_sectors or getattr(self, 'clr_near_wall', False))),
++            'push': bool(getattr(self, 'clr_latched', False) or getattr(self, 'clr_hold_latched', False)
++                         or (code_fresh and code == 'CLEARANCE_PUSH')),
++            'clamp': bool(code_fresh and code == 'CLEARANCE_CLAMP'),
++            'urgent': bool(getattr(self, 'clr_brake_urgent', False)),
++            'brake': round(math.hypot(bw[0], bw[1]), 3),
++            'rear_n': int(getattr(self, 'clr_rear_mem_n', 0)),
++            'rear_cap': bool(getattr(self, 'clr_rear_cap', False)),
++            'sec': sec, 'mem': mem,
++        }
++
++    def _clearance_pub_cb(self, _event):
++        try:
++            self.pub_clearance.publish(String(data=json.dumps(self.clearance_snapshot(),
++                                                              separators=(',', ':'))))
++        except Exception as exc:   # never let a display feed disturb the guard
++            rospy.logwarn_throttle(30.0, f"[FlightEnvelopeGuard] clearance feed: {exc}")
+ 
+     _DIAG_BASE_COLS = 24     # columns before the clr_* ones; short REJECT rows are padded to it
+ 
+@@ -410,9 +585,20 @@ class FlightEnvelopeGuard:
+             return ['', '', '', age, npts] + tail
+         return [round(d, 4), round(n[0], 4), round(n[1], 4), age, npts] + tail
+ 
+-    def _diag_row(self, row):
++    def _diag_row(self, row, fuel_yaw='', sent_yaw='', gap_hold=0):
++        """Base columns (padded), clr_* fields, then (2026-11-17 smooth B) fuel_yaw, sent_yaw,
++        gap_hold (1 = timer_cb hold publish), clr_brake_urgent, clr_pos_off_m, and (2026-11-18
++        rear) clr_rear_mem_n, clr_rear_cap."""
+         row = list(row) + [''] * (self._DIAG_BASE_COLS - len(row))
+-        self.diag_writer.writerow(row + self._clr_diag_fields())
++        off = getattr(self, 'clr_pos_off', None)
++        tail = [round(fuel_yaw, 4) if fuel_yaw != '' else '',
++                round(sent_yaw, 4) if sent_yaw != '' else '',
++                int(gap_hold),
++                int(bool(getattr(self, 'clr_brake_urgent', False))),
++                round(math.hypot(*off), 4) if off is not None else '',
++                int(getattr(self, 'clr_rear_mem_n', 0)),           # 2026-11-18 rear
++                int(bool(getattr(self, 'clr_rear_cap', False)))]
++        self.diag_writer.writerow(row + self._clr_diag_fields() + tail)
+ 
+     def camera_to_world(self, xc, yc, zc):
+         """Rigid transformation from camera_init to Gazebo world frame.
+@@ -518,16 +704,127 @@ class FlightEnvelopeGuard:
+         h = self.current_pose.pose.position.z if self.current_pose is not None else None
+         self.clearance_z_min_used = clr.effective_z_min(
+             self.clearance_z_min_m, h, self.clearance_low_alt_m)
+-        self.clearance_pts = clr.crop_scan(cloud_to_xyz(msg),
+-                                           body_half_m=self.clearance_body_half_m,
+-                                           z_min_m=self.clearance_z_min_used,
+-                                           z_max_m=self.clearance_z_max_m,
+-                                           r_min_m=self.clearance_r_min_m)
++        # 2026-11-18 rear: in the rear cone the band top is clearance_rear_z_max_m (crop_scan_rear;
++        # equal to crop_scan while that is <= z_max).
++        live = clr.crop_scan_rear(cloud_to_xyz(msg), math.radians(self.clearance_rear_cone_deg),
++                                  self.clearance_rear_z_max_m,
++                                  body_half_m=self.clearance_body_half_m,
++                                  z_min_m=self.clearance_z_min_used,
++                                  z_max_m=self.clearance_z_max_m,
++                                  r_min_m=self.clearance_r_min_m)
+         stamp = msg.header.stamp
+         self.clearance_scan_time = stamp if stamp.to_sec() > 0.0 else rospy.Time.now()
++        self._process_scan(live)
++
++    def _process_scan(self, live):
++        """Per-scan work after the crop: 1 s scan memory, 2026-11-18 rear memory, nearest point,
++        sectors. live: (M,2) cropped body-frame points of this scan (stamp already set)."""
++        self.clearance_live_pts = live
++        self.clearance_pts = live
+         self._remember_and_merge_scan()
++        self._rear_memory_merge()
+         self.clearance_near = clr.nearest_obstacle(self.clearance_pts)
+-        self.clearance_sectors = clr.sector_obstacles(self.clearance_pts, self.clearance_slow_m)
++        self._update_sectors()
++
++    def _rear_memory_merge(self):
++        """2026-11-18 rear. Update the world-frame rear memory (clr.RearMemory) with this scan's
++        live in-band points at the LIO pose and append the remembered points for the rear-cone
++        bins the live scan has no point in. Reset on a pose jump (_pose_consistent), on a scan gap
++        over 1 s and without a pose. clearance_rear_mem_s <= 0 = off."""
++        mem = self.clr_rear_mem
++        self.clr_rear_mem_n = 0
++        pose = self._body_pose_c()
++        if self.clearance_rear_mem_s <= 0.0 or pose is None:
++            mem.reset()
++            self._rear_mem_last = None
++            return
++        mem.keep_s = self.clearance_rear_mem_s
++        mem.voxel_m = self.clearance_rear_mem_voxel_m
++        mem.radius_m = self.clearance_rear_mem_radius_m
++        mem.max_voxels = int(self.clearance_rear_mem_max)
++        mem.clear_margin_m = self.clearance_rear_mem_clear_m
++        mem.cone_rad = math.radians(self.clearance_rear_cone_deg)
++        mem.body_half_m = self.clearance_body_half_m
++        now_s = self.clearance_scan_time.to_sec()
++        last = self._rear_mem_last
++        if last is not None and (not 0.0 <= now_s - last[0] <= 1.0
++                                 or not self._pose_consistent(last[1], last[0], pose, now_s)):
++            mem.reset()
++        self._rear_mem_last = (now_s, pose)
++        live = self.clearance_live_pts
++        mem.update(live, pose, now_s)
++        extra = mem.points_body(pose, live, now_s)
++        self.clr_rear_mem_n = int(extra.shape[0])
++        if extra.shape[0]:
++            self.clearance_pts = np.concatenate([self.clearance_pts, extra], axis=0)
++
++    def _update_sectors(self):
++        """Per-scan sector obstacles. clearance_sectors (raw, d < slow_m) feed the clamp, brake,
++        accel cap and yaw cap exactly as before. 2026-11-17 smooth B: with clearance_cap_rise_mps
++        > 0 the velocity cap uses clearance_sectors_cap instead, filtered scan to scan
++        (clr.filter_sectors: a closer wall at once, a farther one slowly; engage/release
++        hysteresis clearance_cap_hyst_m beyond slow_m)."""
++        hyst = max(0.0, self.clearance_cap_hyst_m) if self.clearance_cap_rise_mps > 0.0 else 0.0
++        margin = 0.0
++        if self._ws2_on('clearance_wall_fit_m'):
++            # 2026-11-20 WS-2: wall normals instead of radial directions in the oblique sectors
++            # of a flat wall (those limited motion ALONG the wall); edges / pillars unchanged.
++            margin = max(0.0, float(getattr(self, 'clearance_fit_margin_m', 0.0)))
++            wide3 = clr.wall_normal_sectors(self.clearance_pts,
++                                            self.clearance_slow_m + hyst + margin,
++                                            fit_r=float(self.clearance_wall_fit_m),
++                                            with_fitted=True)
++            wide = [(d, n) for d, n, _ in wide3 if d < self.clearance_slow_m + hyst]
++        else:
++            wide = clr.sector_obstacles(self.clearance_pts, self.clearance_slow_m + hyst)
++        self.clearance_sectors = [(d, n) for d, n in wide if d < self.clearance_slow_m]
++        # 2026-11-20 WS-2 fit margin: the brake and the velocity cap see line-fitted walls
++        # clearance_fit_margin_m closer (= they stop / cap at hard_m + margin there); clamp, push,
++        # accel cap and radial entries (jambs, posts, corners) keep the true distance / hard_m.
++        # The wider search (slow_m + margin) keeps the cap continuous where a shifted wall enters.
++        if margin > 0.0:
++            shifted = [(max(d - margin, 1e-3) if f else d, n, margin if f else 0.0)
++                       for d, n, f in wide3
++                       if (d - margin if f else d) < self.clearance_slow_m + hyst]
++            wide = [(d, n) for d, n, _ in shifted]
++            keep = [e for e in shifted if e[0] < self.clearance_slow_m]
++            self.clearance_sectors_brake = [(d, n) for d, n, _ in keep]
++            self.clearance_brake_margins = [m for _, _, m in keep]
++        else:
++            self.clearance_sectors_brake = self.clearance_sectors
++            self.clearance_brake_margins = None
++        # One atomic attribute for the FUEL thread: list and margins always from the same scan.
++        self.clearance_brake_pair = (self.clearance_sectors_brake, self.clearance_brake_margins)
++        if self.clearance_cap_rise_mps <= 0.0:
++            self.clearance_sectors_cap = self.clearance_sectors_brake
++            self._cap_prev = None
++            return
++        pose = self._body_pose_c()
++        now_s = self.clearance_scan_time.to_sec()
++        prev = None
++        if pose is not None and self._cap_prev is not None:
++            t0, pose0, sec0 = self._cap_prev
++            if 0.0 <= now_s - t0 <= 0.5 and self._pose_consistent(pose0, t0, pose, now_s):
++                prev = clr.transform_sectors(sec0, pose0, pose,
++                                             as_lines=self._ws2_on('clearance_wall_fit_m'))
++            dt = now_s - t0
++        else:
++            dt = 0.0
++        filt = clr.filter_sectors(wide, prev, self.clearance_slow_m, hyst,
++                                  self.clearance_cap_alpha_up, self.clearance_cap_rise_mps,
++                                  dt)
++        self.clearance_sectors_cap = filt
++        self._cap_prev = (now_s, pose, filt) if pose is not None else None
++
++    def _pose_consistent(self, last, last_t, pose, now_s):
++        """False on a pose jump (LIO reset / correction) between two scans: more than 0.3 m beyond
++        the expected v*dt, or more than 0.15 rad of yaw. Stored body-frame data no longer lines up."""
++        v = self._measured_velocity_c()
++        spd = math.hypot(*v) if v is not None else 0.0
++        dt = max(0.0, now_s - last_t)
++        dyaw = abs((pose[2] - last[2] + math.pi) % (2 * math.pi) - math.pi)
++        return not (math.hypot(pose[0] - last[0], pose[1] - last[1]) > 0.3 + spd * dt
++                    or dyaw > 0.15)
+ 
+     def _body_pose_c(self):
+         """(x, y, yaw) of the vehicle in camera_init, None without a pose."""
+@@ -578,6 +875,21 @@ class FlightEnvelopeGuard:
+         d, n = self.clearance_near
+         return [(d, n)] if n is not None else []
+ 
++    def _ws2_on(self, item=None):
++        """2026-11-20 WS-2: master flag and, with item given, that item's own key (truthy)."""
++        if not getattr(self, 'clearance_ws2_enable', False):
++            return False
++        return True if item is None else bool(getattr(self, item, False))
++
++    def _ws2_cap_shape(self):
++        """(knee_m, blend_m, soft_mps) for clr.cap_velocity_sectors_smooth, None = old cap."""
++        if not self._ws2_on():
++            return None
++        shape = (max(0.0, float(self.clearance_cap_knee_m)),
++                 max(0.0, float(self.clearance_cap_blend_m)),
++                 max(0.0, float(self.clearance_cap_soft_mps)))
++        return shape if any(v > 0.0 for v in shape) else None
++
+     def _clearance_filter(self, pose_w, xw, yw, vx_w, vy_w, ax_w=0.0, ay_w=0.0):
+         """Apply the body-frame clearance rules to a world-frame setpoint and velocity.
+ 
+@@ -590,6 +902,8 @@ class FlightEnvelopeGuard:
+         self.clr_brake_w = (0.0, 0.0)
+         self.clr_diag_brake = None
+         self._clr_brake_ctx = None
++        self._clr_brake_margins = None
++        self._clr_pos_ctx = None
+         if not self.clearance_enable:
+             self.clearance_state = 'OFF'
+             self.clr_latched = False
+@@ -628,12 +942,43 @@ class FlightEnvelopeGuard:
+             vm_w = (-vm_c[1], vm_c[0])
+             vm_b = (c * vm_w[0] + s * vm_w[1], -s * vm_w[0] + c * vm_w[1])
+         sectors = self._sectors()
+-        cap_sectors = clr.predict_sectors(sectors, vm_b, self.clearance_lookahead_s)
++        # 2026-11-20 WS-2 fit margin (default 0 since follow-up 2): only the velocity cap uses the
++        # margin-shifted list; the brake always uses the true-distance sectors.
++        sectors_bc, margins_bc = sectors, None
++        if (self._ws2_on('clearance_wall_fit_m') and getattr(self, 'clearance_fit_margin_m', 0.0) > 0.0
++                and getattr(self, 'clearance_brake_pair', (None, None))[0]):
++            sectors_bc, margins_bc = self.clearance_brake_pair
++        # 2026-11-17 smooth B: the velocity cap runs on the scan-filtered sectors (with the
++        # engage/release hysteresis beyond slow_m) when enabled; the clamp/push are unchanged.
++        r_slow_cap = self.clearance_slow_m
++        cap_base = sectors_bc
++        if self.clearance_cap_rise_mps > 0.0 and getattr(self, 'clearance_sectors_cap', None):
++            cap_base = self.clearance_sectors_cap
++            r_slow_cap = self.clearance_slow_m + max(0.0, self.clearance_cap_hyst_m)
++        cap_sectors = clr.predict_sectors(cap_base, vm_b, self.clearance_lookahead_s)
++        # 2026-11-18 rear: backward-motion limit. A command more than clearance_rear_cap_deg off
++        # the heading into a sector with no live in-band data (and no remembered wall beyond
++        # slow_m there) gets a virtual cap sector: speed along it <= clearance_rear_cap_mps. Speed
++        # cap only (velocity FF, position lead, FF limiter); never the clamp, push or brake; not
++        # while a push is due (motion away from a wall inside hard_m is never capped).
++        r_push = self.clearance_hard_m + (self.clearance_release_m if self.clr_latched else 0.0)
++        rear_cap = []
++        if self.clearance_rear_cap_mps > 0.0 and self.clearance_near[0] >= r_push:
++            rear_cap = clr.rear_cap_sectors(
++                vel_b, getattr(self, 'clearance_live_pts', self.clearance_pts), self.clearance_pts,
++                self.clearance_hard_m, self.clearance_slow_m, self.clearance_gain,
++                self.clearance_rear_cap_mps, math.cos(math.radians(self.clearance_rear_cap_deg)))
++        self.clr_rear_cap = bool(rear_cap)
++        if rear_cap:
++            cap_sectors = list(cap_sectors) + rear_cap
+         cmd_o, vel_o, code = clr.apply_clearance(
+             self.clearance_pts, cmd_b, vel_b,
+-            self.clearance_hard_m, self.clearance_slow_m, self.clearance_gain,
++            self.clearance_hard_m, r_slow_cap, self.clearance_gain,
+             near=self.clearance_near, sectors=cap_sectors,
+-            release_m=self.clearance_release_m, latched=self.clr_latched)
++            release_m=self.clearance_release_m, latched=self.clr_latched,
++            cap_shape=self._ws2_cap_shape(),
++            walls=list(sectors) if self._ws2_on('clearance_push_normal') else None)
++        self._clr_pos_ctx = (c, s, cap_sectors, vel_b, r_slow_cap, list(sectors) + rear_cap)
+         self.clr_latched = code == clr.CODE_PUSH      # only the push is latched (doors stay passable)
+         self.clr_near_wall = self.clearance_near[0] < self.clearance_yaw_cap_m
+         if code is not None:
+@@ -644,14 +989,21 @@ class FlightEnvelopeGuard:
+                 1.0, f"[FlightEnvelopeGuard] {code}: requested body=({cmd_b[0]:.2f},{cmd_b[1]:.2f}) "
+                      f"-> ({cmd_o[0]:.2f},{cmd_o[1]:.2f}); {self.clearance_event_count} so far")
+         acc_b = (c * ax_w + s * ay_w, -s * ax_w + c * ay_w)
+-        acc_o = clr.cap_accel_sectors(acc_b, sectors, self.clearance_slow_m)
++        acc_o = clr.cap_accel_sectors(acc_b, sectors, self.clearance_slow_m,
++                                      self.clearance_hard_m if self.clearance_accel_ramp else None)
+         if acc_o != acc_b:
+             ax_w = c * acc_o[0] - s * acc_o[1]
+             ay_w = s * acc_o[0] + c * acc_o[1]
+         # Braking accel from the measured speed toward each wall is NOT added here: the caller
+         # adds it (clearance_brake) after the feed-forward cap, from the post-cap accel, so that
+         # cap cannot clip it.
+-        self._clr_brake_ctx = (c, s, sectors, vm_b)
++        # 2026-11-20 WS-2 follow-up 2 (batch s4): the brake is the round-B (17 Nov) smoothed brake
++        # again, on the wall-normal sectors at their TRUE distances: no fit margin, no scan-age
++        # prediction (both made it engage far from walls in s4). Only addition kept: the minimum
++        # decel inside hard_m (clearance_brake_in_stop_s), which never acts outside hard_m.
++        brake_sectors = sectors
++        self._clr_brake_ctx = (c, s, brake_sectors, vm_b)
++        self._clr_brake_margins = None             # follow-up 2: the brake gets no fit margin
+         vn = clr.max_toward_speed(vm_b, sectors) if vm_b is not None else 0.0
+         self.clr_diag_brake = (0.0, 0.0, vn)
+         if vel_o != vel_b:
+@@ -663,16 +1015,231 @@ class FlightEnvelopeGuard:
+         """Braking accel (world) given the final (post feed-forward cap) accel, using the context
+         of the last _clearance_filter call. Updates clr_brake_w / the diag fields."""
+         ctx = self._clr_brake_ctx
++        now_s = rospy.Time.now().to_sec()
++        self.clr_brake_urgent = False
+         if ctx is None:
++            self.clr_brake_sm.reset()
++            self.clr_brake_time = None
+             return 0.0, 0.0
+         c, s, sectors, vm_b = ctx
+         acc_b = (c * ax_w + s * ay_w, -s * ax_w + c * ay_w)
+-        br = clr.brake_accel(acc_b, vm_b, sectors, self.clearance_hard_m, self.clearance_brake_acc_max)
+-        self.clr_brake_w = (c * br[0] - s * br[1], s * br[0] + c * br[1])
++        if self.clearance_brake_a_full > 0.0:
++            # 2026-11-17 smooth B: bounded ramped stopping law (clr.brake_accel_smooth).
++            bx, by, urgent = clr.brake_accel_smooth(
++                acc_b, vm_b, sectors, self.clearance_hard_m, self.clearance_brake_acc_max,
++                self.clearance_brake_a_on, self.clearance_brake_a_full,
++                t_lag=self.clearance_brake_t_lag_s, v_dead=self.clearance_brake_v_dead,
++                dead_s_m=self.clearance_brake_dead_s_m, cos0=self.clearance_brake_ahead_cos0,
++                cos1=self.clearance_brake_ahead_cos1, urgent_ttc=self.clearance_brake_urgent_ttc_s,
++                in_stop_s=(max(0.0, float(self.clearance_brake_in_stop_s))
++                           if self._ws2_on() else 0.0),
++                margins=getattr(self, '_clr_brake_margins', None))
++            br = (bx, by)
++        else:
++            br = clr.brake_accel(acc_b, vm_b, sectors, self.clearance_hard_m,
++                                 self.clearance_brake_acc_max, v_dead=self.clearance_brake_v_dead)
++            urgent = False
++        raw_w = (c * br[0] - s * br[1], s * br[0] + c * br[1])
++        sm = self.clr_brake_sm
++        sm.tau_s = self.clearance_brake_tau_s
++        sm.rate_on, sm.rate_off = self.clearance_brake_jerk_on, self.clearance_brake_jerk_off
++        smoothing = sm.tau_s > 0.0 or sm.rate_on > 0.0 or sm.rate_off > 0.0
++        last = self.clr_brake_time
++        fresh = last is None or not 0.0 <= now_s - last <= 0.5
++        if not smoothing:
++            out = raw_w
++        elif urgent:
++            out = sm.reset(raw_w)       # genuine stop (inside hard_m / within urgent_ttc_s): at once
++        elif fresh:
++            sm.reset((0.0, 0.0))        # (re)start from no brake, one command period
++            out = sm.step(raw_w, 0.01)
++        else:
++            out = sm.step(raw_w, now_s - last)
++        self.clr_brake_time = now_s
++        self.clr_brake_urgent = urgent
++        self.clr_brake_w = (out[0], out[1])
+         vn = self.clr_diag_brake[2] if self.clr_diag_brake is not None else 0.0
+         self.clr_diag_brake = (self.clr_brake_w[1], -self.clr_brake_w[0], vn)
+         return self.clr_brake_w
+ 
++    def _smooth_position(self, pose_w, p_fuel, p_clr, code):
++        """2026-11-17 smooth B (item 4). Continuous sent position for accepted commands.
++
++        p_fuel: FUEL's position after the bounds clamp and step limiter; p_clr: the clearance
++        filter's result (FUEL's position, or the CLAMP point). The target is p_clr with the
++        toward-wall part of its displacement from the vehicle limited to the capped toward speed
++        x clearance_pos_lead_s (clr.cap_displacement_sectors: PX4's position term no longer pushes
++        into a wall the velocity cap is holding the vehicle off). The sent position is
++        p_fuel + offset, the offset blending toward (target - p_fuel) with
++        clearance_pos_blend_tau_s, so it neither jumps between "near the vehicle" and "FUEL's
++        point" nor lags FUEL while the offset is zero. Then, as a hard backstop, the blended point
++        is clamped exactly like apply_clearance does (segment from the vehicle never closer than
++        hard_m) and step-limited to max_setpoint_step_m from the vehicle.
++        PUSH (inside hard_m) is returned unchanged, at once; off / inactive: p_clr unchanged."""
++        tau = self.clearance_pos_blend_tau_s
++        ctx = getattr(self, '_clr_pos_ctx', None)
++        now_s = rospy.Time.now().to_sec()
++        if tau <= 0.0 or ctx is None or pose_w is None:
++            self.clr_pos_off = None
++            self.clr_pos_time = None
++            return p_clr
++        if self._ws2_on('clearance_pos_protect'):
++            return self._smooth_position_ws2(pose_w, p_fuel, p_clr, code, ctx, tau, now_s)
++        if code == clr.CODE_PUSH:
++            # Emergency: the push point as is; the blend continues from it afterwards.
++            self.clr_pos_off = (p_clr[0] - p_fuel[0], p_clr[1] - p_fuel[1])
++            self.clr_pos_time = now_s
++            return p_clr
++        c, s, cap_sectors, vel_b, r_slow_cap, _ = ctx
++        dx, dy = p_clr[0] - pose_w[0], p_clr[1] - pose_w[1]
++        cmd_b = (c * dx + s * dy, -s * dx + c * dy)
++        cmd_b = clr.cap_displacement_sectors(cmd_b, vel_b, cap_sectors, self.clearance_hard_m,
++                                             r_slow_cap, self.clearance_gain,
++                                             self.clearance_pos_lead_s)
++        tx = pose_w[0] + c * cmd_b[0] - s * cmd_b[1]
++        ty = pose_w[1] + s * cmd_b[0] + c * cmd_b[1]
++        o_tgt = (tx - p_fuel[0], ty - p_fuel[1])
++        o_prev = self.clr_pos_off
++        last = self.clr_pos_time
++        if o_prev is None or last is None or not 0.0 <= now_s - last <= 0.5:
++            o_prev = (0.0, 0.0)          # (re)start on FUEL's point; the clamp below still binds
++            dt = 0.01
++        else:
++            dt = now_s - last
++        k = dt / (tau + dt) if dt > 0.0 else 0.0
++        o = (o_prev[0] + (o_tgt[0] - o_prev[0]) * k, o_prev[1] + (o_tgt[1] - o_prev[1]) * k)
++        px, py = p_fuel[0] + o[0], p_fuel[1] + o[1]
++        # Backstop 1: same clamp as apply_clearance (never trade protection for smoothness).
++        dx, dy = px - pose_w[0], py - pose_w[1]
++        b = (c * dx + s * dy, -s * dx + c * dy)
++        b2, clamped = clr.clamp_segment(self.clearance_pts, b, self.clearance_hard_m)
++        if clamped:
++            px = pose_w[0] + c * b2[0] - s * b2[1]
++            py = pose_w[1] + s * b2[0] + c * b2[1]
++        # Backstop 2: world bounds and the 0.5 m step limiter.
++        px = min(max(px, self.eff_xw_min), self.eff_xw_max)
++        py = min(max(py, self.eff_yw_min), self.eff_yw_max)
++        (px, py), _ = limit_setpoint_step((pose_w[0], pose_w[1]), (px, py),
++                                          self.max_setpoint_step_m)
++        self.clr_pos_off = (px - p_fuel[0], py - p_fuel[1])
++        self.clr_pos_time = now_s
++        return px, py
++
++    def _smooth_position_ws2(self, pose_w, p_fuel, p_clr, code, ctx, tau, now_s):
++        """2026-11-20 WS-2 version of _smooth_position (clearance_pos_protect, Opus MAJOR-5).
++
++        Target: p_clr, with the toward-wall displacement cap (cap_displacement_sectors, C1 cap
++        shape) except on a PUSH. The offset (sent - FUEL) follows the target's offset through a
++        first-order blend (clearance_pos_blend_tau_s) whose step is rate-limited to
++        clearance_pos_rate_mps; along every wall normal (sector walls < slow_m, the rear-cap
++        direction, and on a PUSH the nearest wall) on which the target is further out, the
++        target's component is taken at once (clr.blend_protective). This now includes the PUSH:
++        its outward correction is immediate, its along-wall part and its release are smoothed.
++        MAJOR-5: the deviation of the result from the target never points toward a wall closer
++        than slow_m nor toward a 30 deg bin with fewer than clearance_unseen_min_pts recent
++        in-band returns (live + memories: rear blind spot, nothing in range); such components are
++        removed (clr.restrict_deviation). Then the same hard backstops as _smooth_position."""
++        c, s, cap_sectors, vel_b, r_slow_cap, walls = ctx
++        rot = lambda v: (c * v[0] - s * v[1], s * v[0] + c * v[1])     # body -> world
++        if code == clr.CODE_PUSH:
++            tx, ty = float(p_clr[0]), float(p_clr[1])
++        else:
++            dx, dy = p_clr[0] - pose_w[0], p_clr[1] - pose_w[1]
++            cmd_b = (c * dx + s * dy, -s * dx + c * dy)
++            cmd_b = clr.cap_displacement_sectors(cmd_b, vel_b, cap_sectors, self.clearance_hard_m,
++                                                 r_slow_cap, self.clearance_gain,
++                                                 self.clearance_pos_lead_s,
++                                                 cap_shape=self._ws2_cap_shape())
++            tx = pose_w[0] + c * cmd_b[0] - s * cmd_b[1]
++            ty = pose_w[1] + s * cmd_b[0] + c * cmd_b[1]
++        normals = [rot(n) for _, n in walls if n is not None]
++        near_n = self.clearance_near[1]
++        if code == clr.CODE_PUSH and near_n is not None:
++            normals.append(rot(near_n))
++        o_tgt = (tx - p_fuel[0], ty - p_fuel[1])
++        o_prev = self.clr_pos_off
++        last = self.clr_pos_time
++        if o_prev is None or last is None or not 0.0 <= now_s - last <= 0.5:
++            o_prev = (0.0, 0.0)          # (re)start on FUEL's point; the protective restore binds
++            dt = 0.01
++        else:
++            dt = now_s - last
++        k = dt / (tau + dt) if dt > 0.0 else 0.0
++        rate = max(0.0, float(self.clearance_pos_rate_mps)) * dt
++        o = clr.blend_protective(o_prev, o_tgt, k, normals, rate)
++        dev = (p_fuel[0] + o[0] - tx, p_fuel[1] + o[1] - ty)
++        unseen = [rot(u) for u in clr.unseen_dirs(self.clearance_pts, 12,
++                                                    int(self.clearance_unseen_min_pts))]
++        dev = clr.restrict_deviation(dev, normals, unseen)
++        px, py = tx + dev[0], ty + dev[1]
++        # Backstop 1: same clamp as apply_clearance (never trade protection for smoothness). On a
++        # PUSH the vehicle is inside hard_m: the segment may not come closer than it already is,
++        # and if the smoothed point fails that, the push point itself is sent (shortening it
++        # could cut its outward part).
++        dx, dy = px - pose_w[0], py - pose_w[1]
++        b = (c * dx + s * dy, -s * dx + c * dy)
++        if code == clr.CODE_PUSH:
++            r_cur = max(self.clearance_near[0] - 0.005, 0.0)
++            _, clamped = clr.clamp_segment(self.clearance_pts, b, r_cur)
++            if clamped:
++                px, py = tx, ty
++        else:
++            b2, clamped = clr.clamp_segment(self.clearance_pts, b, self.clearance_hard_m)
++            if clamped:
++                px = pose_w[0] + c * b2[0] - s * b2[1]
++                py = pose_w[1] + s * b2[0] + c * b2[1]
++        # Backstop 2: world bounds and (not on a PUSH, as before) the 0.5 m step limiter.
++        px = min(max(px, self.eff_xw_min), self.eff_xw_max)
++        py = min(max(py, self.eff_yw_min), self.eff_yw_max)
++        if code != clr.CODE_PUSH:
++            (px, py), _ = limit_setpoint_step((pose_w[0], pose_w[1]), (px, py),
++                                              self.max_setpoint_step_m)
++        self.clr_pos_off = (px - p_fuel[0], py - p_fuel[1])
++        self.clr_pos_time = now_s
++        return px, py
++
++    def _world_sectors(self):
++        """Raw sector walls (d < slow_m) of the last filter call with normals in world axes, plus
++        (2026-11-18 rear) the virtual backward-cap sector when it applied, so the FF limiter passes
++        that slow-down at once like any other protective change."""
++        ctx = getattr(self, '_clr_pos_ctx', None)
++        if ctx is None:
++            return []
++        c, s, _, _, _, sectors = ctx
++        return [(d, (c * n[0] - s * n[1], s * n[0] + c * n[1])) for d, n in sectors
++                if n is not None]
++
++    def _limit_ff(self, vx_w, vy_w, ax_w, ay_w, code):
++        """2026-11-17 smooth B (item 5). Rate limits on the horizontal feed-forward the guard
++        sends (PX4 offboard applies none): velocity change <= clearance_ff_vel_rate m/s^2,
++        acceleration change <= clearance_ff_jerk m/s^3. clr.limit_toward then restores every
++        component that is protective (less speed / accel toward a wall within slow_m, more
++        away), so slowing for a wall, the velocity cap and the brake onset are never delayed;
++        only motion into walls, release and along-wall changes are smoothed.
++        Only with a live clearance check (scan fresh, not landing): otherwise, and on a PUSH,
++        the command passes unchanged and the limiter restarts from it."""
++        now_s = rospy.Time.now().to_sec()
++        on = ((self.clearance_ff_vel_rate > 0.0 or self.clearance_ff_jerk > 0.0)
++              and getattr(self, '_clr_pos_ctx', None) is not None and not self.landing)
++        last = self.ff_time
++        self.ff_time = now_s
++        if (not on or code == clr.CODE_PUSH or last is None
++                or not 0.0 <= now_s - last <= 0.5):
++            self.ff_vel_sm.reset((vx_w, vy_w))
++            self.ff_acc_sm.reset((ax_w, ay_w))
++            return vx_w, vy_w, ax_w, ay_w
++        dt = now_s - last
++        walls = self._world_sectors()
++        vs, as_ = self.ff_vel_sm, self.ff_acc_sm
++        vs.tau_s = as_.tau_s = 0.0
++        vs.rate_on = vs.rate_off = self.clearance_ff_vel_rate
++        as_.rate_on = as_.rate_off = self.clearance_ff_jerk
++        v = clr.limit_toward(vs.step((vx_w, vy_w), dt), (vx_w, vy_w), walls)
++        a = clr.limit_toward(as_.step((ax_w, ay_w), dt), (ax_w, ay_w), walls)
++        vs.reset(v)
++        as_.reset(a)
++        return v[0], v[1], a[0], a[1]
++
+     def _clearance_hold_xy(self, pose_w, xw, yw):
+         """Clearance (clamp / push) for a position-only hold point, world frame, zero velocity.
+         Never while landing (the filter returns unchanged there); callers skip stop states."""
+@@ -681,14 +1248,15 @@ class FlightEnvelopeGuard:
+             return xw, yw          # on the ground / not flying: the pre-flight stream is untouched
+         # Own state: a hold call must not touch the FUEL path's latch / near-wall / brake state.
+         keep = (self.clr_latched, self.clr_near_wall, self.clr_brake_w, self.clr_diag_brake,
+-                self._clr_brake_ctx)
++                self._clr_brake_ctx, getattr(self, '_clr_pos_ctx', None),
++                getattr(self, 'clr_rear_cap', False))
+         self.clr_latched = self.clr_hold_latched
+         try:
+             xw2, yw2, _, _, _, _, _ = self._clearance_filter(pose_w, xw, yw, 0.0, 0.0)
+             self.clr_hold_latched = self.clr_latched
+         finally:
+             (self.clr_latched, self.clr_near_wall, self.clr_brake_w, self.clr_diag_brake,
+-             self._clr_brake_ctx) = keep
++             self._clr_brake_ctx, self._clr_pos_ctx, self.clr_rear_cap) = keep
+         # A push must not move the hold point past the world envelope.
+         xw2 = min(max(xw2, self.eff_xw_min), self.eff_xw_max)
+         yw2 = min(max(yw2, self.eff_yw_min), self.eff_yw_max)
+@@ -1043,8 +1611,14 @@ class FlightEnvelopeGuard:
+             az = msg.acceleration.z
+ 
+             # Body-frame clearance guard (P2): after the step limiter, before the velocity clamp.
++            p_fuel = (xw_clamped, yw_clamped)
+             xw_clamped, yw_clamped, vx_w, vy_w, ax_w, ay_w, clr_code = self._clearance_filter(
+                 pose_w, xw_clamped, yw_clamped, vx_w, vy_w, ax_w, ay_w)
++            clr_code_raw = clr_code
++            self.clr_code_last, self.clr_code_time = clr_code, rospy.Time.now()   # GCS feed only
++            # 2026-11-17 smooth B: continuous sent position (PUSH passes at once).
++            xw_clamped, yw_clamped = self._smooth_position(
++                pose_w, p_fuel, (xw_clamped, yw_clamped), clr_code)
+             if clr_code is None and self.clearance_state in ('NO_SCAN', 'STALE'):
+                 clr_code = 'CLEARANCE_' + self.clearance_state   # diag/status only, not a clamp
+             if clr_code is not None:
+@@ -1120,6 +1694,20 @@ class FlightEnvelopeGuard:
+                 elif yw_clamped >= self.eff_yw_max - 0.3:
+                     ay_w = min(0.0, ay_w)
+ 
++            # 2026-11-17 smooth B: rate-limit the horizontal feed-forward (not into walls, not on
++            # a PUSH, not while landing), then the world-boundary directional clamp once more.
++            vx_w, vy_w, ax_w, ay_w = self._limit_ff(vx_w, vy_w, ax_w, ay_w, clr_code_raw)
++            if xw_clamped <= self.eff_xw_min + 0.3:
++                vx_w, ax_w = max(0.0, vx_w), max(0.0, ax_w)
++            elif xw_clamped >= self.eff_xw_max - 0.3:
++                vx_w, ax_w = min(0.0, vx_w), min(0.0, ax_w)
++            if yw_clamped <= self.eff_yw_min + 0.3:
++                vy_w, ay_w = max(0.0, vy_w), max(0.0, ay_w)
++            elif yw_clamped >= self.eff_yw_max - 0.3:
++                vy_w, ay_w = min(0.0, vy_w), min(0.0, ay_w)
++            if self.landing or land_cap is not None:
++                ax_w = ay_w = 0.0
++
+             # Transform velocities back to camera_init frame
+             target.velocity.x = vy_w
+             target.velocity.y = -vx_w
+@@ -1157,7 +1745,7 @@ class FlightEnvelopeGuard:
+                 pose_w[0] if pose_w else '', pose_w[1] if pose_w else '', pose_w[2] if pose_w else '',
+                 target.acceleration_or_force.x, target.acceleration_or_force.y,
+                 target.acceleration_or_force.z,
+-            ])
++            ], fuel_yaw=msg.yaw, sent_yaw=target.yaw)
+         else:
+             self.rejected_count += 1
+             rospy.logwarn_throttle(
+@@ -1319,6 +1907,18 @@ class FlightEnvelopeGuard:
+             target.velocity.z = 0.0
+ 
+         self.pub_target.publish(target)
++        # 2026-11-17 smooth B (item 6): log hold publishes while armed (gap_hold = 1), so a batch
++        # can measure how often PX4 flies a position-only hold between planner commands.
++        st = self.current_state
++        if st is not None and st.armed:
++            pose_w = self._current_pose_world()
++            self._diag_row([
++                now.to_sec(), 'HOLD', 'GAP_HOLD' if has_recent_valid else 'FALLBACK_HOLD',
++                '', '', '', '', '', '',
++                '', '', '',
++                target.position.x, target.position.y, target.position.z, 0.0, 0.0, 0.0,
++                pose_w[0] if pose_w else '', pose_w[1] if pose_w else '', pose_w[2] if pose_w else '',
++            ], sent_yaw=target.yaw, gap_hold=1)
+ 
+ 
+ if __name__ == '__main__':
+diff --git a/catkin_ws/src/nidar_safety/test/test_clearance.py b/catkin_ws/src/nidar_safety/test/test_clearance.py
+index b114f4c4..bd372013 100644
+--- a/catkin_ws/src/nidar_safety/test/test_clearance.py
++++ b/catkin_ws/src/nidar_safety/test/test_clearance.py
+@@ -392,5 +392,688 @@ class WallContactFixesTest(unittest.TestCase):
+         self.assertIsNone(code)                                       # 0.5 > 0.45 and clamp radius is 0.40
+ 
+ 
++# 2026-11-17 smooth B: production values (mission_config.yaml nidar.guard.clearance)
++H, SLOW, AMAX = 0.40, 0.85, 2.0
++BRAKE = dict(a_on=0.6, a_full=1.2, t_lag=0.10, v_dead=0.15, dead_s_m=0.15, cos0=0.17, cos1=0.5,
++             urgent_ttc=0.35)
++AWAY = (-1.0, 0.0)          # wall straight ahead (body +x): n_away points back
++
++
++class SmoothBrakeTest(unittest.TestCase):
++    """2026-11-17 smooth B: clr.brake_accel_smooth."""
++
++    def brake(self, v, d, n=AWAY, acc=(0.0, 0.0)):
++        bx, by, urgent = clr.brake_accel_smooth(acc, v, [(d, n)], H, AMAX, **BRAKE)
++        return bx, by, urgent
++
++    def test_dead_band_and_comfortable_approach_give_no_brake(self):
++        self.assertEqual(self.brake((0.14, 0.0), 0.80)[:2], (0.0, 0.0))     # below v_dead 0.15
++        # 0.4 m/s at 0.80 m: stopping decel 0.16 / (2 * 0.36) = 0.22 < a_on: nothing
++        self.assertEqual(self.brake((0.4, 0.0), 0.80)[:2], (0.0, 0.0))
++
++    def test_continuous_in_speed_and_distance(self):
++        """No on/off step: small changes of v or d give small changes of the brake."""
++        prev = None
++        for i in range(400):
++            v = 0.15 + i * 0.0025                     # 0.15 .. 1.15 m/s
++            b = -self.brake((v, 0.0), 0.75)[0]
++            if prev is not None:
++                self.assertLess(abs(b - prev), 0.06, msg='v=%.3f' % v)
++            prev = b
++        prev = None
++        for i in range(300):                          # 0.85 -> 0.55 m at 0.6 m/s (outside dead_s_m)
++            d = 0.85 - i * 0.001
++            b = -self.brake((0.6, 0.0), d)[0]
++            if prev is not None:
++                self.assertLess(abs(b - prev), 0.06, msg='d=%.3f' % d)
++            prev = b
++
++    def test_bounded_by_a_max_even_at_the_hard_limit(self):
++        for d in (0.40, 0.401, 0.42, 0.30):
++            bx, by, _ = self.brake((1.0, 0.0), d)
++            self.assertLessEqual(math.hypot(bx, by), AMAX + 1e-9)
++        self.assertAlmostEqual(-self.brake((1.0, 0.0), 0.41)[0], AMAX)
++
++    def test_full_brake_is_the_stopping_decel(self):
++        # a_req >= a_full: brake = v^2 / (2 (d - hard - v t_lag))
++        v, d = 0.8, 0.62
++        a_req = v * v / (2 * (d - H - v * 0.10))
++        self.assertGreater(a_req, 1.2)
++        self.assertAlmostEqual(-self.brake((v, 0.0), d)[0], min(AMAX, a_req), places=9)
++
++    def speed_at_hard(self, v0, d0, dt=0.0005, t_max=40.0):
++        """Brake realised exactly, continuous measurement, nothing else acting (no PX4 velocity
++        loop, no velocity cap): speed when the vehicle reaches hard_m (0.0 = never reached)."""
++        d, v, t = d0, v0, 0.0
++        while t < t_max and v > 1e-4:
++            v = max(0.0, v + self.brake((v, 0.0), d)[0] * dt)
++            d -= v * dt
++            t += dt
++            if d <= H:
++                return v
++        return 0.0
++
++    def test_ideal_stop_before_hard_from_1mps(self):
++        """The law brakes to stop AT hard_m (like the old v^2/2(d-hard)): from 1.0 m/s (and
++        0.3..1.2) entering the slow zone at 0.85 m, the vehicle is down to creep speed
++        (< 0.02 m/s, which the velocity cap / push then hold) by the time it reaches hard_m.
++        The old law, same model: 0.20 m/s at hard_m from 1.0 m/s (it saturates at a_max)."""
++        for v0 in (0.3, 0.5, 0.8, 1.0, 1.1, 1.2):
++            self.assertLess(self.speed_at_hard(v0, SLOW), 0.02, msg='v0=%.1f' % v0)
++        d, v, dt = SLOW, 1.0, 0.0005
++        while d > H and v > 0.0:
++            v += clr.brake_accel((0, 0), (v, 0.0), [(d, AWAY)], H, AMAX)[0] * dt
++            d -= v * dt
++        self.assertGreater(v, 0.15)                                # the old law, for reference
++
++    def test_creep_cannot_coast_into_hard_zone(self):
++        """Inside the last dead_s_m the brake is the exact stopping decel: a 0.12 m/s creep that
++        the dead band ignores farther out is slowed to < 0.02 m/s before hard_m."""
++        self.assertEqual(self.brake((0.12, 0.0), 0.60)[:2], (0.0, 0.0))
++        self.assertLess(self.speed_at_hard(0.12, 0.60), 0.02)
++        self.assertLess(self.speed_at_hard(0.05, 0.50), 0.02)
++
++    def test_urgent_flag(self):
++        self.assertTrue(self.brake((1.0, 0.0), 0.60)[2])     # 0.20 / 1.0 = 0.2 s < 0.35 s
++        self.assertTrue(self.brake((0.3, 0.0), 0.38)[2])     # inside hard_m
++        self.assertFalse(self.brake((0.6, 0.0), 0.70)[2])    # 0.5 s
++        self.assertTrue(self.brake((0.05, 0.0), 0.38)[2])    # inside hard_m: no dead band, urgent
++        self.assertFalse(self.brake((-0.3, 0.0), 0.38)[2])   # inside, moving away: nothing
++
++    def test_side_wall_weighted_down_unless_urgent(self):
++        # moving 0.9 m/s along the wall with 0.25 m/s toward it (cos 0.27), wall at 0.62 m
++        v = (0.9, 0.25)
++        side = (0.0, -1.0)                            # wall on the left (+y): n_away = -y
++        b_side = self.brake(v, 0.62, n=side)
++        b_ahead = self.brake((0.25, 0.0), 0.62)       # same toward speed, wall straight ahead
++        self.assertLessEqual(abs(b_side[1]), abs(b_ahead[0]) + 1e-12)
++        # within urgent_ttc the weight is 1: same as straight ahead
++        b_side = self.brake((0.9, 0.5), 0.55, n=side)
++        b_ahead = self.brake((0.5, 0.0), 0.55)
++        self.assertTrue(b_side[2])
++        self.assertAlmostEqual(-b_side[1], -b_ahead[0], places=9)
++
++    def test_planner_accel_away_counts(self):
++        full = -self.brake((0.8, 0.0), 0.62)[0]
++        part = -self.brake((0.8, 0.0), 0.62, acc=(-0.5, 0.0))[0]
++        self.assertAlmostEqual(full - part, 0.5, places=9)
++
++    def test_no_velocity_or_disabled(self):
++        self.assertEqual(clr.brake_accel_smooth((0, 0), None, [(0.5, AWAY)], H, AMAX, 0.6, 1.2),
++                         (0.0, 0.0, False))
++        self.assertEqual(clr.brake_accel_smooth((0, 0), (1, 0), [(0.5, AWAY)], H, 0.0, 0.6, 1.2),
++                         (0.0, 0.0, False))
++
++
++class SmoothFiltersTest(unittest.TestCase):
++    """2026-11-17 smooth B: VectorSmoother, limit_toward, cap_accel ramp, filter_sectors,
++    cap_displacement_sectors."""
++
++    def test_vector_smoother_rate_limits(self):
++        sm = clr.VectorSmoother(tau_s=0.0, rate_on=5.0, rate_off=3.0)
++        out = [sm.step((2.0, 0.0), 0.01)[0] for _ in range(100)]
++        steps = np.diff([0.0] + out)
++        self.assertLessEqual(steps.max(), 5.0 * 0.01 + 1e-12)      # onset jerk 5 m/s^3
++        self.assertAlmostEqual(out[39], 2.0)                       # 2.0 reached after 0.4 s
++        out = [sm.step((0.0, 0.0), 0.01)[0] for _ in range(100)]
++        self.assertLessEqual(-np.diff([2.0] + out).min(), 3.0 * 0.01 + 1e-12)   # release 3 m/s^3
++        self.assertAlmostEqual(sm.reset((1.0, 1.0))[0], 1.0)       # reset = at once
++
++    def test_vector_smoother_low_pass(self):
++        sm = clr.VectorSmoother(tau_s=0.08)
++        v = [sm.step((1.0, 0.0), 0.01)[0] for _ in range(8)]
++        self.assertAlmostEqual(v[-1], 1.0 - (0.08 / 0.09) ** 8, places=9)
++        sm0 = clr.VectorSmoother()                                 # all off: pass through
++        self.assertEqual(sm0.step((0.3, -0.2), 0.01), (0.3, -0.2))
++
++    def test_limit_toward_keeps_protective_changes(self):
++        walls = [(0.6, AWAY)]                                      # wall ahead
++        # rate-limited output still 0.5 toward the wall, new command only 0.1: the command
++        self.assertEqual(clr.limit_toward((0.5, 0.2), (0.1, 0.3), walls), (0.1, 0.3))
++        # flat wall seen in three sectors (oblique normals): no over-correction, no sideways part
++        flat = [(0.55, AWAY), (0.65, (-0.85, 0.53)), (0.65, (-0.85, -0.53))]
++        self.assertEqual(clr.limit_toward((0.585, 0.0), (0.18, 0.0), flat), (0.18, 0.0))
++        # moving toward less than the command: unchanged (only into-wall motion is limited)
++        self.assertEqual(clr.limit_toward((0.05, 0.0), (0.3, 0.0), walls), (0.05, 0.0))
++        # brake onset (command more away): passes at once
++        self.assertEqual(clr.limit_toward((0.0, 0.0), (-1.5, 0.0), walls), (-1.5, 0.0))
++
++    def test_cap_accel_ramp(self):
++        a = (1.0, 0.0)                                             # toward the wall ahead
++        self.assertEqual(clr.cap_accel(a, 0.70, AWAY, SLOW), (0.0, 0.0))        # old: cut
++        ax, _ = clr.cap_accel(a, 0.70, AWAY, SLOW, H)
++        self.assertAlmostEqual(ax, (0.70 - H) / (SLOW - H), places=9)          # ramp
++        self.assertAlmostEqual(clr.cap_accel(a, 0.849, AWAY, SLOW, H)[0], 0.449 / 0.45, places=6)
++        self.assertEqual(clr.cap_accel(a, 0.40, AWAY, SLOW, H), (0.0, 0.0))     # zero at hard_m
++        self.assertEqual(clr.cap_accel(a, 0.30, AWAY, SLOW, H), (0.0, 0.0))
++        self.assertEqual(clr.cap_accel((-1.0, 0.3), 0.5, AWAY, SLOW, H), (-1.0, 0.3))  # away: kept
++
++    def test_filter_sectors_down_at_once_up_slowly(self):
++        prev = [(0.60, AWAY)]
++        out = clr.filter_sectors([(0.55, AWAY)], prev, SLOW, 0.05, 0.3, 0.5, 0.1)
++        self.assertAlmostEqual(out[0][0], 0.55)                    # closer: immediate
++        out = clr.filter_sectors([(0.62, AWAY)], prev, SLOW, 0.05, 0.3, 0.5, 0.1)
++        self.assertAlmostEqual(out[0][0], 0.606)                   # 0.6 + 0.3 * 0.02
++        out = clr.filter_sectors([(0.80, AWAY)], prev, SLOW, 0.05, 0.3, 0.5, 0.1)
++        self.assertAlmostEqual(out[0][0], 0.65)                    # rise capped 0.5 m/s * 0.1 s
++
++    def test_filter_sectors_hysteresis(self):
++        new = clr.filter_sectors([(0.87, AWAY)], None, SLOW, 0.05)
++        self.assertEqual(new, [])                                  # not engaged: needs < 0.85
++        kept = clr.filter_sectors([(0.87, AWAY)], [(0.84, AWAY)], SLOW, 0.05)
++        self.assertEqual(len(kept), 1)                             # engaged: kept to 0.90
++        gone = clr.filter_sectors([(0.91, AWAY)], [(0.84, AWAY)], SLOW, 0.05)
++        self.assertEqual(gone, [])
++
++    def test_filter_sectors_noise_does_not_flicker_cap(self):
++        rng = np.random.default_rng(0)
++        prev, raw_caps, f_caps = None, [], []
++        for _ in range(100):
++            d = 0.60 + rng.uniform(-0.02, 0.02)
++            prev = clr.filter_sectors([(d, AWAY)], prev, SLOW, 0.05, 0.3, 0.5, 0.1)
++            raw_caps.append(1.2 * (d - H))
++            f_caps.append(1.2 * (prev[0][0] - H))
++        self.assertLess(np.std(np.diff(f_caps)), 0.6 * np.std(np.diff(raw_caps)))
++        self.assertLessEqual(max(f_caps), max(raw_caps) + 1e-12)   # never above the raw caps
++        self.assertGreaterEqual(min(f_caps), min(raw_caps) - 1e-12)
++
++    def test_transform_sectors_moves_with_vehicle(self):
++        out = clr.transform_sectors([(0.6, AWAY)], (0.0, 0.0, 0.0), (0.1, 0.0, 0.0))
++        self.assertAlmostEqual(out[0][0], 0.5)
++        self.assertAlmostEqual(out[0][1][0], -1.0)
++
++    def test_cap_displacement_only_where_velocity_cap_binds(self):
++        sec = [(0.60, AWAY)]                                       # cap 1.2 * 0.2 = 0.24 m/s
++        # 0.5 m/s toward: binds; displacement 0.4 ahead -> 0.24 * 0.1 = 0.024
++        x, y = clr.cap_displacement_sectors((0.4, 0.3), (0.5, 0.0), sec, H, SLOW, 1.2, 0.1)
++        self.assertAlmostEqual(x, 0.024)
++        self.assertAlmostEqual(y, 0.3)                             # along the wall untouched
++        # 0.2 m/s toward: does not bind, unchanged
++        self.assertEqual(clr.cap_displacement_sectors((0.4, 0.3), (0.2, 0.0), sec, H, SLOW, 1.2,
++                                                      0.1), (0.4, 0.3))
++
++
++class RearBlindSpotTest(unittest.TestCase):
++    """2026-11-18 rear: crop_scan_rear, RearMemory, rear_cap_sectors."""
++
++    @staticmethod
++    def wall_x(x, y0=-1.0, y1=1.0, n=81):
++        y = np.linspace(y0, y1, n)
++        return np.stack([np.full_like(y, x), y], axis=1)
++
++    def test_crop_scan_rear_raises_band_only_behind(self):
++        pts = np.array([[-0.7, 0.0, 0.20],     # behind, above 0.15: kept with rear top 0.30
++                        [0.7, 0.0, 0.20],      # ahead, above 0.15: dropped
++                        [-0.7, 0.0, 0.32],     # behind, above 0.30: dropped
++                        [-0.3, -0.6, 0.20],    # 117 deg off the nose: rear
++                        [-0.1, 0.6, 0.20],     # 99 deg: not rear
++                        [-0.7, 0.0, 0.0]])     # in the normal band
++        out = clr.crop_scan_rear(pts, math.radians(110), 0.30)
++        self.assertEqual(sorted(map(tuple, np.round(out, 3))),
++                         sorted([(-0.7, 0.0), (-0.3, -0.6), (-0.7, 0.0)]))
++        # neutral: identical to crop_scan
++        np.testing.assert_array_equal(clr.crop_scan_rear(pts, math.radians(110), 0.15),
++                                      clr.crop_scan(pts))
++        self.assertEqual(clr.crop_scan_rear(np.zeros((0, 3)), 2.0, 0.3).shape, (0, 2))
++
++    def test_memory_holds_wall_seen_ahead_once_behind(self):
++        m = clr.RearMemory(keep_s=20.0)
++        m.update(self.wall_x(0.8), (0.0, 0.0, 0.0), 0.0)        # wall 0.8 m ahead (world x 0.8)
++        self.assertGreater(m.size(), 20)
++        # turned around (yaw pi): the wall is 0.8 m behind; live scan sees nothing there
++        live = self.wall_x(1.5)[:0]
++        pts = m.points_body((0.0, 0.0, math.pi), live, 1.0)
++        self.assertGreater(pts.shape[0], 20)
++        d, n = clr.nearest_obstacle(pts)
++        self.assertAlmostEqual(d, 0.8, delta=0.03)
++        self.assertGreater(n[0], 0.9)                             # push away = forward
++        # not facing it: nothing from memory ahead (only the rear cone is served)
++        self.assertEqual(m.points_body((0.0, 0.0, 0.0), live, 1.0).shape[0], 0)
++
++    def test_memory_never_overrides_live_bins(self):
++        m = clr.RearMemory(keep_s=20.0)
++        m.update(self.wall_x(0.8), (0.0, 0.0, 0.0), 0.0)
++        live = -self.wall_x(0.8)               # live sees the same wall behind: memory not needed
++        self.assertEqual(m.points_body((0.0, 0.0, math.pi), live, 1.0).shape[0], 0)
++
++    def test_memory_expires(self):
++        m = clr.RearMemory(keep_s=20.0)
++        m.update(self.wall_x(0.8), (0.0, 0.0, 0.0), 0.0)
++        empty = np.zeros((0, 2))
++        self.assertGreater(m.points_body((0.0, 0.0, math.pi), empty, 19.9).shape[0], 0)
++        self.assertEqual(m.points_body((0.0, 0.0, math.pi), empty, 20.1).shape[0], 0)
++        m.update(empty, (0.0, 0.0, math.pi), 20.1)
++        self.assertEqual(m.size(), 0)
++
++    def test_memory_cleared_when_seen_through(self):
++        m = clr.RearMemory(keep_s=20.0)
++        m.update(self.wall_x(0.8, -0.2, 0.2, 17), (0.0, 0.0, 0.0), 0.0)
++        n0 = m.size()
++        # the same bearings now return 1.6 m: the 0.8 m cells are free
++        m.update(self.wall_x(1.6, -0.4, 0.4, 33), (0.0, 0.0, 0.0), 0.1)
++        self.assertGreater(m.n_cleared, 0.8 * n0)
++        far = m.xy[:, 0] > 1.2
++        self.assertEqual(int((~far).sum()), 0)
++        # a nearer live return (occluder) does not clear what is behind it
++        m.update(self.wall_x(0.5, -0.4, 0.4, 33), (0.0, 0.0, 0.0), 0.2)
++        self.assertGreater(int((m.xy[:, 0] > 1.2).sum()), 0)
++
++    def test_memory_bounded_radius_and_size(self):
++        m = clr.RearMemory(keep_s=20.0, radius_m=2.0, max_voxels=50)
++        m.update(self.wall_x(1.0, -1.5, 1.5, 301), (0.0, 0.0, 0.0), 0.0)
++        self.assertLessEqual(m.size(), 50)
++        m = clr.RearMemory(keep_s=20.0, radius_m=2.0)
++        m.update(self.wall_x(1.0), (0.0, 0.0, 0.0), 0.0)
++        m.update(np.zeros((0, 2)), (-3.0, 0.0, 0.0), 0.1)          # moved 3 m away
++        self.assertEqual(m.size(), 0)
++
++    def test_memory_one_point_per_voxel(self):
++        m = clr.RearMemory(keep_s=20.0, voxel_m=0.05)
++        w = self.wall_x(0.8, -0.5, 0.5, 1001)                        # 1 mm spacing
++        m.update(w, (0.0, 0.0, 0.0), 0.0)
++        self.assertLessEqual(m.size(), 22)
++        m.update(w, (0.0, 0.0, 0.0), 0.1)                           # re-observed: no growth
++        self.assertLessEqual(m.size(), 22)
++        self.assertTrue(np.all(m.t == 0.1))
++
++    def test_memory_reset_and_off(self):
++        m = clr.RearMemory(keep_s=20.0)
++        m.update(self.wall_x(0.8), (0.0, 0.0, 0.0), 0.0)
++        m.reset()
++        self.assertEqual(m.size(), 0)
++        m.keep_s = 0.0
++        m.update(self.wall_x(0.8), (0.0, 0.0, 0.0), 0.0)
++        self.assertEqual(m.size(), 0)
++        m.keep_s = 20.0
++        m.update(self.wall_x(0.8), None, 0.0)
++        self.assertEqual(m.size(), 0)
++
++    COS110 = math.cos(math.radians(110))
++
++    def cap(self, vel, live=np.zeros((0, 2)), mem=np.zeros((0, 2))):
++        return clr.rear_cap_sectors(vel, live, mem, 0.40, 0.85, 1.2, 0.25, self.COS110)
++
++    def test_rear_cap_blind_backward_only(self):
++        r = self.cap((-0.6, 0.0))
++        self.assertEqual(len(r), 1)
++        v = clr.cap_velocity_sectors((-0.6, 0.0), r, 0.40, 0.85, 1.2)
++        self.assertAlmostEqual(v[0], -0.25, places=6)
++        self.assertAlmostEqual(v[1], 0.0, places=6)
++        v = clr.cap_velocity_sectors((-0.6, 0.3), self.cap((-0.6, 0.3)), 0.40, 0.85, 1.2)
++        self.assertAlmostEqual(math.hypot(*v), 0.25, places=6)   # along the command direction
++        self.assertEqual(self.cap((0.6, 0.0)), [])                # forward
++        self.assertEqual(self.cap((0.0, 0.6)), [])                # sideways (90 deg)
++        self.assertEqual(self.cap((-0.2, 0.6)), [])               # 108 deg: below the threshold
++        self.assertEqual(self.cap((-0.2, 0.0)), [])               # already slow
++        self.assertEqual(clr.rear_cap_sectors((-0.6, 0), [], [], 0.4, 0.85, 1.2, 0.0,
++                                              self.COS110), [])    # off
++
++    def test_rear_cap_not_when_seen_or_confirmed(self):
++        behind = -self.wall_x(1.2, -0.2, 0.2, 9)                     # live in-band points 1.2 m behind
++        self.assertEqual(self.cap((-0.6, 0.0), live=behind), [])
++        mem_far = -self.wall_x(1.2, -0.2, 0.2, 9)
++        self.assertEqual(self.cap((-0.6, 0.0), mem=mem_far), [])     # memory: wall beyond slow
++        mem_near = -self.wall_x(0.7, -0.2, 0.2, 9)
++        self.assertEqual(len(self.cap((-0.6, 0.0), mem=mem_near)), 1)
++        # live points in another (side) sector do not count
++        side = np.array([[0.0, 0.5], [0.05, 0.5], [0.1, 0.5]])
++        self.assertEqual(len(self.cap((-0.6, 0.0), live=side)), 1)
++
++
++
++class Ws2MechanismTest(unittest.TestCase):
++    """2026-11-20 WS-2: wall-normal-only limits, C1 cap, normal-only PUSH/CLAMP, MAJOR-5 helpers."""
++    H, SLOW, G = 0.40, 0.85, 1.2
++
++    @staticmethod
++    def wall_y(dist, half=1.5, n=121):
++        """Flat wall at body y = -dist (right side), spanning x in [-half, half]."""
++        xs = np.linspace(-half, half, n)
++        return np.stack([xs, np.full_like(xs, -dist)], axis=1)
++
++    # --- wall_normal_sectors -------------------------------------------------------------
++    def test_wall_normal_sectors_flat_wall_gives_one_normal_entry(self):
++        sec_old = clr.sector_obstacles(wall_x(0.55), self.SLOW)
++        self.assertGreaterEqual(len(sec_old), 3)            # oblique radial entries
++        sec = clr.wall_normal_sectors(wall_x(0.55), self.SLOW)
++        self.assertEqual(len(sec), 1)
++        d, n = sec[0]
++        self.assertAlmostEqual(d, 0.55, places=6)
++        self.assertAlmostEqual(n[0], -1.0, places=6)
++        self.assertAlmostEqual(n[1], 0.0, places=6)
++
++    def test_wall_normal_sectors_noisy_wall_never_farther_than_points(self):
++        for seed in range(5):
++            rng = np.random.default_rng(seed)
++            pts = wall_x(0.55) + rng.uniform(-0.02, 0.02, (121, 2))
++            sec = clr.wall_normal_sectors(pts, self.SLOW)
++            dmin = float(np.hypot(pts[:, 0], pts[:, 1]).min())
++            self.assertEqual(len(sec), 1, msg='seed %d' % seed)
++            self.assertLessEqual(sec[0][0], dmin + 1e-9)
++            self.assertGreater(-sec[0][1][0], math.cos(math.radians(3.0)))
++
++    def test_wall_normal_sectors_corner_two_walls(self):
++        xs = np.linspace(-1.5, 1.5, 121)
++        pts = np.concatenate([wall_x(0.55), np.stack([xs, np.full_like(xs, 0.6)], axis=1)])
++        sec = sorted(clr.wall_normal_sectors(pts, self.SLOW))
++        self.assertEqual(len(sec), 2)
++        self.assertAlmostEqual(sec[0][0], 0.55, places=6)
++        np.testing.assert_allclose(sec[0][1], (-1.0, 0.0), atol=1e-6)
++        self.assertAlmostEqual(sec[1][0], 0.60, places=6)
++        np.testing.assert_allclose(sec[1][1], (0.0, -1.0), atol=1e-6)
++
++    def test_wall_normal_sectors_keeps_wall_end_and_pillar_radial(self):
++        # Wall end: the wall at x = 0.55 only for y > 0.3; the foot (0.55, 0) has no point, so
++        # the entries stay radial, exactly as sector_obstacles gives them.
++        we = wall_x(0.55)
++        we = we[we[:, 1] > 0.3]
++        self.assertEqual(clr.wall_normal_sectors(we, self.SLOW), clr.sector_obstacles(we, self.SLOW))
++        # A small pillar next to a wall is kept as its own radial entry.
++        pil = np.array([[0.30, -0.45], [0.31, -0.46], [0.30, -0.46]])
++        sec = clr.wall_normal_sectors(np.concatenate([wall_x(0.55), pil]), self.SLOW)
++        dp, npil = clr.nearest_obstacle(pil)
++        self.assertTrue(any(abs(d - dp) < 1e-9 and np.allclose(n, npil) for d, n in sec))
++
++    def test_wall_normal_sectors_fit_off_is_sector_obstacles(self):
++        pts = wall_x(0.55)
++        self.assertEqual(clr.wall_normal_sectors(pts, self.SLOW, fit_r=0.0),
++                         clr.sector_obstacles(pts, self.SLOW))
++
++    def test_transform_sectors_as_lines_keeps_wall_normal_when_flying_along(self):
++        sec = [(0.55, (-1.0, 0.0))]                          # wall ahead (body x)
++        moved = clr.transform_sectors(sec, (0.0, 0.0, 0.0), (0.0, 0.3, 0.0), as_lines=True)
++        self.assertAlmostEqual(moved[0][0], 0.55, places=9)
++        np.testing.assert_allclose(moved[0][1], (-1.0, 0.0), atol=1e-9)
++        closer = clr.transform_sectors(sec, (0.0, 0.0, 0.0), (0.1, 0.0, 0.0), as_lines=True)
++        self.assertAlmostEqual(closer[0][0], 0.45, places=9)
++        turned = clr.transform_sectors(sec, (0.0, 0.0, 0.0), (0.0, 0.0, math.pi / 2), as_lines=True)
++        np.testing.assert_allclose(turned[0][1], (0.0, 1.0), atol=1e-9)
++        # The point model tilts the normal (the old behaviour, unchanged without as_lines).
++        old = clr.transform_sectors(sec, (0.0, 0.0, 0.0), (0.0, 0.3, 0.0))
++        self.assertGreater(abs(old[0][1][1]), 0.4)
++
++    # --- C1 cap ----------------------------------------------------------------------------
++    def test_cap_speed_is_c1_and_never_above_old_cap_inside_blend(self):
++        H, S, G = self.H, self.SLOW, self.G
++        f = lambda d: clr.cap_speed(d, H, S, G, 0.05, 0.20)
++        self.assertEqual(f(0.40), 0.0)
++        self.assertEqual(f(0.30), 0.0)
++        self.assertEqual(f(0.85), float('inf'))
++        ds = np.linspace(0.40, 0.849, 4000)
++        v = np.array([f(d) for d in ds])
++        dv = np.diff(v) / np.diff(ds)
++        self.assertTrue(np.all(dv >= -1e-9))                  # monotone
++        # C1 at the joints (hard_m, knee, start of the outer rise): left and right slopes agree
++        h = 1e-6
++        for d in (0.40, 0.45, 0.65):
++            left = (f(d) - f(d - h)) / h
++            right = (f(d + h) - f(d)) / h
++            self.assertAlmostEqual(left, right, delta=1e-3, msg='d=%.2f' % d)
++        self.assertAlmostEqual((f(0.40 + h) - f(0.40)) / h, 0.0, delta=1e-3)
++        for d in (0.45, 0.5, 0.55, 0.6, 0.65):                # at or below slow_m - blend_m
++            self.assertLessEqual(f(d), G * (d - H) + 1e-12)
++        self.assertGreater(f(0.849), 10.0)                     # released before slow_m
++
++    def test_cap_speed_blend_off_is_old_linear(self):
++        for d in (0.41, 0.5, 0.7, 0.84):
++            self.assertAlmostEqual(clr.cap_speed(d, self.H, self.SLOW, self.G, 0.0, 0.0),
++                                   self.G * (d - self.H), places=12)
++
++    def test_soft_limit_c1_bounded_monotone(self):
++        cap, w = 0.3, 0.05
++        vs = np.linspace(0.0, 0.6, 6001)
++        out = np.array([clr.soft_limit(v, cap, w) for v in vs])
++        self.assertTrue(np.all(out <= cap + 1e-12))
++        self.assertTrue(np.all(out <= vs + 1e-12))
++        self.assertTrue(np.all(np.diff(out) >= -1e-12))
++        sl = np.diff(out) / np.diff(vs)
++        self.assertLess(float(np.abs(np.diff(sl)).max()), 0.01)    # no slope jump
++        self.assertEqual(clr.soft_limit(0.2, cap, w), 0.2)
++        self.assertEqual(clr.soft_limit(0.4, cap, w), cap)
++        self.assertEqual(clr.soft_limit(0.5, float('inf'), w), 0.5)
++        self.assertEqual(clr.soft_limit(0.5, cap, 0.0), cap)
++
++    def test_cap_velocity_smooth_only_wall_normal_component(self):
++        n = (-1.0, 0.0)                                         # wall ahead at 0.5 m
++        v = clr.cap_velocity_smooth((0.6, 0.45), 0.5, n, self.H, self.SLOW, self.G)
++        self.assertAlmostEqual(v[1], 0.45, places=12)           # tangential untouched
++        self.assertLessEqual(v[0], clr.cap_speed(0.5, self.H, self.SLOW, self.G) + 1e-12)
++        self.assertEqual(clr.cap_velocity_smooth((-0.3, 0.2), 0.45, n, self.H, self.SLOW, self.G),
++                         (-0.3, 0.2))                           # away: untouched
++
++    def test_cap_velocity_smooth_continuous_across_slow_m(self):
++        n = (-1.0, 0.0)
++        prev = None
++        for d in np.linspace(0.70, 0.90, 401):
++            v = clr.cap_velocity_smooth((0.8, 0.0), d, n, self.H, self.SLOW, self.G)
++            if prev is not None:
++                self.assertLess(abs(v[0] - prev), 0.02, msg='d=%.4f' % d)
++            prev = v[0]
++        self.assertEqual(prev, 0.8)
++
++    def test_flat_wall_tangential_flight_passes_with_normal_sectors(self):
++        pts = wall_x(0.55)
++        v = (0.0, 0.6)                                          # along the wall
++        old = clr.cap_velocity_sectors(v, clr.sector_obstacles(pts, self.SLOW), self.H,
++                                       self.SLOW, self.G)
++        self.assertNotEqual(old, v)                             # old: oblique sectors limit it
++        new = clr.cap_velocity_sectors_smooth(v, clr.wall_normal_sectors(pts, self.SLOW), self.H,
++                                              self.SLOW, self.G)
++        self.assertEqual(new, v)
++
++    def test_cap_displacement_shape_continuous_and_full_when_unlimited(self):
++        sec = [(0.55, (-1.0, 0.0))]
++        shape = (0.05, 0.20, 0.05)
++        cap = clr.cap_speed(0.55, self.H, self.SLOW, self.G, 0.05, 0.20)
++        # well below the cap: displacement untouched
++        self.assertEqual(clr.cap_displacement_sectors((0.3, 0.1), (cap - 0.06, 0.0), sec, self.H,
++                                                      self.SLOW, self.G, 0.1, cap_shape=shape),
++                         (0.3, 0.1))
++        xs = [clr.cap_displacement_sectors((0.3, 0.1), (tw, 0.0), sec, self.H, self.SLOW, self.G,
++                                           0.1, cap_shape=shape)
++              for tw in np.linspace(cap - 0.06, cap + 0.3, 721)]
++        x = np.array([p[0] for p in xs])
++        self.assertLess(float(np.abs(np.diff(x)).max()), 0.005)   # no jump
++        self.assertTrue(all(abs(p[1] - 0.1) < 1e-12 for p in xs))  # tangential kept
++        self.assertLess(x[-1], 0.3)
++
++    # --- normal-only PUSH / CLAMP -----------------------------------------------------------
++    def test_clamp_normal_only_keeps_along_wall_part(self):
++        pts = wall_x(0.60)
++        walls = clr.wall_normal_sectors(pts, self.SLOW)
++        old, _, c_old = clr.apply_clearance(pts, (0.4, 0.3), (0.0, 0.0), self.H, self.SLOW, self.G)
++        new, _, c_new = clr.apply_clearance(pts, (0.4, 0.3), (0.0, 0.0), self.H, self.SLOW, self.G,
++                                            walls=walls)
++        self.assertEqual(c_old, clr.CODE_CLAMP)
++        self.assertEqual(c_new, clr.CODE_CLAMP)
++        self.assertLess(old[1], 0.3 - 0.05)                    # old: shortened, tangential lost
++        self.assertAlmostEqual(new[1], 0.3, places=9)          # new: tangential kept
++        self.assertLessEqual(new[0], 0.60 - self.H + 1e-9)
++        _, cut = clr.clamp_segment(pts, new, self.H)
++        self.assertFalse(cut)
++
++    def test_push_normal_only_keeps_tangential_in_corner(self):
++        # wall ahead at 0.35 (inside hard_m) and a left wall at 0.60: the old corner fallback is
++        # the pure push (FUEL's along-wall part dropped); WS-2 keeps the part along the front wall.
++        xs = np.linspace(-1.5, 1.5, 121)
++        pts = np.concatenate([wall_x(0.35), np.stack([xs, np.full_like(xs, 0.60)], axis=1)])
++        walls = clr.wall_normal_sectors(pts, self.SLOW)
++        cmd = (0.2, 0.15)
++        new, _, code = clr.apply_clearance(pts, cmd, (0.0, 0.0), self.H, self.SLOW, self.G,
++                                           walls=walls)
++        self.assertEqual(code, clr.CODE_PUSH)
++        self.assertLessEqual(new[0], -(self.H - 0.35) + 1e-9)  # pushed out by >= hard - d
++        self.assertAlmostEqual(new[1], 0.15, places=9)         # along-wall part kept
++        self.assertLessEqual(new[1], 0.60 - self.H + 1e-9)     # within the left wall's clamp
++
++    def test_push_normal_falls_back_when_segment_check_cuts(self):
++        # A point right on the planner's path that no sector represents: the backstop rejects
++        # the normal-only result and the old push is used.
++        pts = np.concatenate([wall_x(0.35), np.array([[-0.05, 0.25]])])
++        cmd = (0.0, 0.4)
++        new, _, code = clr.apply_clearance(pts, cmd, (0.0, 0.0), self.H, self.SLOW, self.G,
++                                           walls=[(0.35, (-1.0, 0.0))])
++        old, _, _ = clr.apply_clearance(pts, cmd, (0.0, 0.0), self.H, self.SLOW, self.G)
++        self.assertEqual(code, clr.CODE_PUSH)
++        np.testing.assert_allclose(new, old)
++
++    def test_limit_normal_and_push_normal_units(self):
++        walls = [(0.6, (-1.0, 0.0)), (0.5, (0.0, -1.0))]       # front 0.6, left 0.5
++        x, y = clr.limit_normal((0.5, 0.5), walls, 0.4)
++        self.assertAlmostEqual(x, 0.2, places=12)
++        self.assertAlmostEqual(y, 0.1, places=12)
++        x, y = clr.limit_normal((-0.3, 0.05), walls, 0.4)      # away / within: unchanged
++        self.assertEqual((x, y), (-0.3, 0.05))
++        x, y = clr.push_normal((0.1, 0.3), [(0.35, (-1.0, 0.0)), (0.5, (0.0, -1.0))], 0.4, 0.4)
++        self.assertAlmostEqual(x, -0.05, places=12)
++        self.assertAlmostEqual(y, 0.1, places=12)
++
++    def test_apply_clearance_ws2_off_is_unchanged(self):
++        pts = np.concatenate([wall_x(0.35), self.wall_y(0.6)])
++        for cmd in ((0.2, 0.15), (0.4, -0.3), (-0.2, 0.0)):
++            a = clr.apply_clearance(pts, cmd, (0.5, 0.2), self.H, self.SLOW, self.G)
++            b = clr.apply_clearance(pts, cmd, (0.5, 0.2), self.H, self.SLOW, self.G,
++                                    cap_shape=None, walls=None)
++            self.assertEqual(a, b)
++
++    # --- brake inside hard_m ---------------------------------------------------------------
++    def test_brake_in_stop_floor_only_inside_hard(self):
++        sec = [(0.395, (-1.0, 0.0))]
++        args = dict(t_lag=0.1, v_dead=0.15, dead_s_m=0.15, urgent_ttc=0.35)
++        b0 = clr.brake_accel_smooth((0.0, 0.0), (0.004, 0.0), sec, 0.40, 2.0, 0.6, 1.2, **args)
++        b1 = clr.brake_accel_smooth((0.0, 0.0), (0.004, 0.0), sec, 0.40, 2.0, 0.6, 1.2,
++                                    in_stop_s=0.2, **args)
++        self.assertLess(abs(b0[0]), 0.002)                      # mm/s creep: almost no brake
++        self.assertAlmostEqual(b1[0], -0.004 / 0.2, places=9)
++        out = [(0.45, (-1.0, 0.0))]                             # outside hard_m: unchanged
++        self.assertEqual(
++            clr.brake_accel_smooth((0.0, 0.0), (0.3, 0.0), out, 0.40, 2.0, 0.6, 1.2, **args),
++            clr.brake_accel_smooth((0.0, 0.0), (0.3, 0.0), out, 0.40, 2.0, 0.6, 1.2,
++                                   in_stop_s=0.2, **args))
++
++    # --- MAJOR-5 helpers --------------------------------------------------------------------
++    def test_unseen_dirs(self):
++        self.assertEqual(len(clr.unseen_dirs(np.zeros((0, 2)))), 12)
++        u = clr.unseen_dirs(wall_x(0.8, half=0.2, n=21))       # only the front bins seen
++        self.assertEqual(len(u), 10)
++        self.assertTrue(all(ux < 0.97 for ux, _ in u))         # no front direction listed
++        self.assertTrue(any(ux < -0.95 for ux, _ in u))        # the rear is unseen
++
++    def test_restrict_deviation(self):
++        wall = [(-1.0, 0.0)]                                    # wall ahead (n_away = -x)
++        self.assertEqual(clr.restrict_deviation((0.1, 0.2), wall, []), (0.0, 0.2))
++        self.assertEqual(clr.restrict_deviation((-0.1, 0.2), wall, []), (-0.1, 0.2))
++        rear = [(-1.0, 0.0)]                                     # unseen bin behind
++        self.assertEqual(clr.restrict_deviation((-0.1, 0.2), [], rear), (0.0, 0.2))
++        self.assertEqual(clr.restrict_deviation((0.1, -0.2), [], rear), (0.1, -0.2))
++        # Unsatisfiable mix (every direction forbidden): the deviation is dropped.
++        allu = clr.unseen_dirs(np.zeros((0, 2)))
++        self.assertEqual(clr.restrict_deviation((0.1, 0.05), [], allu), (0.0, 0.0))
++        # Property: the result never has a positive part toward a wall or unseen bin.
++        rng = np.random.default_rng(4)
++        for _ in range(300):
++            dev = tuple(rng.uniform(-0.3, 0.3, 2))
++            walls = [tuple(v / np.linalg.norm(v)) for v in rng.normal(size=(2, 2))]
++            uns = [tuple(v / np.linalg.norm(v)) for v in rng.normal(size=(3, 2))]
++            x, y = clr.restrict_deviation(dev, walls, uns)
++            for n in walls:
++                self.assertGreaterEqual(x * n[0] + y * n[1], -1e-9)
++            for u in uns:
++                self.assertLessEqual(x * u[0] + y * u[1], 1e-9)
++
++    def test_blend_protective(self):
++        n = [(-1.0, 0.0)]                                        # wall ahead
++        # target further out (more -x): taken at once along the normal; tangential smoothed
++        o = clr.blend_protective((0.0, 0.0), (-0.2, 0.2), 0.1, n)
++        self.assertAlmostEqual(o[0], -0.2, places=12)
++        self.assertAlmostEqual(o[1], 0.02, places=12)
++        # release toward the wall: smoothed
++        o = clr.blend_protective((-0.2, 0.0), (0.0, 0.0), 0.1, n)
++        self.assertAlmostEqual(o[0], -0.18, places=12)
++        # rate limit on the non-protective step
++        o = clr.blend_protective((0.0, 0.0), (0.0, 1.0), 0.5, n, rate_max=0.01)
++        self.assertAlmostEqual(math.hypot(*o), 0.01, places=12)
++
++
++    # --- 2026-11-20 follow-up: fit margin --------------------------------------------------
++    def test_wall_normal_sectors_fitted_flag(self):
++        sec = clr.wall_normal_sectors(wall_x(0.55), self.SLOW, with_fitted=True)
++        self.assertEqual(len(sec), 1)
++        self.assertIs(sec[0][2], True)
++        we = wall_x(0.55)
++        we = we[we[:, 1] > 0.3]                                  # wall end: radial, not fitted
++        self.assertTrue(all(f is False for _, _, f in
++                            clr.wall_normal_sectors(we, self.SLOW, with_fitted=True)))
++        self.assertTrue(all(f is False for _, _, f in
++                            clr.wall_normal_sectors(wall_x(0.55), self.SLOW, fit_r=0.0,
++                                                    with_fitted=True)))
++        # the plain call is unchanged
++        self.assertEqual(clr.wall_normal_sectors(wall_x(0.55), self.SLOW),
++                         [(d, n) for d, n, _ in sec])
++
++    BRAKE = dict(t_lag=0.1, v_dead=0.15, dead_s_m=0.15, cos0=0.17, cos1=0.5, urgent_ttc=0.35,
++                 in_stop_s=0.2)
++
++    def _brake(self, d_true, vn, m):
++        sec = [(d_true - m, (-1.0, 0.0))]
++        return clr.brake_accel_smooth((0.0, 0.0), (vn, 0.0), sec, self.H, 2.0, 0.6, 1.2,
++                                      margins=[m], **self.BRAKE)
++
++    def test_brake_margin_zero_or_none_is_unchanged(self):
++        for d in (0.35, 0.42, 0.5, 0.7):
++            for vn in (0.05, 0.3, 0.8):
++                ref = clr.brake_accel_smooth((0.0, 0.0), (vn, 0.0), [(d, (-1.0, 0.0))], self.H,
++                                             2.0, 0.6, 1.2, **self.BRAKE)
++                self.assertEqual(ref, self._brake(d, vn, 0.0))
++                self.assertEqual(ref, clr.brake_accel_smooth(
++                    (0.0, 0.0), (vn, 0.0), [(d, (-1.0, 0.0))], self.H, 2.0, 0.6, 1.2,
++                    margins=None, **self.BRAKE))
++
++    def test_brake_margin_continuous_and_no_noise_brake_in_band(self):
++        m = 0.12
++        prev = None
++        for d in np.linspace(0.45, 0.65, 401):                  # across hard_m + m = 0.52
++            bx = self._brake(d, 0.35, m)[0]
++            if prev is not None:
++                self.assertLess(abs(bx - prev), 0.05, msg='d=%.4f' % d)
++            prev = bx
++        # in the margin band a noise-sized speed does not brake (true-distance dead band)
++        self.assertEqual(self._brake(0.50, 0.05, m)[:2], (0.0, 0.0))
++        # never weaker than the exact stop at the true hard_m
++        for d in (0.43, 0.47, 0.51, 0.6):
++            ref = clr.brake_accel_smooth((0.0, 0.0), (0.6, 0.0), [(d, (-1.0, 0.0))], self.H,
++                                         2.0, 0.6, 1.2, **self.BRAKE)
++            self.assertLessEqual(self._brake(d, 0.6, m)[0], ref[0] + 1e-12)
++        # inside the true hard_m: the normal law on the true distance
++        ref = clr.brake_accel_smooth((0.0, 0.0), (0.2, 0.0), [(0.38, (-1.0, 0.0))], self.H,
++                                     2.0, 0.6, 1.2, **self.BRAKE)
++        self.assertEqual(self._brake(0.38, 0.2, m), ref)
++
++
++    # --- 2026-11-20 follow-up 2: round-B brake reach (shipped parameters) ------------------
++    RB = dict(t_lag=0.10, v_dead=0.15, dead_s_m=0.15, cos0=0.17, cos1=0.5, urgent_ttc=0.35)
++
++    def _rb(self, d, v, **kw):
++        return clr.brake_accel_smooth((0.0, 0.0), v, [(d, (-1.0, 0.0))], self.H, 2.0, 0.6, 1.2,
++                                      **dict(self.RB, **kw))
++
++    def test_round_b_brake_off_far_from_walls(self):
++        """Head-on (worst direction), round-B reach: no brake at d >= 0.70 m for v_n <= 0.50 m/s,
++        at d >= 0.71 m for v_n <= 0.55 m/s and at d >= 0.76 m for v_n <= 0.60 m/s (the ramp
++        starts at a stopping decel v^2 / 2 (d - hard - v t_lag) of a_on = 0.6 m/s^2)."""
++        for d0, vmax in ((0.70, 0.50), (0.71, 0.55), (0.76, 0.60)):
++            for d in np.arange(d0, 1.20, 0.005):
++                for vn in np.linspace(0.0, vmax, 12):
++                    self.assertEqual(self._rb(d, (vn, 0.0))[:2], (0.0, 0.0),
++                                     msg='d=%.3f v=%.3f' % (d, vn))
++        self.assertLess(self._rb(0.70, (0.6, 0.0))[0], 0.0)       # and it does act closer in
++
++    def test_in_stop_floor_never_acts_outside_hard(self):
++        for d in np.arange(0.401, 1.0, 0.01):
++            for vn in (0.01, 0.05, 0.2, 0.6, 1.0):
++                for vt in (0.0, 0.4):
++                    self.assertEqual(self._rb(d, (vn, vt)), self._rb(d, (vn, vt), in_stop_s=0.2))
++
++
+ if __name__ == '__main__':
+     unittest.main()
+diff --git a/catkin_ws/src/nidar_safety/test/test_flight_envelope_guard.py b/catkin_ws/src/nidar_safety/test/test_flight_envelope_guard.py
+index 80c8519f..b5d67869 100644
+--- a/catkin_ws/src/nidar_safety/test/test_flight_envelope_guard.py
++++ b/catkin_ws/src/nidar_safety/test/test_flight_envelope_guard.py
+@@ -7,6 +7,7 @@ topics, etc. and is exercised in simulation instead. Run with:
+     python3 -m unittest catkin_ws.src.nidar_safety.test.test_flight_envelope_guard
+ or just: python3 -m unittest (from this directory).
+ """
++import json
+ import math
+ import os
+ import sys
+@@ -31,6 +32,7 @@ from sensor_msgs.msg import PointCloud2, PointField  # noqa: E402
+ from quadrotor_msgs.msg import PositionCommand  # noqa: E402
+ from std_msgs.msg import String  # noqa: E402
+ import flight_envelope_guard as feg  # noqa: E402
++import clearance as clr_mod  # noqa: E402
+ from flight_envelope_guard import limit_setpoint_step  # noqa: E402
+ 
+ 
+@@ -725,19 +727,19 @@ class GuardLogicTest(unittest.TestCase):
+         g.diag_writer = SimpleNamespace(writerow=rows.append)
+         self.world_pose(0.0, 0.0, 1.5)
+         g.fuel_cb(self.cmd(0.0, 0.3, 1.5))                 # no scan yet: blank clr_* columns
+-        self.assertEqual(rows[-1][24:], [''] * 8)
++        self.assertEqual(rows[-1][24:32], [''] * 8)   # 2026-11-17 smooth B: 5 columns follow
+         self.scan_wall_ahead(0.80)
+         g.clearance_scan_time = rospy.Time.from_sec(self.t - 0.1)
+         g.fuel_cb(self.cmd(0.0, 0.3, 1.5))
+         row = rows[-1]
+-        self.assertEqual(len(row), 32)
++        self.assertEqual(len(row), 39)                     # 2026-11-18 rear: was 37 (smooth B: 32)
+         self.assertAlmostEqual(row[24], 0.80, places=3)
+         self.assertAlmostEqual(row[25], -1.0, places=3)    # away from the wall: body -x
+         self.assertAlmostEqual(row[26], 0.0, places=3)
+         self.assertAlmostEqual(row[27], 0.1, places=3)
+         self.assertEqual(row[28], 81)
+         g._diag_row([1.0, 'REJECT', 'X'])                  # short rows are padded, clr at the end
+-        self.assertEqual(len(rows[-1]), 32)
++        self.assertEqual(len(rows[-1]), 39)                # 2026-11-18 rear: was 37 (smooth B: 32)
+         self.assertEqual(rows[-1][3:24], [''] * 21)
+         self.assertEqual(rows[-1][28], 81)
+ 
+@@ -950,7 +952,7 @@ class GuardLogicTest(unittest.TestCase):
+         self.set_vel(0.5)
+         g.fuel_cb(self.cmd(0.0, 0.0, 1.5))
+         row = rows[-1]
+-        self.assertEqual(len(row), 32)
++        self.assertEqual(len(row), 39)                          # 2026-11-18 rear: was 37 (smooth B: 32)
+         self.assertAlmostEqual(row[29], -0.25 / 0.46, places=3)     # clr_brake_ax (camera_init x)
+         self.assertAlmostEqual(row[30], 0.0, places=3)
+         self.assertAlmostEqual(row[31], 0.5, places=3)              # clr_vn
+@@ -1254,5 +1256,846 @@ class GuardLogicTest(unittest.TestCase):
+             self.assertAlmostEqual(self.all_sent[-1].yaw, expect, places=6, msg=str(d))
+ 
+ 
++    # -- 2026-11-17 smooth B: clearance-layer smoothing ---------------------------------------
++    GUARD_YAML = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..',
++                              'nidar_config', 'config', 'flight_envelope_guard.yaml')
++
++    def smooth_on(self, smooth=True, rear=False, ws2=False):
++        """Shipped config (generated flight_envelope_guard.yaml): hard 0.40 / slow 0.85 etc.,
++        and with smooth=True the 2026-11-17 smoothing parameters too (False: 12 Nov defaults)."""
++        import yaml
++        cfg = yaml.safe_load(open(self.GUARD_YAML))['flight_envelope_guard']
++        g = self.g
++        g.clearance_enable = True
++        for k in ('clearance_hard_m', 'clearance_slow_m', 'clearance_gain', 'clearance_lookahead_s',
++                  'clearance_brake_acc_max', 'clearance_release_m', 'max_accel_ff_xy'):
++            setattr(g, k, cfg[k])
++        if smooth:
++            for k in feg.FlightEnvelopeGuard._SMOOTH_B_PARAMS:
++                setattr(g, k, cfg[k])
++        if rear:                                    # 2026-11-18 rear
++            for k in feg.FlightEnvelopeGuard._REAR_PARAMS:
++                setattr(g, k, cfg[k])
++        if ws2:                                     # 2026-11-20 WS-2
++            for k in feg.FlightEnvelopeGuard._WS2_PARAMS:
++                setattr(g, k, cfg[k])
++        return cfg
++
++    def scan_pts(self, pts):
++        g = self.g
++        g.clearance_pts = pts
++        g.clearance_near = feg.clr.nearest_obstacle(pts)
++        g.clearance_scan_time = rospy.Time.from_sec(self.t)
++        g._update_sectors()
++
++    @staticmethod
++    def walls_body(walls, rng=None, noise=0.0):
++        """('front' | 'right' | 'left', distance) walls as body-frame lines (yaw 0)."""
++        s = np.linspace(-1.0, 1.0, 81)
++        out = []
++        for kind, d in walls:
++            d = d + (rng.uniform(-noise, noise) if noise else 0.0)
++            if kind == 'front':
++                out.append(np.stack([np.full_like(s, d), s], axis=1))
++            elif kind == 'right':
++                out.append(np.stack([s, np.full_like(s, -d)], axis=1))
++            else:
++                out.append(np.stack([s, np.full_like(s, d)], axis=1))
++        return np.concatenate(out)
++
++    def closed_loop(self, fuel, walls_fn, v0, steps, px4=True, noise=0.0, vnoise=0.0, seed=1,
++                    scan_fn=None):
++        """Guard in the loop with a PX4-like vehicle at 100 Hz (yaw 0: body x = world +y, body
++        left = world -x). PX4 model: v_sp = v_ff + MPC_XY_P 0.95 (p_sp - p),
++        a = a_ff + MPC_XY_VEL_P_ACC 1.8 (v_sp - v), |a| <= 4.6 (25 deg tilt), 0.05 s attitude
++        lag. px4=False: the vehicle realises only the guard's acceleration feed-forward
++        (worst case for the brake: no velocity loop, no velocity cap). Scans at 10 Hz.
++        scan_fn(p): optional scan source instead of scan_pts(walls_body(...)) (2026-11-18 rear).
++        Returns dict(dmin, sent (N,2 world xy), brake_x (world x of clr_brake_w), acc (N,2))."""
++        g = self.g
++        rng = np.random.default_rng(seed)
++        p, v, ar = np.zeros(2), np.array(v0, dtype=float), np.zeros(2)
++        dmin, sent, brake_x, acc = 9.0, [], [], []
++        for i in range(steps):
++            self.t += 0.01
++            g.last_vision_time = g.last_range_time = rospy.Time.from_sec(self.t)
++            self.world_pose(p[0], p[1], 1.5)
++            vm = v + (rng.uniform(-vnoise, vnoise, 2) if vnoise else 0.0)
++            self.set_vel(vm[1], -vm[0])
++            walls = walls_fn(p)
++            dmin = min(dmin, min(d for _, d in walls))
++            if i % 10 == 0:
++                if scan_fn is None:
++                    self.scan_pts(self.walls_body(walls, rng, noise))
++                else:
++                    scan_fn(p)
++            pf, vf = fuel(i * 0.01, p)
++            m = self.cmd(pf[0], pf[1], 1.5)
++            m.velocity.x, m.velocity.y = vf[1], -vf[0]
++            g.fuel_cb(m)
++            t = self.all_sent[-1]
++            psp = np.array([-t.position.y, t.position.x])
++            vff = np.array([-t.velocity.y, t.velocity.x])
++            aff = np.array([-t.acceleration_or_force.y, t.acceleration_or_force.x])
++            sent.append(psp)
++            brake_x.append(g.clr_brake_w[0])
++            acc.append(aff)
++            a = aff + 1.8 * (vff + 0.95 * (psp - p) - v) if px4 else aff
++            n = math.hypot(*a)
++            if n > 4.6:
++                a = a * 4.6 / n
++            ar += (a - ar) * 0.01 / 0.06
++            v = v + ar * 0.01
++            p = p + v * 0.01
++        return dict(dmin=dmin, sent=np.array(sent), brake_x=np.array(brake_x), acc=np.array(acc))
++
++    @staticmethod
++    def brake_transitions(bx, thr=0.05):
++        """Changes of the brake state off / +x / -x (on/off and left/right flips)."""
++        st = np.where(np.abs(bx) < thr, 0, np.sign(bx))
++        return int(np.sum(st[1:] != st[:-1]))
++
++    def corridor(self, smooth, ws2=False, half=0.6):
++        """1.2 m corridor (walls 0.6 m each side), 0.5 m/s, FUEL weaving +-0.12 m, 2 cm scan
++        noise, +-0.05 m/s measured-velocity noise; 8 s. ws2 / half: 2026-11-20 WS-2 parameters,
++        corridor half width."""
++        self.setUp()
++        self.smooth_on(smooth, ws2=ws2)
++        w = 2 * math.pi * 0.3
++
++        def fuel(t, p):
++            return ((0.12 * math.sin(w * t), p[1] + 0.3), (0.12 * w * math.cos(w * t), 0.5))
++        return self.closed_loop(fuel, lambda p: [('right', half - p[0]), ('left', half + p[0])],
++                                (0.0, 0.5), 800, noise=0.02, vnoise=0.05, seed=3)
++
++    def test_smooth_no_brake_chatter_in_noisy_corridor(self):
++        legacy = self.corridor(False)
++        smooth = self.corridor(True)
++        self.assertGreater(self.brake_transitions(legacy['brake_x']), 100)   # 12 Nov: chatter
++        self.assertLessEqual(self.brake_transitions(smooth['brake_x']), 2)
++        jerk = lambda a: float(np.sqrt(np.mean(np.sum((np.diff(a, axis=0) / 0.01) ** 2, axis=1))))
++        self.assertLess(jerk(smooth['acc']), 0.2 * jerk(legacy['acc']))
++        self.assertGreater(smooth['dmin'], 0.40)
++
++    def approach(self, smooth, v0, angle_deg=0.0, px4=True, wall_y=1.33, rear=None, ws2=False):
++        """Straight at a wall (world y = wall_y) at v0, FUEL keeps commanding v0 and a point
++        0.5 m further on (it ignores the wall). rear (2026-11-18): None = old scan path;
++        False / True = scans through _process_scan (both memories) with the rear layers off / on.
++        ws2 (2026-11-20): shipped WS-2 parameters on."""
++        self.setUp()
++        self.smooth_on(smooth, rear=bool(rear), ws2=ws2)
++        a = math.radians(angle_deg)
++        u = np.array([math.sin(a), math.cos(a)])
++
++        def fuel(t, p):
++            return tuple(p + 0.5 * u), tuple(v0 * u)
++        walls = lambda p: [('front', wall_y - p[1])]
++        scan_fn = None if rear is None else (lambda p: self.scan_live(self.walls_body(walls(p))))
++        return self.closed_loop(fuel, walls, tuple(v0 * u), 500, px4=px4, scan_fn=scan_fn)
++
++    def test_smooth_stops_before_hard_m_at_1mps(self):
++        for v0 in (0.6, 1.0, 1.1):
++            for ang in (0.0, 30.0):
++                r = self.approach(True, v0, ang)
++                self.assertGreater(r['dmin'], 0.40, msg='v0=%.1f angle=%.0f' % (v0, ang))
++        # Worst case for the brake alone (vehicle follows only the accel FF, scan 10 Hz so the
++        # distance is up to 0.1 s old): within 1 cm of hard_m; the 12 Nov brake reached 0.31 m.
++        for v0 in (1.0, 1.1):
++            self.assertGreater(self.approach(True, v0, px4=False)['dmin'], 0.39)
++        self.assertLess(self.approach(False, 1.0, px4=False)['dmin'], 0.33)
++
++    def test_smooth_sent_position_continuous_during_clamp(self):
++        """FUEL's point 0.5 m ahead weaving 0.08..0.32 m toward a side wall 0.6 m away: CLAMP
++        switches on and off. 12 Nov: the sent point jumps between 'near the vehicle' and FUEL's
++        point; now it moves continuously and never closer to the wall than before."""
++        def fuel(t, p):
++            return (p[0] + 0.2 + 0.12 * math.sin(math.pi * t), p[1] + 0.5), (0.0, 0.5)
++        res = {}
++        for smooth in (False, True):
++            self.setUp()
++            self.smooth_on(smooth)
++            r = self.closed_loop(fuel, lambda p: [('right', 0.6 - p[0])], (0.0, 0.5), 800,
++                                 noise=0.02, vnoise=0.03)
++            step = np.hypot(*np.diff(r['sent'], axis=0).T)
++            res[smooth] = (int(np.sum(step > 0.05)), float(step.max()), r['dmin'])
++        self.assertGreaterEqual(res[False][0], 5)                  # 12 Nov: jumps
++        self.assertEqual(res[True][0], 0)
++        self.assertLess(res[True][1], 0.03)
++        self.assertGreater(res[True][2], 0.40)
++        self.assertGreater(self.g.clearance_event_count, 0)       # the clamp did act
++
++    def test_smooth_position_blend_is_clamped_like_before(self):
++        """The blended point is never allowed past the clamp: FUEL point through a wall 0.6 m
++        ahead -> the sent point is at most 0.6 - 0.40 ahead, on the first command."""
++        g = self.g
++        self.smooth_on()
++        self.world_pose(0.0, 0.0, 1.5)
++        self.scan_pts(self.walls_body([('front', 0.60)]))
++        g.fuel_cb(self.cmd(0.0, 0.5, 1.5))
++        self.assertLessEqual(self.all_sent[-1].position.x, 0.20 + 1e-6)
++        self.assertEqual(g.clearance_event_count, 1)
++
++    def test_smooth_ff_rate_limits_in_free_space(self):
++        g = self.g
++        self.smooth_on()
++        self.world_pose(0.0, 0.0, 1.5)
++        vx, ax = [], []
++        for i in range(40):
++            self.t += 0.01
++            g.last_vision_time = g.last_range_time = rospy.Time.from_sec(self.t)
++            self.scan_pts(self.walls_body([('front', 3.0)]))       # fresh scan, nothing near
++            m = self.cmd(0.0, 0.0, 1.5)
++            m.velocity.x = 0.0 if i == 0 else 0.6                  # step 0 -> 0.6 m/s
++            m.acceleration.x = 0.0 if i == 0 else 0.8              # step 0 -> 0.8 m/s^2
++            g.fuel_cb(m)
++            vx.append(self.all_sent[-1].velocity.x)
++            ax.append(self.all_sent[-1].acceleration_or_force.x)
++        self.assertLessEqual(max(np.diff(vx)), 1.5 * 0.01 + 1e-9)  # ff_vel_rate 1.5 m/s^2
++        self.assertLessEqual(max(np.diff(ax)), 3.0 * 0.01 + 1e-9)  # ff_jerk 3 m/s^3
++        self.assertAlmostEqual(vx[-1], min(0.6, 39 * 0.015), places=6)
++        self.assertAlmostEqual(ax[-1], 0.8, places=6)
++
++    def test_smooth_velocity_cap_and_brake_onset_not_delayed(self):
++        """Protective changes pass the FF limiter at once: the velocity cap engages in one
++        command (same value as the 12 Nov guard), and an urgent brake (wall within 0.35 s) is
++        the raw value."""
++        capped = {}
++        for smooth in (False, True):
++            self.setUp()
++            g = self.g
++            self.smooth_on(smooth)
++            self.world_pose(0.0, 0.0, 1.5)
++            m = self.cmd(0.0, 0.0, 1.5)
++            m.velocity.x = 0.6
++            for _ in range(60):                                    # cruising 0.6 m/s, free
++                self.t += 0.01
++                g.last_vision_time = g.last_range_time = rospy.Time.from_sec(self.t)
++                self.scan_pts(self.walls_body([('front', 3.0)]))
++                g.fuel_cb(m)
++            self.assertAlmostEqual(self.all_sent[-1].velocity.x, 0.6, places=6)
++            self.t += 0.01
++            g.last_vision_time = g.last_range_time = rospy.Time.from_sec(self.t)
++            self.scan_pts(self.walls_body([('front', 0.55)]))      # wall appears at 0.55 m
++            g.fuel_cb(m)
++            capped[smooth] = (self.all_sent[-1].velocity.x, self.all_sent[-1].velocity.y)
++        self.assertLess(capped[True][0], 1.2 * (0.55 - 0.40) + 1e-9)
++        self.assertAlmostEqual(capped[True][0], capped[False][0], places=9)
++        self.assertAlmostEqual(capped[True][1], capped[False][1], places=9)
++        # urgent: 1.0 m/s, wall at 0.62 m (0.22 s to hard_m)
++        self.set_vel(1.0)
++        self.t += 0.01
++        g.last_vision_time = g.last_range_time = rospy.Time.from_sec(self.t)
++        self.scan_pts(self.walls_body([('front', 0.62)]))
++        g.fuel_cb(self.cmd(0.0, 0.0, 1.5))
++        bx, _, urgent = feg.clr.brake_accel_smooth(
++            (0.0, 0.0), (1.0, 0.0), g.clearance_sectors, 0.40, 2.0, g.clearance_brake_a_on,
++            g.clearance_brake_a_full, g.clearance_brake_t_lag_s, g.clearance_brake_v_dead,
++            g.clearance_brake_dead_s_m, g.clearance_brake_ahead_cos0,
++            g.clearance_brake_ahead_cos1, g.clearance_brake_urgent_ttc_s)
++        self.assertTrue(urgent and g.clr_brake_urgent)
++        self.assertLess(bx, -1.0)
++        self.assertAlmostEqual(self.all_sent[-1].acceleration_or_force.x, bx, places=6)
++
++    def test_smooth_brake_onset_is_rate_limited_when_not_urgent(self):
++        g = self.g
++        self.smooth_on()
++        self.world_pose(0.0, 0.0, 1.5)
++        self.set_vel(0.6)                                          # 0.6 m/s, wall 0.72 m: 0.53 s
++        b = []
++        for _ in range(10):
++            self.t += 0.01
++            g.last_vision_time = g.last_range_time = rospy.Time.from_sec(self.t)
++            self.set_vel(0.6)
++            self.scan_pts(self.walls_body([('front', 0.72)]))
++            g.fuel_cb(self.cmd(0.0, 0.0, 1.5))
++            self.assertFalse(g.clr_brake_urgent)
++            b.append(-g.clr_brake_w[1])                            # world +y = toward the wall
++        self.assertGreater(b[-1], 0.05)
++        self.assertLessEqual(max(np.diff([0.0] + b)), 5.0 * 0.01 + 1e-9)   # onset jerk 5 m/s^3
++
++    def test_smooth_push_is_immediate(self):
++        """Inside hard_m the push acts on the first command exactly as on 12 Nov (no blending)
++        and its feed-forward is not rate-limited."""
++        sent = {}
++        for smooth in (False, True):
++            self.setUp()
++            g = self.g
++            self.smooth_on(smooth)
++            self.world_pose(0.0, 0.0, 1.5)
++            self.scan_pts(self.walls_body([('front', 3.0)]))
++            m = self.cmd(0.0, 0.3, 1.5)
++            m.velocity.x = 0.5
++            for _ in range(5):
++                self.t += 0.01
++                g.last_vision_time = g.last_range_time = rospy.Time.from_sec(self.t)
++                self.scan_pts(self.walls_body([('front', 3.0)]))
++                g.fuel_cb(m)
++            self.t += 0.01
++            g.last_vision_time = g.last_range_time = rospy.Time.from_sec(self.t)
++            self.scan_pts(self.walls_body([('front', 0.30)]))      # now 0.30 m from a wall
++            g.fuel_cb(self.cmd(0.0, 0.0, 1.5))
++            t = self.all_sent[-1]
++            self.assertTrue(g.clr_latched)
++            sent[smooth] = (t.position.x, t.velocity.x)
++        self.assertAlmostEqual(sent[True][0], sent[False][0], places=9)
++        self.assertLess(sent[True][0], -0.09)                      # pushed out >= 0.10 m
++        self.assertAlmostEqual(sent[True][1], sent[False][1], places=9)
++
++    def test_smooth_mission_lost_not_delayed(self):
++        g = self.g
++        self.smooth_on()
++        self.fly()
++        self.world_pose(0.0, 1.0, 1.5)
++        self.scan_pts(self.walls_body([('front', 0.6)]))
++        self.t += 1.2
++        g.last_vision_time = g.last_range_time = rospy.Time.from_sec(self.t)
++        n = g.accepted_count
++        g.fuel_cb(self.cmd(0.0, 3.0, 1.5))
++        self.assertTrue(g.mission_lost)
++        self.assertEqual(g.accepted_count, n)
++        self.tick()
++        h = self.sent[0]
++        self.assertAlmostEqual(h.position.x, 1.0)
++        self.assertTrue(h.type_mask & feg.PositionTarget.IGNORE_VX)
++        self.assertTrue(h.type_mask & feg.PositionTarget.IGNORE_AFX)
++        self.t += 1.6                                   # > mission_lost_hold_s 1.5 after the trip
++        g.last_vision_time = g.last_range_time = rospy.Time.from_sec(self.t)
++        self.tick()
++        self.tick()
++        self.assertTrue(g.stream_stopped)
++
++    def test_smooth_cap_sectors_filtered_scan_to_scan(self):
++        g = self.g
++        self.smooth_on()
++        self.world_pose(0.0, 0.0, 1.5)
++        self.scan_pts(self.walls_body([('front', 0.60)]))
++        self.assertAlmostEqual(min(d for d, _ in g.clearance_sectors_cap), 0.60, places=3)
++        self.t += 0.1
++        self.scan_pts(self.walls_body([('front', 0.70)]))          # wall 'moved' 0.1 m away
++        self.assertAlmostEqual(min(d for d, _ in g.clearance_sectors_cap), 0.63, places=3)
++        self.assertAlmostEqual(min(d for d, _ in g.clearance_sectors), 0.70, places=3)  # raw
++        self.t += 0.1
++        self.scan_pts(self.walls_body([('front', 0.50)]))          # closer: at once
++        self.assertAlmostEqual(min(d for d, _ in g.clearance_sectors_cap), 0.50, places=3)
++
++    def test_smooth_boundary_clamp_after_ff_limiter(self):
++        """The world-boundary directional clamp is applied again after the FF limiter."""
++        g = self.g
++        self.smooth_on()
++        self.world_pose(0.0, 0.0, 1.5)
++        m = self.cmd(0.0, 0.0, 1.5)
++        m.velocity.x = 0.6
++        for _ in range(60):
++            self.t += 0.01
++            g.last_vision_time = g.last_range_time = rospy.Time.from_sec(self.t)
++            self.scan_pts(self.walls_body([('front', 3.0)]))
++            g.fuel_cb(m)
++        g.eff_yw_max = 0.2                                         # boundary right ahead
++        g.fuel_cb(m)
++        self.assertLessEqual(self.all_sent[-1].velocity.x, 1e-9)
++
++    def test_diag_has_yaw_and_gap_hold_columns(self):
++        g = self.g
++        rows = []
++        g.diag_writer = SimpleNamespace(writerow=rows.append)
++        self.smooth_on()
++        self.state()
++        self.world_pose(0.0, 0.0, 1.5)
++        self.scan_pts(self.walls_body([('front', 3.0)]))
++        m = self.cmd(0.0, 0.0, 1.5)
++        m.yaw = 0.4
++        g.fuel_cb(m)
++        row = rows[-1]
++        self.assertEqual(len(row), 39)                             # 2026-11-18 rear: was 37
++        self.assertAlmostEqual(row[32], 0.4)                       # fuel_yaw
++        self.assertAlmostEqual(row[33], self.all_sent[-1].yaw, places=4)   # sent_yaw (slewed)
++        self.assertEqual(row[34], 0)                               # not a gap hold
++        self.t += 0.3                                              # command gap > ff_fresh_s
++        self.tick()
++        row = rows[-1]
++        self.assertEqual(row[1:3], ['HOLD', 'GAP_HOLD'])
++        self.assertEqual(row[34], 1)
++        self.assertEqual(row[32], '')
++
++
++    # -- 2026-11-18 rear: rear blind spot ------------------------------------------------------
++    def pose_yaw(self, xw, yw, zw, yaw_c):
++        """Pose at world (xw, yw, zw) with camera_init yaw yaw_c (0: nose = world +y)."""
++        self.pose(yw, -xw, zw)
++        q = self.g.current_pose.pose.orientation
++        q.z, q.w = math.sin(yaw_c / 2.0), math.cos(yaw_c / 2.0)
++
++    def scan_live(self, pts):
++        """One scan of (already cropped) live points through the guard's per-scan path."""
++        g = self.g
++        g.clearance_scan_time = rospy.Time.from_sec(self.t)
++        g._process_scan(np.asarray(pts, dtype=float).reshape(-1, 2))
++
++    def scan_rear_wall(self, p, yaw_c, wall_yw, vis_r=0.45):
++        """Live scan of a wall along world y = wall_yw (x in [-1.5, 1.5]) from world p, nose at
++        camera yaw yaw_c, as the pitched Mid-360 sees it: in the rear cone (|bearing| >= 110 deg)
++        only within vis_r (band top 0.15 m: ~0.45 m), crop 0.20-2.0 m, body box 0.12 m."""
++        xs = np.linspace(-1.5, 1.5, 121)
++        wc = np.stack([np.full_like(xs, wall_yw) - p[1], -(xs - p[0])], axis=1)   # camera, rel.
++        c, s = math.cos(yaw_c), math.sin(yaw_c)
++        b = np.stack([c * wc[:, 0] + s * wc[:, 1], -s * wc[:, 0] + c * wc[:, 1]], axis=1)
++        r = np.hypot(b[:, 0], b[:, 1])
++        rear = b[:, 0] <= r * math.cos(math.radians(110))
++        keep = (r >= 0.20) & (r <= 2.0) & (~rear | (r <= vis_r))
++        self.scan_live(b[keep])
++
++    def see_then_turn(self, wall_yw):
++        """Facing the wall (yaw pi), then a 180 deg turn at 1 rad/s to yaw 0 (wall behind)."""
++        self.set_vel(0.0, 0.0)
++        for k in range(36):
++            self.t += 0.1
++            yaw = math.pi - min(k * 0.1, math.pi)
++            self.pose_yaw(0.0, 0.0, 1.5, yaw)
++            self.set_vel(0.0, 0.0)
++            self.scan_rear_wall((0.0, 0.0), yaw, wall_yw)
++
++    def rear_approach(self, mem=True, cap=False, v0=0.6, d0=1.3):
++        """Backward (world -y, nose +y) at v0 toward a wall d0 behind, FUEL ignoring it; the
++        wall was seen ahead before a 180 deg turn. Shipped yaml with the rear layers; the 2D scan
++        emulates the band top 0.15 (rear_z_max not modelled here)."""
++        self.setUp()
++        self.smooth_on(True, rear=True)
++        g = self.g
++        if not mem:
++            g.clearance_rear_mem_s = 0.0
++        if not cap:
++            g.clearance_rear_cap_mps = 0.0
++        self.see_then_turn(-d0)
++        u = np.array([0.0, -1.0])
++
++        def fuel(t, p):
++            return tuple(p + 0.5 * u), tuple(v0 * u)
++        return self.closed_loop(fuel, lambda p: [('rear', p[1] + d0)], tuple(v0 * u), 600,
++                                scan_fn=lambda p: self.scan_rear_wall(p, 0.0, -d0))
++
++    def test_rear_shipped_yaml_turns_layers_on(self):
++        cfg = self.smooth_on(True, rear=True)
++        self.assertGreater(cfg['clearance_rear_mem_s'], 0.0)
++        self.assertGreater(cfg['clearance_rear_cap_mps'], 0.0)
++        self.assertLess(cfg['clearance_rear_cap_mps'],
++                        cfg['clearance_gain'] * (cfg['clearance_slow_m'] - cfg['clearance_hard_m']))
++        self.assertGreater(cfg['clearance_rear_z_max_m'], cfg['clearance_z_max_m'])
++        self.assertEqual((cfg['clearance_hard_m'], cfg['clearance_slow_m']), (0.40, 0.85))
++
++    def test_rear_backward_approach_to_wall_seen_earlier_stops(self):
++        for v0 in (0.6, 1.0):
++            r = self.rear_approach(mem=True, v0=v0)
++            self.assertGreater(r['dmin'], 0.40, msg='memory on, v0=%.1f' % v0)
++            self.assertGreater(self.g.clr_rear_mem_n, 0)
++        # the blind spot itself: without the memory the guard sees the wall only inside 0.45 m
++        self.assertLess(self.rear_approach(mem=False, v0=1.0)['dmin'], 0.40)
++
++    def test_rear_cap_alone_slows_blind_backward_approach(self):
++        # memory off, only the backward cap: 0.25 m/s into the blind sector, braked in time
++        r = self.rear_approach(mem=False, cap=True, v0=1.0)
++        self.assertGreater(r['dmin'], 0.40)
++
++    def test_rear_memory_expires_and_resets(self):
++        g = self.g
++        self.smooth_on(True, rear=True)
++        self.see_then_turn(-0.8)
++        self.assertGreater(g.clr_rear_mem_n, 0)
++        n_keep = int(g.clearance_rear_mem_s * 10) + 5        # scans past the retention
++        for _ in range(n_keep):
++            self.t += 0.1
++            self.pose_yaw(0.0, 0.0, 1.5, 0.0)
++            self.scan_rear_wall((0.0, 0.0), 0.0, -0.8)
++        self.assertEqual(g.clr_rear_mem_n, 0)
++        self.assertEqual(g.clr_rear_mem.size(), 0)
++        # pose jump (LIO reset): memory dropped at once
++        self.see_then_turn(-0.8)
++        self.assertGreater(g.clr_rear_mem.size(), 0)
++        self.t += 0.1
++        self.pose_yaw(0.0, 0.6, 1.5, 0.0)                     # 0.6 m in 0.1 s at rest
++        self.scan_rear_wall((0.0, 0.6), 0.0, -0.8)
++        self.assertEqual(g.clr_rear_mem_n, 0)
++        self.assertEqual(g.clr_rear_mem.size(), 0)
++        # scan gap over 1 s: dropped too
++        self.see_then_turn(-0.8)
++        self.t += 1.5
++        self.pose_yaw(0.0, 0.0, 1.5, 0.0)
++        self.scan_rear_wall((0.0, 0.0), 0.0, -0.8)
++        self.assertEqual(g.clr_rear_mem_n, 0)
++        # off: nothing stored
++        g.clearance_rear_mem_s = 0.0
++        self.see_then_turn(-0.8)
++        self.assertEqual(g.clr_rear_mem.size(), 0)
++
++    def fuel_once(self, vxw, vyw):
++        """One FUEL command at the vehicle (0, 0) with world velocity (vxw, vyw); returns the sent
++        world velocity."""
++        m = self.cmd(0.5 * vxw, 0.5 * vyw, 1.5)
++        m.velocity.x, m.velocity.y = vyw, -vxw
++        self.g.fuel_cb(m)
++        t = self.all_sent[-1]
++        return -t.velocity.y, t.velocity.x
++
++    def rear_cap_setup(self, pts):
++        self.smooth_on(True, rear=True)
++        self.g.clearance_rear_mem_s = 0.0
++        self.g.last_vision_time = self.g.last_range_time = rospy.Time.from_sec(self.t)
++        self.world_pose(0.0, 0.0, 1.5)
++        self.set_vel(0.0, 0.0)
++        self.scan_live(pts)
++
++    def test_rear_cap_only_blind_sectors_backward(self):
++        g = self.g
++        self.rear_cap_setup(np.zeros((0, 2)))                 # nothing in band anywhere
++        vx, vy = self.fuel_once(0.0, -0.6)                     # backward (nose = world +y)
++        self.assertTrue(g.clr_rear_cap)
++        self.assertGreaterEqual(vy, -g.clearance_rear_cap_mps - 1e-6)
++        self.assertAlmostEqual(vx, 0.0, places=6)
++        self.setUp()
++        self.rear_cap_setup(np.zeros((0, 2)))
++        vx, vy = self.fuel_once(0.0, 0.6)                      # forward: untouched
++        self.assertFalse(self.g.clr_rear_cap)
++        self.assertAlmostEqual(vy, 0.6, places=6)
++        self.setUp()
++        self.rear_cap_setup(np.zeros((0, 2)))
++        vx, vy = self.fuel_once(-0.6, 0.0)                     # sideways (90 deg): untouched
++        self.assertFalse(self.g.clr_rear_cap)
++        self.assertAlmostEqual(vx, -0.6, places=6)
++        # rear sector seen live (points 1.2 m behind, beyond slow_m): no cap
++        self.setUp()
++        behind = np.stack([np.full(9, -1.2), np.linspace(-0.2, 0.2, 9)], axis=1)
++        self.rear_cap_setup(behind)
++        vx, vy = self.fuel_once(0.0, -0.6)
++        self.assertFalse(self.g.clr_rear_cap)
++        self.assertAlmostEqual(vy, -0.6, places=6)
++
++    def test_rear_cap_never_on_push(self):
++        # inside hard_m of a wall ahead: the push and any motion away are never rear-capped
++        ahead = np.stack([np.full(41, 0.35), np.linspace(-0.5, 0.5, 41)], axis=1)
++        self.rear_cap_setup(ahead)
++        vx, vy = self.fuel_once(0.0, -0.6)
++        self.assertFalse(self.g.clr_rear_cap)
++        self.assertAlmostEqual(vy, -0.6, places=6)
++
++    def test_rear_layers_no_effect_on_forward_flight(self):
++        for v0, ang in ((0.6, 0.0), (1.0, 0.0), (1.0, 30.0)):
++            off = self.approach(True, v0, ang, rear=False)
++            on = self.approach(True, v0, ang, rear=True)
++            np.testing.assert_allclose(on['sent'], off['sent'], atol=1e-9)
++            np.testing.assert_allclose(on['acc'], off['acc'], atol=1e-9)
++            self.assertEqual(on['dmin'], off['dmin'])
++            self.assertGreater(on['dmin'], 0.40)
++
++    # ---- 2026-11-18 GCS wall-closeness feed (/nidar/guard/clearance) ----
++    def _feed_scan(self, live, mem=None, age=0.05):
++        g = self.g
++        g.clearance_enable = True
++        g.clearance_stale_s = 0.3
++        g.clearance_scan_time = rospy.Time.from_sec(self.t - age)
++        g.clearance_live_pts = live
++        g.clearance_pts = live if mem is None else np.concatenate([live, mem], axis=0)
++        g.clearance_near = clr_mod.nearest_obstacle(g.clearance_pts)
++        g.clr_rear_mem_n = 0 if mem is None else int(mem.shape[0])
++
++    def test_feed_no_scan_is_inactive_and_json_safe(self):
++        snap = self.g.clearance_snapshot()
++        self.assertIsNone(snap['d'])
++        self.assertIsNone(snap['age'])
++        self.assertFalse(snap['active'])
++        self.assertEqual(snap['sec'], [None] * 12)
++        json.dumps(snap)
++
++    def test_feed_nearest_distance_bearing_and_sectors(self):
++        # wall 0.6 m ahead (nose) and one 1.0 m to the left (+y)
++        ahead = np.stack([np.full(5, 0.6), np.linspace(-0.05, 0.05, 5)], axis=1)
++        left = np.stack([np.linspace(-0.05, 0.05, 5), np.full(5, 1.0)], axis=1)
++        self._feed_scan(np.concatenate([ahead, left]))
++        snap = self.g.clearance_snapshot()
++        self.assertTrue(snap['active'])
++        self.assertAlmostEqual(snap['d'], 0.6, delta=0.01)
++        self.assertAlmostEqual(snap['bear'], 0.0, delta=3.0)
++        self.assertAlmostEqual(snap['sec'][0], 0.6, delta=0.01)
++        self.assertAlmostEqual(snap['sec'][3], 1.0, delta=0.01)   # +90 deg = left
++        self.assertIsNone(snap['sec'][6])                           # nothing behind
++        self.assertEqual(sum(snap['mem']), 0)
++        self.assertEqual((snap['hard'], snap['slow']), (0.32, 0.60))
++        json.dumps(snap)
++
++    def test_feed_marks_rear_memory_sector_and_stale(self):
++        live = np.stack([np.full(5, 1.5), np.linspace(-0.05, 0.05, 5)], axis=1)
++        mem = np.stack([np.full(5, -0.7), np.linspace(-0.05, 0.05, 5)], axis=1)
++        self._feed_scan(live, mem)
++        snap = self.g.clearance_snapshot()
++        self.assertEqual(snap['rear_n'], 5)
++        self.assertEqual(snap['mem'][6], 1)
++        self.assertEqual(sum(snap['mem']), 1)
++        self.assertAlmostEqual(abs(snap['bear']), 180.0, delta=3.0)
++        self.t += 1.0                      # scan now 1.05 s old: stale
++        snap = self.g.clearance_snapshot()
++        self.assertFalse(snap['active'])
++        self.assertEqual(snap['sec'], [None] * 12)
++
++    def test_feed_flags(self):
++        self._feed_scan(np.stack([np.full(5, 0.3), np.linspace(-0.05, 0.05, 5)], axis=1))
++        g = self.g
++        g.clr_latched = True
++        g.clr_brake_urgent = True
++        g.clr_rear_cap = True
++        g.clr_brake_w = (0.3, 0.4)
++        g.clr_code_last, g.clr_code_time = 'CLEARANCE_CLAMP', rospy.Time.from_sec(self.t - 0.1)
++        snap = g.clearance_snapshot()
++        self.assertTrue(snap['push'] and snap['clamp'] and snap['urgent'] and snap['rear_cap'])
++        self.assertAlmostEqual(snap['brake'], 0.5, places=3)
++        g.clr_code_time = rospy.Time.from_sec(self.t - 2.0)         # old command: no CLAMP
++        self.assertFalse(g.clearance_snapshot()['clamp'])
++
++    def test_feed_publish_cb_never_raises(self):
++        out = []
++        self.g.pub_clearance = SimpleNamespace(publish=out.append)
++        self.g._clearance_pub_cb(None)
++        self.assertEqual(len(out), 1)
++        self.assertIn('"d":null', out[0].data)
++        self.g.pub_clearance = SimpleNamespace(publish=lambda m: 1 / 0)
++        self.g._clearance_pub_cb(None)     # swallowed
++
++
++    # -- 2026-11-20 WS-2: guard mechanism (wall-normal limits, C1 cap, MAJOR-5) ------------------
++    MISSION_YAML = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..',
++                                'nidar_config', 'config', 'mission_config.yaml')
++
++    def test_ws2_shipped_config_turns_it_on_and_keeps_margins(self):
++        import yaml
++        with open(self.GUARD_YAML) as fh:
++            cfg = yaml.safe_load(fh)['flight_envelope_guard']
++        for k in feg.FlightEnvelopeGuard._WS2_PARAMS:
++            self.assertIn(k, cfg)
++        self.assertIs(cfg['clearance_ws2_enable'], True)
++        self.assertEqual((cfg['clearance_hard_m'], cfg['clearance_slow_m']), (0.4, 0.85))
++        with open(self.MISSION_YAML) as fh:
++            cl = yaml.safe_load(fh)['nidar']['guard']['clearance']
++        for k in feg.FlightEnvelopeGuard._WS2_PARAMS:
++            short = k[len('clearance_'):]
++            self.assertIn(short, cl)
++            self.assertEqual(cl[short], cfg[k], msg=k)       # yaml generated from mission_config
++        # class default stays the old behaviour (older tests and a guard without the yaml)
++        self.assertFalse(feg.FlightEnvelopeGuard.clearance_ws2_enable)
++
++    def test_ws2_flag_off_reproduces_previous_behaviour(self):
++        """Shipped config with clearance_ws2_enable false == the config without any WS-2 key."""
++        def fuel(t, p):
++            return (p[0] + 0.2 + 0.12 * math.sin(math.pi * t), p[1] + 0.5), (0.1, 0.5)
++        walls = lambda p: [('right', 0.6 - p[0]), ('front', 2.0 - p[1])]
++        out = []
++        for variant in ('none', 'off'):
++            self.setUp()
++            self.smooth_on(True, rear=True, ws2=(variant == 'off'))
++            if variant == 'off':
++                self.g.clearance_ws2_enable = False
++            r = self.closed_loop(fuel, walls, (0.0, 0.5), 300, noise=0.02, vnoise=0.03)
++            out.append(r)
++        np.testing.assert_array_equal(out[0]['sent'], out[1]['sent'])
++        np.testing.assert_array_equal(out[0]['acc'], out[1]['acc'])
++
++    def test_ws2_along_wall_velocity_passes_unchanged(self):
++        """Flying along a wall 0.55 m away at 0.6 m/s: the old oblique sectors cut and deflect
++        the along-wall speed; with WS-2 the sent velocity equals FUEL's."""
++        res = {}
++        for ws2 in (False, True):
++            self.setUp()
++            g = self.g
++            self.smooth_on(True, ws2=ws2)
++            for _ in range(80):
++                self.t += 0.01
++                g.last_vision_time = g.last_range_time = rospy.Time.from_sec(self.t)
++                self.world_pose(0.0, 0.0, 1.5)
++                self.set_vel(0.6, 0.0)
++                self.scan_pts(self.walls_body([('right', 0.55)]))
++                m = self.cmd(0.0, 0.3, 1.5)
++                m.velocity.x = 0.6                      # camera x = body forward = world +y
++                g.fuel_cb(m)
++            t = self.all_sent[-1]
++            res[ws2] = (t.velocity.x, t.velocity.y, g.clr_brake_w)
++        self.assertLess(res[False][0], 0.6 - 0.02)     # old: along-wall speed cut
++        self.assertAlmostEqual(res[True][0], 0.6, places=9)
++        self.assertAlmostEqual(res[True][1], 0.0, places=9)
++        self.assertEqual(res[True][2], (0.0, 0.0))     # no brake for motion along the wall
++
++    def test_ws2_stops_before_hard_m(self):
++        for v0 in (0.6, 1.0, 1.1):
++            r = self.approach(True, v0, 0.0, ws2=True)
++            self.assertGreater(r['dmin'], 0.40, msg='v0=%.1f head-on' % v0)
++            for ang in (30.0, 60.0):
++                # FUEL keeps flying into the wall at an angle: the vehicle slides along hard_m
++                r = self.approach(True, v0, ang, ws2=True)
++                self.assertGreater(r['dmin'], 0.399, msg='v0=%.1f angle=%.0f' % (v0, ang))
++        # Worst case for the brake alone (accel FF only): within 1 cm of hard_m, as before.
++        for v0 in (1.0, 1.1):
++            self.assertGreater(self.approach(True, v0, px4=False, ws2=True)['dmin'], 0.39)
++        # with the rear layers and the per-scan path as well
++        self.assertGreater(self.approach(True, 1.0, rear=True, ws2=True)['dmin'], 0.40)
++
++    def test_ws2_narrow_corridor_less_jerk_no_wall_strike(self):
++        jerk = lambda a: float(np.sqrt(np.mean(np.sum((np.diff(a, axis=0) / 0.01) ** 2, axis=1))))
++        old = self.corridor(True, half=0.5)
++        new = self.corridor(True, ws2=True, half=0.5)
++        self.assertGreater(new['dmin'], 0.40)
++        self.assertLess(jerk(new['acc']), 0.5 * jerk(old['acc']))
++        self.assertLessEqual(self.brake_transitions(new['brake_x']), 2)
++
++    def _blend_case(self, ws2, scan, prev_off_w, cmd_w=(0.0, 0.3)):
++        """One accepted command at the origin (yaw 0) after a previous sent offset prev_off_w
++        (world) 0.01 s earlier; returns (sent world xy, FUEL world xy)."""
++        self.setUp()
++        g = self.g
++        self.smooth_on(True, rear=True, ws2=ws2)
++        self.world_pose(0.0, 0.0, 1.5)
++        self.set_vel(0.0, 0.0)
++        self.scan_live(scan)
++        g.clr_pos_off = tuple(prev_off_w)
++        g.clr_pos_time = self.t - 0.01
++        g.fuel_cb(self.cmd(cmd_w[0], cmd_w[1], 1.5))
++        t = self.all_sent[-1]
++        return np.array([-t.position.y, t.position.x]), np.array(cmd_w)
++
++    def test_ws2_smoothing_never_moves_toward_unseen_rear(self):
++        """MAJOR-5: a blend tail pointing backwards (world -y) while nothing is seen behind:
++        the old blend leaves the setpoint 0.2+ m toward the blind rear; WS-2 removes that part."""
++        front = self.walls_body([('front', 1.2)])                     # only the front is seen
++        old, fuel = self._blend_case(False, front, (0.0, -0.3))
++        self.assertLess(old[1], fuel[1] - 0.2)
++        new, fuel = self._blend_case(True, front, (0.0, -0.3))
++        self.assertGreaterEqual(new[1], fuel[1] - 1e-9)
++        u = clr_mod.unseen_dirs(self.g.clearance_pts)
++        dev_b = (new[1] - fuel[1], -(new[0] - fuel[0]))               # world -> body (yaw 0)
++        for ux, uy in u:
++            self.assertLessEqual(dev_b[0] * ux + dev_b[1] * uy, 1e-9)
++
++    def test_ws2_smoothing_never_moves_toward_wall_within_slow(self):
++        """MAJOR-5: blend tail toward a wall 0.6 m to the right (world +x): the old blend keeps the
++        setpoint displaced toward it; WS-2 sends no more toward the wall than the target."""
++        scan = np.concatenate([self.walls_body([('right', 0.6), ('front', 1.2), ('left', 1.2)]),
++                               self.walls_body([('front', 1.2)]) * np.array([-1.0, 1.0])])
++        old, fuel = self._blend_case(False, scan, (0.15, 0.0))
++        self.assertGreater(old[0], fuel[0] + 0.1)
++        new, fuel = self._blend_case(True, scan, (0.15, 0.0))
++        self.assertLessEqual(new[0], fuel[0] + 1e-9)
++
++    def test_ws2_push_outward_part_is_immediate(self):
++        """Inside hard_m (wall 0.35 m ahead): the PUSH now goes through the protective blend; its
++        outward part is applied on the first command and FUEL's along-wall part is kept."""
++        self.setUp()
++        g = self.g
++        self.smooth_on(True, ws2=True)
++        self.world_pose(0.0, 0.0, 1.5)
++        self.set_vel(0.0, 0.0)
++        self.scan_pts(self.walls_body([('front', 0.35)]))
++        g.fuel_cb(self.cmd(0.2, 0.3, 1.5))       # FUEL: 0.3 into the wall, 0.2 along it
++        t = self.all_sent[-1]
++        sent = np.array([-t.position.y, t.position.x])
++        self.assertEqual(g.clr_code_last, clr_mod.CODE_PUSH)
++        self.assertLessEqual(sent[1], -(0.40 - 0.35) + 1e-9)   # pushed out by >= hard - d
++        self.assertGreater(sent[0], 0.0)                         # along-wall part not dropped
++
++
++    # -- 2026-11-20 WS-2 follow-up: fit margin (brake + velocity cap, fitted walls only) --------
++    def test_ws2_followup2_fit_margin_default_off_and_never_in_brake(self):
++        """Follow-up 2 (batch s4): fit_margin_m ships as 0; even when set, the brake context holds
++        the true-distance wall-normal sectors (no margin, no scan-age prediction)."""
++        cfg = self.smooth_on(True, ws2=True)
++        self.assertEqual(cfg['clearance_fit_margin_m'], 0.0)
++        for margin in (0.0, 0.12):
++            self.setUp()
++            g = self.g
++            self.smooth_on(True, ws2=True)
++            g.clearance_fit_margin_m = margin
++            self.world_pose(0.0, 0.0, 1.5)
++            self.set_vel(0.5, 0.0)
++            self.scan_pts(self.walls_body([('front', 0.60), ('right', 0.7)]))
++            self.t += 0.05                                   # scan 0.05 s old
++            g.last_vision_time = g.last_range_time = rospy.Time.from_sec(self.t)
++            self.set_vel(0.5, 0.0)
++            g.fuel_cb(self.cmd(0.0, 0.3, 1.5))
++            self.assertEqual(g._clr_brake_ctx[2], g.clearance_sectors, msg='margin %.2f' % margin)
++            self.assertIsNone(g._clr_brake_margins)
++
++    def test_ws2_followup2_brake_is_round_b_outside_hard(self):
++        """The guard's brake (wall-normal input) equals the round-B law (in_stop 0, no margins)
++        everywhere outside hard_m, and stays off far from walls."""
++        cfg = self.smooth_on(True, ws2=True)
++        g = self.g
++        rb = lambda sec, v: clr_mod.brake_accel_smooth(
++            (0.0, 0.0), v, sec, g.clearance_hard_m, g.clearance_brake_acc_max,
++            g.clearance_brake_a_on, g.clearance_brake_a_full, t_lag=g.clearance_brake_t_lag_s,
++            v_dead=g.clearance_brake_v_dead, dead_s_m=g.clearance_brake_dead_s_m,
++            cos0=g.clearance_brake_ahead_cos0, cos1=g.clearance_brake_ahead_cos1,
++            urgent_ttc=g.clearance_brake_urgent_ttc_s)
++        for d in (0.42, 0.5, 0.6, 0.7, 0.8):
++            for v in ((0.3, 0.0), (0.6, 0.2), (1.0, 0.0)):
++                self.setUp()
++                g = self.g
++                self.smooth_on(True, ws2=True)
++                g.clearance_brake_tau_s = g.clearance_brake_jerk_on = 0.0   # raw brake output
++                g.clearance_brake_jerk_off = 0.0
++                self.world_pose(0.0, 0.0, 1.5)
++                self.set_vel(*v)
++                self.scan_pts(self.walls_body([('front', d)]))
++                g.fuel_cb(self.cmd(0.0, 0.0, 1.5))
++                sec = g._clr_brake_ctx[2]
++                bx, by, _ = rb(sec, v)
++                # world brake of a body-frame (bx, by) at yaw 0: world = (-by, bx)
++                self.assertAlmostEqual(g.clr_brake_w[0], -by, places=9, msg='d=%.2f v=%s' % (d, v))
++                self.assertAlmostEqual(g.clr_brake_w[1], bx, places=9, msg='d=%.2f v=%s' % (d, v))
++                if d >= 0.70 and math.hypot(*v) <= 0.50:
++                    self.assertEqual(g.clr_brake_w, (0.0, 0.0))
++
++    def test_ws2_fit_margin_only_fitted_entries(self):
++        """fit_margin_m set (off by default since follow-up 2): a flat wall is shifted by the
++        margin in the cap list; a post (radial) is not; the clamp list keeps true distances."""
++        self.smooth_on(True, ws2=True)
++        self.g.clearance_fit_margin_m = 0.12
++        self.world_pose(0.0, 0.0, 1.5)
++        post = np.array([[-0.32, -0.50], [-0.30, -0.51], [-0.28, -0.50]])   # behind, right
++        self.scan_pts(np.concatenate([self.walls_body([('front', 0.70)]), post]))
++        g = self.g
++        wall = [d for d, n in g.clearance_sectors if n[0] < -0.999]
++        self.assertEqual(len(wall), 1)
++        self.assertAlmostEqual(wall[0], 0.70, places=6)            # clamp list: true distance
++        bc_wall = [d for d, n in g.clearance_sectors_brake if n[0] < -0.999]
++        self.assertAlmostEqual(bc_wall[0], 0.58, places=6)         # brake / cap: wall - 0.12
++        dp, _ = clr_mod.nearest_obstacle(post)
++        self.assertTrue(any(abs(d - dp) < 1e-9 for d, _ in g.clearance_sectors_brake))  # post as is
++        self.assertEqual(sorted(g.clearance_brake_margins)[-1], 0.12)   # the wall only
++        self.assertEqual(sum(1 for mm in g.clearance_brake_margins if mm > 0.0), 1)
++
++    def test_ws2_door_095_with_reveals_still_passes(self):
++        """0.95 m door in a 0.15 m thick wall (jamb reveals), FUEL straight through, 0, 3 and 6 cm
++        off the centre line: passes, never closer than hard_m, same with and without margin."""
++        step = 0.025
++        xs = np.arange(-2.0, 2.0 + 1e-9, step)
++        xs = xs[np.abs(xs) >= 0.475]
++        ys = np.arange(1.0, 1.15 + 1e-9, step)
++        W = np.concatenate([np.stack([xs, np.full_like(xs, 1.0)], 1),
++                            np.stack([xs, np.full_like(xs, 1.15)], 1)]
++                           + [np.stack([np.full_like(ys, sx), ys], 1) for sx in (-0.475, 0.475)])
++        res = {}
++        for margin in (0.0, 0.12):
++            for off in (0.0, 0.03, 0.06):
++                self.setUp()
++                self.smooth_on(True, ws2=True)
++                self.g.clearance_fit_margin_m = margin
++
++                def scan(p):
++                    b = np.stack([W[:, 1] - p[1], -(W[:, 0] - p[0])], 1)
++                    r = np.hypot(b[:, 0], b[:, 1])
++                    self.scan_pts(b[(r >= 0.2) & (r <= 2.0)])
++                walls = lambda p: [('door', float(np.hypot(W[:, 0] - p[0], W[:, 1] - p[1]).min()))]
++                r = self.closed_loop(lambda t, p: ((off, p[1] + 0.4), (0.0, 0.5)), walls,
++                                     (0.0, 0.5), 600, scan_fn=scan)
++                self.assertGreater(r['sent'][-1][1], 2.0, msg='margin %.2f off %.2f' % (margin, off))
++                self.assertGreater(r['dmin'], 0.40)
++                res[(margin, off)] = r['dmin']
++        for off in (0.0, 0.03, 0.06):
++            self.assertAlmostEqual(res[(0.0, off)], res[(0.12, off)], places=6)
++
++
+ if __name__ == '__main__':
+     unittest.main()

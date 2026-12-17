@@ -1,0 +1,33 @@
+OLD on time (arrive tr+0.20)                 min|v| 0.600 max|v| 0.600 max|dv|/tick 0.000  pos-step 0.000 m  yaw rate 0.00 (yaw_dot 0.00) rad/s
+NEW on time (arrive tr+0.20)                 min|v| 0.600 max|v| 0.600 max|dv|/tick 0.000  pos-step 0.000 m  yaw rate 0.00 (yaw_dot 0.00) rad/s
+OLD late 0.45 (arrive tr+0.45)               min|v| 0.000 max|v| 0.600 max|dv|/tick 0.600  pos-step 0.123 m  yaw rate 0.00 (yaw_dot 0.00) rad/s
+NEW late 0.45 (arrive tr+0.45)               min|v| 0.600 max|v| 0.600 max|dv|/tick 0.000  pos-step 0.000 m  yaw rate 0.00 (yaw_dot 0.00) rad/s
+OLD late 0.65 (bridge)                       min|v| 0.000 max|v| 0.600 max|dv|/tick 0.600  pos-step 0.123 m  yaw rate 0.00 (yaw_dot 0.00) rad/s
+NEW late 0.65 (bridge)                       min|v| 0.600 max|v| 0.600 max|dv|/tick 0.000  pos-step 0.000 m  yaw rate 0.00 (yaw_dot 0.00) rad/s
+OLD late 0.95 (bridge+brake)                 min|v| 0.000 max|v| 0.600 max|dv|/tick 0.600  pos-step 0.123 m  yaw rate 0.00 (yaw_dot 0.00) rad/s
+NEW late 0.95 (bridge+brake)                 min|v| 0.529 max|v| 0.600 max|dv|/tick 0.009  pos-step 0.001 m  yaw rate 0.00 (yaw_dot 0.00) rad/s
+OLD never (plan fails)                       min|v| 0.000 max|v| 0.600 max|dv|/tick 0.600  pos-step 0.003 m  yaw rate 0.00 (yaw_dot 0.00) rad/s
+NEW never (plan fails)                       min|v| 0.000 max|v| 0.600 max|dv|/tick 0.015  pos-step 0.000 m  yaw rate 0.00 (yaw_dot 0.00) rad/s
+    final cmd: x 1.268 v 0.000 (cut point x 0.900)
+OLD NO_FRONTIER at replan                    min|v| 0.000 max|v| 0.600 max|dv|/tick 0.600  pos-step 0.003 m  yaw rate 0.00 (yaw_dot 0.00) rad/s
+    final cmd: x 0.840 v 0.000
+NEW NO_FRONTIER at replan                    min|v| 0.000 max|v| 0.600 max|dv|/tick 0.600  pos-step 0.003 m  yaw rate 0.00 (yaw_dot 0.00) rad/s
+    final cmd: x 0.900 v 0.000
+OLD yaw swing 6 rad/s + switch               min|v| 0.600 max|v| 0.600 max|dv|/tick 0.000  pos-step 0.000 m  yaw rate 6.00 (yaw_dot 6.00) rad/s
+    yaw at t=1.0 2.900, t=2.0 3.000, t=4.0 3.000
+NEW yaw swing 6 rad/s + switch               min|v| 0.600 max|v| 0.600 max|dv|/tick 0.000  pos-step 0.000 m  yaw rate 0.80 (yaw_dot 0.80) rad/s
+    yaw at t=1.0 0.453, t=2.0 1.253, t=4.0 2.853
+OLD 0.8 m/s spline (cap 0.66)                min|v| 0.800 max|v| 0.800 max|dv|/tick 0.000  pos-step 0.000 m  yaw rate 0.00 (yaw_dot 0.00) rad/s
+NEW 0.8 m/s spline (cap 0.66)                min|v| 0.660 max|v| 0.660 max|dv|/tick 0.000  pos-step 0.001 m  yaw rate 0.00 (yaw_dot 0.00) rad/s
+OLD arc late 0.65                            min|v| 0.000 max|v| 0.600 max|dv|/tick 0.600  pos-step 0.123 m  yaw rate 0.00 (yaw_dot 0.00) rad/s
+    max off-arc 1.0-2.0 s: 0.001 m; final (-0.530, 0.847) |v| 0.600
+NEW arc late 0.65                            min|v| 0.599 max|v| 0.600 max|dv|/tick 0.004  pos-step 0.000 m  yaw rate 0.00 (yaw_dot 0.00) rad/s
+    max off-arc 1.0-2.0 s: 0.001 m; final (-0.737, 0.675) |v| 0.600
+OLD arc late 0.95                            min|v| 0.000 max|v| 0.600 max|dv|/tick 0.600  pos-step 0.123 m  yaw rate 0.00 (yaw_dot 0.00) rad/s
+    max off-arc 1.0-2.0 s: 0.001 m; final (-0.370, 0.928) |v| 0.600
+NEW arc late 0.95                            min|v| 0.529 max|v| 0.600 max|dv|/tick 0.009  pos-step 0.001 m  yaw rate 0.00 (yaw_dot 0.00) rad/s
+    max off-arc 1.0-2.0 s: 0.003 m; final (-0.737, 0.675) |v| 0.600
+OLD arc never                                min|v| 0.000 max|v| 0.600 max|dv|/tick 0.600  pos-step 0.003 m  yaw rate 0.00 (yaw_dot 0.00) rad/s
+    max off-arc 1.0-2.0 s: 0.001 m; final (0.667, 0.744) |v| 0.000
+NEW arc never                                min|v| 0.000 max|v| 0.600 max|dv|/tick 0.015  pos-step 0.000 m  yaw rate 0.00 (yaw_dot 0.00) rad/s
+    max off-arc 1.0-2.0 s: 0.005 m; final (0.305, 0.970) |v| 0.000

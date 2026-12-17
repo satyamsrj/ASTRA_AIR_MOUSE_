@@ -1,0 +1,244 @@
+--- a/catkin_ws/src/nidar_safety/scripts/clearance.py
++++ b/catkin_ws/src/nidar_safety/scripts/clearance.py
+@@ -293,7 +293,7 @@
+ 
+ def brake_accel_smooth(acc_xy, vel_xy, sectors, r_hard, a_max, a_on, a_full, t_lag=0.15,
+                        v_dead=0.15, dead_s_m=0.15, cos0=0.0, cos1=0.0, urgent_ttc=0.35,
+-                       eps=0.005, in_stop_s=0.0, margins=None):
++                       eps=0.005, in_stop_s=0.0, margins=None, t_min=0.0):
+     """2026-11-17 smooth B. Bounded, continuous braking accel. Returns (bx, by, urgent).
+ 
+     Per sector obstacle (d, n_away), toward speed v_n, s = d - r_hard:
+@@ -327,9 +327,17 @@
+     same continuous formula on both sides of the shifted target (no emergency bang-bang between
+     the two walls of a corridor narrower than 2 (hard_m + m_i)); a2 is the exact stop at the true
+     hard_m. Its dead band uses the true distance. Inside the true hard_m: the law above.
++    2026-11-21 jerk fix, t_min > 0: the stopping distance in a_req is floored at v_n * t_min as
++    well as eps, so a_req <= v_n / (2 t_min). With only the 5 mm eps, a_req is singular at the
++    hard line (v_n^2 / 0.01: a 0.15 m/s creep 1.5 cm from hard_m asks 2.25 m/s^2, capped at
++    a_max), and on the urgent path those near-singular values reach PX4's acceleration
++    feed-forward unfiltered. A fast approach still gets a_max (v_n >= 2 a_max t_min). A creep
++    is stopped over v_n * t_min instead of ~eps. This is the same scale as in_stop_s inside
++    hard_m (v_n / in_stop_s), which is unchanged. 0 = off (the law above, exactly).
+     """
+     if vel_xy is None or a_max <= 0.0:
+         return 0.0, 0.0, False
++    t_min = max(0.0, float(t_min))
+     vx, vy = float(vel_xy[0]), float(vel_xy[1])
+     speed = math.hypot(vx, vy)
+     bx = by = 0.0
+@@ -351,12 +359,12 @@
+             # stop at hard_m + m_i, with a floor eps_m on the distance instead of eps: the same
+             # formula on both sides of the shifted target (continuous, no emergency bang-bang
+             # inside the margin band) ...
+-            eps_m = max(eps, 0.4 * m_i)
++            eps_m = max(eps, 0.4 * m_i, vn * t_min)
+             a1 = vn * vn / (2.0 * max(s - vn * t_lag, eps_m))
+             if s > dead_s_m and a_full > a_on:
+                 a1 *= min(1.0, max(0.0, (a1 - a_on) / (a_full - a_on)))
+             # ... and never less than the exact stop at the true hard_m
+-            a2 = vn * vn / (2.0 * max(st - vn * t_lag, eps))
++            a2 = vn * vn / (2.0 * max(st - vn * t_lag, eps, vn * t_min))
+             a = min(a_max, max(a1, a2))
+             if a <= 0.0:
+                 continue
+@@ -379,7 +387,7 @@
+         vd, on, full = v_dead * ks, a_on * ks, a_full * ks
+         if vn <= vd or vn <= 0.0:
+             continue
+-        se = max(s - vn * t_lag, eps)
++        se = max(s - vn * t_lag, eps, vn * t_min)
+         a_req = vn * vn / (2.0 * se)
+         if s <= 0.0 and in_stop_s > 0.0:
+             a_req = max(a_req, vn / in_stop_s)
+--- a/catkin_ws/src/nidar_safety/scripts/flight_envelope_guard.py
++++ b/catkin_ws/src/nidar_safety/scripts/flight_envelope_guard.py
+@@ -213,6 +213,9 @@
+         # smoothing). clearance_ws2_enable false = the behaviour before WS-2.
+         for name in self._WS2_PARAMS:
+             setattr(self, name, rospy.get_param(param_ns + name, getattr(type(self), name)))
++        # 2026-11-21 jerk fix: brake stopping-distance floor (class default 0 = off).
++        for name in self._JERK_PARAMS:
++            setattr(self, name, rospy.get_param(param_ns + name, getattr(type(self), name)))
+         self.clearance_pts = np.zeros((0, 2))
+         self.clearance_near = (float('inf'), None)   # nearest_obstacle(clearance_pts), per scan
+         self.clearance_sectors = []                  # clr.sector_obstacles, per scan
+@@ -465,6 +468,11 @@
+         'clearance_cap_blend_m', 'clearance_cap_soft_mps', 'clearance_push_normal',
+         'clearance_pos_protect', 'clearance_pos_rate_mps', 'clearance_unseen_min_pts',
+         'clearance_brake_in_stop_s', 'clearance_fit_margin_m')
++    # 2026-11-21 jerk fix (/home/developer/nidar_analysis/fix_2026-11-21/jerk/NOTES.md): floor
++    # of the brake's stopping distance at v_n * t_min (clr.brake_accel_smooth t_min), so the
++    # brake cannot ask more than v_n / (2 t_min) of a slow creep at the hard line. 0 = off.
++    clearance_brake_t_min_s = 0.0
++    _JERK_PARAMS = ('clearance_brake_t_min_s',)
+ 
+     def _init_clearance_runtime(self):
+         """Runtime state of the wall-contact fixes (also called by the unit tests)."""
+@@ -1033,7 +1041,8 @@
+                 cos1=self.clearance_brake_ahead_cos1, urgent_ttc=self.clearance_brake_urgent_ttc_s,
+                 in_stop_s=(max(0.0, float(self.clearance_brake_in_stop_s))
+                            if self._ws2_on() else 0.0),
+-                margins=getattr(self, '_clr_brake_margins', None))
++                margins=getattr(self, '_clr_brake_margins', None),
++                t_min=getattr(self, 'clearance_brake_t_min_s', 0.0))
+             br = (bx, by)
+         else:
+             br = clr.brake_accel(acc_b, vm_b, sectors, self.clearance_hard_m,
+--- a/catkin_ws/src/nidar_safety/test/test_clearance.py
++++ b/catkin_ws/src/nidar_safety/test/test_clearance.py
+@@ -1075,5 +1075,79 @@
+                     self.assertEqual(self._rb(d, (vn, vt)), self._rb(d, (vn, vt), in_stop_s=0.2))
+ 
+ 
++class BrakeTminTest(unittest.TestCase):
++    """2026-11-21 jerk fix: stopping-distance floor v_n * t_min in clr.brake_accel_smooth."""
++    ARGS = dict(BRAKE, in_stop_s=0.2)
++
++    def b(self, d, v, acc=(0.0, 0.0), sectors=None, **kw):
++        args = dict(self.ARGS)
++        args.update(kw)
++        sec = sectors if sectors is not None else [(d, AWAY)]
++        return clr.brake_accel_smooth(acc, v, sec, H, AMAX, **args)
++
++    def test_t_min_zero_is_the_old_law(self):
++        for d in np.arange(0.30, 1.0, 0.007):
++            for vn in (0.0, 0.02, 0.08, 0.15, 0.3, 0.6, 1.0):
++                for vt in (0.0, 0.3):
++                    self.assertEqual(self.b(d, (vn, vt)), self.b(d, (vn, vt), t_min=0.0),
++                                     msg='d=%.3f v=%.2f' % (d, vn))
++
++    def test_creep_at_the_hard_line_is_not_singular(self):
++        """0.15 m/s 1.5 cm outside hard_m: the old law asks a_max (v^2 / 2 eps); with t_min 0.1
++        at most v_n / (2 t_min) = 0.75 m/s^2, and still urgent (filter bypass kept)."""
++        old = self.b(H + 0.015, (0.15, 0.0))
++        new = self.b(H + 0.015, (0.15, 0.0), t_min=0.1)
++        self.assertAlmostEqual(-old[0], AMAX, places=6)
++        self.assertTrue(old[2] and new[2])
++        self.assertAlmostEqual(-new[0], 0.15 / (2 * 0.1), places=6)
++
++    def test_fast_approach_keeps_full_authority(self):
++        """v_n >= 2 a_max t_min (0.4 m/s at t_min 0.1): unchanged, a_max near the hard line."""
++        for vn in (0.4, 0.5, 0.8):
++            for d in (H + 0.005, H + 0.03, H + 0.06, H - 0.02):
++                old = self.b(d, (vn, 0.0))
++                new = self.b(d, (vn, 0.0), t_min=0.1)
++                self.assertAlmostEqual(old[0], new[0], places=9, msg='d=%.3f v=%.2f' % (d, vn))
++                self.assertEqual(old[2], new[2])
++
++    def test_never_more_than_old_and_bounded(self):
++        """The floor only lowers a_req: brake(t_min) <= brake(0), and the toward-wall brake is
++        <= max(v_n / 2 t_min, v_n / in_stop_s) wherever the floor binds."""
++        for d in np.arange(0.30, 0.90, 0.005):
++            for vn in np.linspace(0.01, 1.0, 34):
++                old = -self.b(d, (vn, 0.0))[0]
++                new = -self.b(d, (vn, 0.0), t_min=0.1)[0]
++                self.assertLessEqual(new, old + 1e-12, msg='d=%.3f v=%.3f' % (d, vn))
++                s = d - H
++                if s - vn * BRAKE['t_lag'] <= vn * 0.1:
++                    # v_n / (2 t_min) and v_n / in_stop_s are both 5 v_n here
++                    self.assertLessEqual(new, vn / (2 * 0.1) + 1e-9)
++
++    def test_inside_hard_in_stop_floor_unchanged(self):
++        """Inside hard_m the in_stop_s floor (v_n / 0.2) still applies in full."""
++        for d in (H - 0.01, H - 0.04):
++            for vn in (0.02, 0.1, 0.2):
++                new = -self.b(d, (vn, 0.0), t_min=0.1)[0]
++                self.assertGreaterEqual(new, min(AMAX, vn / 0.2) - 1e-9)
++
++    def test_stop_distance_bound(self):
++        """Open-loop extra travel past the old law's stop point is <= 1 cm for t_min 0.1: the
++        floored law stops a creep within v_n t_min, the old one within v_n^2 / 2 a_max."""
++        worst = 0.0
++        for vn in np.linspace(0.01, 0.6, 60):
++            a_new = min(AMAX, vn / (2 * 0.1))
++            extra = vn * vn / (2 * a_new) - vn * vn / (2 * AMAX)
++            worst = max(worst, extra)
++        self.assertLessEqual(worst, 0.0101)
++
++    def test_continuous_in_distance_at_the_floor(self):
++        prev = None
++        for d in np.arange(H + 0.10, H - 0.05, -0.0005):
++            b = -self.b(d, (0.15, 0.0), t_min=0.1)[0]
++            if prev is not None:
++                self.assertLess(abs(b - prev), 0.05, msg='d=%.4f' % d)
++            prev = b
++
++
+ if __name__ == '__main__':
+     unittest.main()
+--- a/catkin_ws/src/nidar_safety/test/test_flight_envelope_guard.py
++++ b/catkin_ws/src/nidar_safety/test/test_flight_envelope_guard.py
+@@ -1496,6 +1496,33 @@
+         self.assertLess(bx, -1.0)
+         self.assertAlmostEqual(self.all_sent[-1].acceleration_or_force.x, bx, places=6)
+ 
++    def test_jerk_fix_brake_t_min_caps_the_creep_brake(self):
++        """2026-11-21 jerk fix: shipped yaml sets clearance_brake_t_min_s 0.1 (class default 0).
++        A 0.15 m/s creep with the wall 1.5 cm outside hard_m: urgent either way (no filter), but
++        the brake sent as acceleration feed-forward is v_n / (2 t_min) = 0.75 m/s^2 instead of
++        the singular a_max."""
++        g = self.g
++        self.assertEqual(feg.FlightEnvelopeGuard.clearance_brake_t_min_s, 0.0)
++        cfg = self.smooth_on(rear=True, ws2=True)       # shipped config (WS-2 on)
++        self.assertAlmostEqual(cfg['clearance_brake_t_min_s'], 0.1)
++        sent = {}
++        for t_min in (0.0, cfg['clearance_brake_t_min_s']):
++            g.clearance_brake_t_min_s = t_min
++            g.clr_brake_sm.reset()
++            g.clr_brake_time = None
++            g.ff_time = None            # restart the FF rate limiter (independent cases)
++            self.world_pose(0.0, 0.0, 1.5)
++            self.set_vel(0.15)
++            self.t += 0.01
++            g.last_vision_time = g.last_range_time = rospy.Time.from_sec(self.t)
++            self.scan_pts(self.walls_body([('front', 0.415)]))
++            g.fuel_cb(self.cmd(0.0, 0.0, 1.5))
++            self.assertTrue(g.clr_brake_urgent)
++            sent[t_min] = self.all_sent[-1].acceleration_or_force.x
++        self.assertLess(sent[0.0], -1.5)
++        self.assertGreater(sent[0.1], -0.75 - 1e-6)
++        self.assertLess(sent[0.1], -0.5)
++
+     def test_smooth_brake_onset_is_rate_limited_when_not_urgent(self):
+         g = self.g
+         self.smooth_on()
+--- a/catkin_ws/src/nidar_config/config/mission_config.yaml
++++ b/catkin_ws/src/nidar_config/config/mission_config.yaml
+@@ -1004,6 +1004,12 @@
+       unseen_min_pts: 3         # in-band points per 30 deg bin below which the bin counts as unseen
+       brake_in_stop_s: 0.2      # s: inside hard_m the brake removes even a slow creep within ~this; 0 = off
+       fit_margin_m: 0.0         # m added to hard_m for the velocity cap on line-fitted walls only (not brake/clamp/push/jambs); 0 = off (s4: 0.12 gave no extra distance, more jerk)
++      # 2026-11-21 jerk fix: the brake's stopping distance is floored at v_n * brake_t_min_s, so a
++      # slow creep at the hard line is braked at most v_n / (2 t_min) (5 v_n at 0.1 s, the same
++      # scale as brake_in_stop_s) instead of up to brake_acc_max from the 5 mm singularity. A fast
++      # approach (v_n >= 0.4 m/s) still gets brake_acc_max. hard_m / slow_m / brake_acc_max unchanged.
++      # Notes: /home/developer/nidar_analysis/fix_2026-11-21/jerk/NOTES.md. 0 = off.
++      brake_t_min_s: 0.1
+ 
+   # ---------------------------------------------------------------------------
+   # SURVIVOR DETECTION  (Phase 4)
+--- a/catkin_ws/src/nidar_config/config/flight_envelope_guard.yaml
++++ b/catkin_ws/src/nidar_config/config/flight_envelope_guard.yaml
+@@ -128,6 +128,8 @@
+   clearance_unseen_min_pts: 3
+   clearance_brake_in_stop_s: 0.2
+   clearance_fit_margin_m: 0.0
++  # 2026-11-21 jerk fix (GENERATED from nidar/guard/clearance by apply_mission_config.py)
++  clearance_brake_t_min_s: 0.1
+   # Acceleration feed-forward limits (GENERATED from nidar/guard by apply_mission_config.py)
+   max_accel_ff_xy: 1.0
+   max_accel_ff_z: 0.5
+--- a/catkin_ws/src/nidar_config/scripts/apply_mission_config.py
++++ b/catkin_ws/src/nidar_config/scripts/apply_mission_config.py
+@@ -1228,7 +1228,9 @@
+                 # 2026-11-20 WS-2 keys (optional as well)
+                 'ws2_enable', 'wall_fit_m', 'cap_knee_m', 'cap_blend_m', 'cap_soft_mps',
+                 'push_normal', 'pos_protect', 'pos_rate_mps', 'unseen_min_pts',
+-                'brake_in_stop_s', 'fit_margin_m'):
++                'brake_in_stop_s', 'fit_margin_m',
++                # 2026-11-21 jerk fix (optional as well)
++                'brake_t_min_s'):
+         if key not in cl:
+             continue
+         val = str(bool(cl[key])).lower() if isinstance(cl[key], bool) else cl[key]

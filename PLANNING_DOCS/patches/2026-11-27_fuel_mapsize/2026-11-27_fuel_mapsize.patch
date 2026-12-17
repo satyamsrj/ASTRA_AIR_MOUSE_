@@ -1,0 +1,230 @@
+--- a/catkin_ws/src/nidar_config/scripts/apply_mission_config.py	2026-11-27 17:54:08.764280202 +0000
++++ b/catkin_ws/src/nidar_config/scripts/apply_mission_config.py	2026-11-27 18:06:37.331776586 +0000
+@@ -59,6 +59,24 @@
+                                    'nidar_sim_mid360.yaml')
+ MID360_URDF = os.path.join(REPO, 'catkin_ws', 'src', 'nidar_slam', 'config', 'x500_mid360.urdf')
+ 
++
++def fuel_map_geometry(bmin_x, bmax_x, bmin_y, bmax_y, margin=1.0):
++    """FUEL SDFMap x/y size and origin (camera_init) covering the exploration box AND the pad
++    (camera_init origin, where the drone takes off), + `margin` on every side, rounded out to 0.5 m.
++    27 Nov 2026: upstream centres the map on the pad; with the maze15 pad in the SW corner the
++    fixed 36 x 16 m map ended 8 m east of the pad and the east of the maze was unmappable (scans
++    "outside map", MAP FROZEN, coverage 68-79 %). Placing the map over the box also cuts the voxel
++    count (maze15: ~17.5 x 17 m instead of 36 x 16), which matters on the Jetson."""
++    import math as _m
++    def span(lo, hi):
++        lo = _m.floor((min(lo, 0.0) - margin) * 2.0) / 2.0
++        hi = _m.ceil((max(hi, 0.0) + margin) * 2.0) / 2.0
++        return hi - lo, lo
++    sx, ox = span(bmin_x, bmax_x)
++    sy, oy = span(bmin_y, bmax_y)
++    return sx, sy, ox, oy
++
++
+ def mid360_mount(m3):
+     """Pose of the Mid-360 housing on base_link: pitch about y (+ = nose down, 0 = upright, axis
+     vertical) as a 3x3 rotation housing -> base_link, and the lowest elevation (deg, base_link) its
+@@ -751,6 +769,12 @@
+     e.sub(r'name="box_max_x"\s+value="(-?[0-9.]+)"', round(ex['y_max'] - m - off, 3), 'box_max_x (camera_init)')
+     e.sub(r'name="box_min_y"\s+value="(-?[0-9.]+)"', round(off_x - (ex['x_max'] - m), 3), 'box_min_y (camera_init)')
+     e.sub(r'name="box_max_y"\s+value="(-?[0-9.]+)"', round(off_x - (ex['x_min'] + m), 3), 'box_max_y (camera_init)')
++    msx, msy, mox, moy = fuel_map_geometry(ex['y_min'] + m - off, ex['y_max'] - m - off,
++                                           off_x - (ex['x_max'] - m), off_x - (ex['x_min'] + m))
++    e.sub(r'name="map_size_x"\s+default="([0-9.]+)"', msx, 'map_size_x (box + pad + 1 m)')
++    e.sub(r'name="map_size_y"\s+default="([0-9.]+)"', msy, 'map_size_y (box + pad + 1 m)')
++    e.sub(r'name="map_origin_x"\s+default="([-0-9.a-z]+)"', mox, 'map_origin_x (camera_init)')
++    e.sub(r'name="map_origin_y"\s+default="([-0-9.a-z]+)"', moy, 'map_origin_y (camera_init)')
+     e.sub(r'name="box_min_z"\s+value="([0-9.]+)"', round(slab_c - zhalf, 3), 'box_min_z (camera_init)')
+     e.sub(r'name="box_max_z"\s+value="([0-9.]+)"', round(slab_c + zhalf, 3), 'box_max_z (camera_init)')
+     e.sub(r'name="traj_server/z_cruise"\s+value="([0-9.]+)"', round(cruise_ci, 3), 'traj_server/z_cruise')
+@@ -1147,6 +1171,12 @@
+           round(off_x - (ex['x_max'] - m), 3), 'box_min_y (camera_init)')
+     e.sub(r'name="box_max_y"\s+value="(-?[0-9.]+)"',
+           round(off_x - (ex['x_min'] + m), 3), 'box_max_y (camera_init)')
++    msx, msy, mox, moy = fuel_map_geometry(ey['y_min'] + m - off, ey['y_max'] - m - off,
++                                           off_x - (ex['x_max'] - m), off_x - (ex['x_min'] + m))
++    e.sub(r'name="map_size_x"\s+default="([0-9.]+)"', msx, 'map_size_x (box + pad + 1 m)')
++    e.sub(r'name="map_size_y"\s+default="([0-9.]+)"', msy, 'map_size_y (box + pad + 1 m)')
++    e.sub(r'name="map_origin_x"\s+default="([-0-9.a-z]+)"', mox, 'map_origin_x (camera_init)')
++    e.sub(r'name="map_origin_y"\s+default="([-0-9.a-z]+)"', moy, 'map_origin_y (camera_init)')
+     # Every FUEL altitude lives in camera_init, whose origin is base_link at FAST-LIO init,
+     # i.e. the spawn height. Derive them all from one world-frame number rather than letting
+     # five camera_init literals go stale the next time the airframe changes.
+--- a/catkin_ws/src/nidar_config/scripts/apply_hardware_config.py	2026-11-27 18:06:37.313777971 +0000
++++ b/catkin_ws/src/nidar_config/scripts/apply_hardware_config.py	2026-11-27 18:06:37.333776432 +0000
+@@ -209,6 +209,17 @@
+     return v
+ 
+ 
++def fuel_map_launch():
++    txt = open(amc.FUEL_LAUNCH).read()
++    v = {}
++    for k in ('map_size_x', 'map_size_y', 'map_origin_x', 'map_origin_y'):
++        v[k] = float(re.search(r'name="%s" default="([-0-9.a-z]+)"' % k, txt).group(1))
++    for a in 'xy':   # NaN origin = upstream centred map
++        if v['map_origin_' + a] != v['map_origin_' + a]:
++            v['map_origin_' + a] = -v['map_size_' + a] / 2.0
++    return v
++
++
+ def validate(hw, cfg):
+     errors, warnings = [], []
+     if cfg['vehicle']['model'] != 'x500_mid360':
+@@ -294,12 +305,16 @@
+         if float(hw['camera']['mount'].get('pitch', 0.0)) < 0:
+             warnings.append('camera.mount.pitch %g < 0 looks UP (positive = lens down)'
+                             % float(hw['camera']['mount']['pitch']))
+-    box, fm = fuel_box(), hw['fuel_map']
+-    if float(fm['x']) / 2.0 < max(abs(box['box_min_x']), abs(box['box_max_x'])) + 0.5 or \
+-            float(fm['y']) / 2.0 < max(abs(box['box_min_y']), abs(box['box_max_y'])) + 0.5:
+-        errors.append('fuel_map %g x %g m does not hold the exploration box (x %g..%g, y %g..%g) + 0.5 m: '
+-                      'the map is centred on the pad' % (float(fm['x']), float(fm['y']), box['box_min_x'],
+-                                                         box['box_max_x'], box['box_min_y'], box['box_max_y']))
++    # The FUEL map x/y comes from the launch defaults (apply_mission_config.py: size + origin from the
++    # arena and the pad); hw_bringup.sh passes only z. Check what will actually run.
++    box, mp = fuel_box(), fuel_map_launch()
++    if mp['map_origin_x'] > box['box_min_x'] - 0.5 or mp['map_origin_x'] + mp['map_size_x'] < box['box_max_x'] + 0.5 or \
++            mp['map_origin_y'] > box['box_min_y'] - 0.5 or mp['map_origin_y'] + mp['map_size_y'] < box['box_max_y'] + 0.5:
++        errors.append('FUEL map x %g..%g, y %g..%g does not hold the exploration box (x %g..%g, y %g..%g) + 0.5 m: '
++                      'run apply_mission_config.py' % (mp['map_origin_x'], mp['map_origin_x'] + mp['map_size_x'],
++                                                       mp['map_origin_y'], mp['map_origin_y'] + mp['map_size_y'],
++                                                       box['box_min_x'], box['box_max_x'], box['box_min_y'],
++                                                       box['box_max_y']))
+     return errors, warnings
+ 
+ 
+--- a/catkin_ws/src/nidar_config/config/hardware.yaml	2026-11-27 18:05:24.021545316 +0000
++++ b/catkin_ws/src/nidar_config/config/hardware.yaml	2026-11-27 18:06:37.332776509 +0000
+@@ -188,8 +188,11 @@
+     mavlink_commands: false
+ 
+   # ---------------------------------------------------------------------------
+-  # FUEL VOXEL MAP  (Jetson guide 6.1 item 7). Centred on the pad in x/y, so x must reach the
+-  # far end of the exploration box (16.3 m) with margin. z spans sdf_map ground_height 0.3 up.
++  # FUEL VOXEL MAP  (Jetson guide 6.1 item 7). z spans sdf_map ground_height 0.3 up.
++  # 27 Nov 2026: x/y are no longer set here. apply_mission_config.py derives the map size AND
++  # origin from the arena + pad (exploration box + pad + 1 m) into nidar_fuel_upstream.launch, and
++  # hw_bringup.sh passes only z. The old fixed 36 x 16 m map centred on the pad did not reach the
++  # east of the maze with the pad in the SW corner. x/y below are ignored (kept for reference).
+   # 2026-11-02: z 4.0 -> 2.0, what the simulation has flown since 29 Oct (36 x 16 x 2 m, z
+   # 0.3..2.3, nidar_fuel_upstream.launch). At the planner's 0.05 m resolution 36 x 16 x 4 m is
+   # ~18.4 M voxels, 36 x 16 x 2 m half of that (~9.2 M). A Jetson replay (2 Nov) showed that at z 4
+--- a/catkin_ws/src/nidar_bringup/launch/nidar_fuel_upstream_airmouse_mid360.launch	2026-11-27 17:54:08.773280372 +0000
++++ b/catkin_ws/src/nidar_bringup/launch/nidar_fuel_upstream_airmouse_mid360.launch	2026-11-27 18:06:37.488764504 +0000
+@@ -7,10 +7,14 @@
+        (mission_config planner.map_resolution) the old 50 x 50 x 10 m would be 200 M voxels at
+        49 B each (~9.8 GB); 36 x 16 x 4 m is 18.4 M (~0.9 GB) and still holds the box with the
+        0.5 m apply_hardware_config.py asks for (x to 16.55, y to +/-7.05). -->
+-  <arg name="map_size_x" default="36.0"/>
+-  <arg name="map_size_y" default="16.0"/>
++  <arg name="map_size_x" default="17.5"/>
++  <arg name="map_size_y" default="17.0"/>
+   <!-- 2026-10-29: 4.0 -> 2.0 with sdf_map/ground_height 0.3 (algorithm.xml): z 0.3..2.3. -->
+   <arg name="map_size_z" default="2.0"/>
++  <!-- 27 Nov 2026: map x/y origin in camera_init (sdf_map.cpp; NaN = centred on the pad). Generated
++       with map_size_x/y by apply_mission_config.py to cover the exploration box + the pad. -->
++  <arg name="map_origin_x" default="-1.0"/>
++  <arg name="map_origin_y" default="-15.5"/>
+ 
+   <arg name="init_x" value="0.0"/>
+   <arg name="init_y" value="0.0"/>
+@@ -69,6 +73,8 @@
+ 
+   <!-- Synchronize FIESTA map TF frame with FAST-LIO2 world frame -->
+   <param name="exploration_node/map_ros/frame_id" value="camera_init"/>
++  <param name="exploration_node/sdf_map/map_origin_x" value="$(arg map_origin_x)" type="double"/>
++  <param name="exploration_node/sdf_map/map_origin_y" value="$(arg map_origin_y)" type="double"/>
+ 
+   <!-- Static transform publishers: world -> map and map -> camera_init -->
+   <node pkg="tf2_ros" type="static_transform_publisher" name="world_to_map_tf"
+--- a/catkin_ws/src/nidar_bringup/launch/nidar_fuel_upstream.launch	2026-11-27 17:54:08.767280259 +0000
++++ b/catkin_ws/src/nidar_bringup/launch/nidar_fuel_upstream.launch	2026-11-27 18:06:37.477765351 +0000
+@@ -6,10 +6,14 @@
+        (mission_config planner.map_resolution) the old 50 x 50 x 10 m would be 200 M voxels at
+        49 B each (~9.8 GB); 36 x 16 x 4 m is 18.4 M (~0.9 GB) and still holds the box with the
+        0.5 m apply_hardware_config.py asks for (x to 16.55, y to +/-7.05). -->
+-  <arg name="map_size_x" default="36.0"/>
+-  <arg name="map_size_y" default="16.0"/>
++  <arg name="map_size_x" default="18.0"/>
++  <arg name="map_size_y" default="17.0"/>
+   <!-- 2026-10-29: 4.0 -> 2.0 with sdf_map/ground_height 0.3 (algorithm.xml): z 0.3..2.3. -->
+   <arg name="map_size_z" default="2.0"/>
++  <!-- 27 Nov 2026: map x/y origin in camera_init (sdf_map.cpp; NaN = centred on the pad). Generated
++       with map_size_x/y by apply_mission_config.py to cover the exploration box + the pad. -->
++  <arg name="map_origin_x" default="-1.0"/>
++  <arg name="map_origin_y" default="-15.5"/>
+ 
+   <arg name="init_x" value="0.0"/>
+   <arg name="init_y" value="0.0"/>
+@@ -68,6 +72,8 @@
+ 
+   <!-- Synchronize FIESTA map TF frame with FAST-LIO2 world frame -->
+   <param name="exploration_node/map_ros/frame_id" value="camera_init"/>
++  <param name="exploration_node/sdf_map/map_origin_x" value="$(arg map_origin_x)" type="double"/>
++  <param name="exploration_node/sdf_map/map_origin_y" value="$(arg map_origin_y)" type="double"/>
+ 
+   <!-- Static transform publishers: world -> map and map -> camera_init -->
+   <node pkg="tf2_ros" type="static_transform_publisher" name="world_to_map_tf"
+--- a/catkin_ws/src/nidar_bringup/launch/nidar_fuel_upstream_f450_mid360.launch	2026-11-27 17:54:08.770280315 +0000
++++ b/catkin_ws/src/nidar_bringup/launch/nidar_fuel_upstream_f450_mid360.launch	2026-11-27 18:06:37.494764042 +0000
+@@ -7,10 +7,14 @@
+        (mission_config planner.map_resolution) the old 50 x 50 x 10 m would be 200 M voxels at
+        49 B each (~9.8 GB); 36 x 16 x 4 m is 18.4 M (~0.9 GB) and still holds the box with the
+        0.5 m apply_hardware_config.py asks for (x to 16.55, y to +/-7.05). -->
+-  <arg name="map_size_x" default="36.0"/>
+-  <arg name="map_size_y" default="16.0"/>
++  <arg name="map_size_x" default="18.0"/>
++  <arg name="map_size_y" default="17.0"/>
+   <!-- 2026-10-29: 4.0 -> 2.0 with sdf_map/ground_height 0.3 (algorithm.xml): z 0.3..2.3. -->
+   <arg name="map_size_z" default="2.0"/>
++  <!-- 27 Nov 2026: map x/y origin in camera_init (sdf_map.cpp; NaN = centred on the pad). Generated
++       with map_size_x/y by apply_mission_config.py to cover the exploration box + the pad. -->
++  <arg name="map_origin_x" default="-1.0"/>
++  <arg name="map_origin_y" default="-15.5"/>
+ 
+   <arg name="init_x" value="0.0"/>
+   <arg name="init_y" value="0.0"/>
+@@ -69,6 +73,8 @@
+ 
+   <!-- Synchronize FIESTA map TF frame with FAST-LIO2 world frame -->
+   <param name="exploration_node/map_ros/frame_id" value="camera_init"/>
++  <param name="exploration_node/sdf_map/map_origin_x" value="$(arg map_origin_x)" type="double"/>
++  <param name="exploration_node/sdf_map/map_origin_y" value="$(arg map_origin_y)" type="double"/>
+ 
+   <!-- Static transform publishers: world -> map and map -> camera_init -->
+   <node pkg="tf2_ros" type="static_transform_publisher" name="world_to_map_tf"
+--- a/catkin_ws/src/nidar_bringup/scripts/hw_bringup.sh	2026-11-27 18:06:37.309778279 +0000
++++ b/catkin_ws/src/nidar_bringup/scripts/hw_bringup.sh	2026-11-27 18:06:37.332776509 +0000
+@@ -191,8 +191,9 @@
+ rosparam load "$CFG_DIR/flight_envelope_guard.yaml" /
+ start guard "$SRC/nidar_safety/scripts/flight_envelope_guard.py"
+ wait_topic /mavros/setpoint_raw/local 20 "flight envelope guard setpoints"
++# map x/y size and origin come from the launch defaults that apply_mission_config.py derives from
++# the arena + pad (27 Nov 2026); only the height is a hardware choice.
+ start fuel roslaunch nidar_bringup nidar_fuel_upstream.launch \
+-    map_size_x:="$(hw "c['fuel_map']['x']")" map_size_y:="$(hw "c['fuel_map']['y']")" \
+     map_size_z:="$(hw "c['fuel_map']['z']")"
+ sleep 5
+ start mission roslaunch nidar_hardware hw_mission.launch camera:="$CAM_ENABLED" model_path:="$MODEL" \
+--- a/catkin_ws/src/fuel/fuel_planner/plan_env/src/sdf_map.cpp	2026-11-27 18:06:37.306778510 +0000
++++ b/catkin_ws/src/fuel/fuel_planner/plan_env/src/sdf_map.cpp	2026-11-27 18:06:37.330776663 +0000
+@@ -31,7 +31,17 @@
+ 
+   mp_->local_bound_inflate_ = max(mp_->resolution_, mp_->local_bound_inflate_);
+   mp_->resolution_inv_ = 1 / mp_->resolution_;
+-  mp_->map_origin_ = Eigen::Vector3d(-x_size / 2.0, -y_size / 2.0, mp_->ground_height_);
++  // NIDAR 27 Nov 2026: optional x/y origin. Upstream centres the map on camera_init (the launch
++  // pad); with the pad in an arena corner that wastes half the map and, at a fixed size, left part
++  // of the arena outside it. NaN (the default) keeps the upstream centred map.
++  double origin_x, origin_y;
++  nh.param("sdf_map/map_origin_x", origin_x, std::numeric_limits<double>::quiet_NaN());
++  nh.param("sdf_map/map_origin_y", origin_y, std::numeric_limits<double>::quiet_NaN());
++  mp_->map_origin_ = Eigen::Vector3d(std::isfinite(origin_x) ? origin_x : -x_size / 2.0,
++                                     std::isfinite(origin_y) ? origin_y : -y_size / 2.0,
++                                     mp_->ground_height_);
++  ROS_INFO("[sdf_map] map %.2f x %.2f x %.2f m, origin (%.2f, %.2f, %.2f)", x_size, y_size, z_size,
++           mp_->map_origin_(0), mp_->map_origin_(1), mp_->map_origin_(2));
+   mp_->map_size_ = Eigen::Vector3d(x_size, y_size, z_size);
+   for (int i = 0; i < 3; ++i)
+     mp_->map_voxel_num_(i) = ceil(mp_->map_size_(i) / mp_->resolution_);

@@ -1,0 +1,75 @@
+diff --git a/catkin_ws/src/fuel/fuel_planner/exploration_manager/launch/algorithm.xml b/catkin_ws/src/fuel/fuel_planner/exploration_manager/launch/algorithm.xml
+index 351dd128..dbdfe1b6 100644
+--- a/catkin_ws/src/fuel/fuel_planner/exploration_manager/launch/algorithm.xml
++++ b/catkin_ws/src/fuel/fuel_planner/exploration_manager/launch/algorithm.xml
+@@ -425,8 +425,8 @@
+          173044 strike); now it is exit-only, and never plans where the guard would push back. -->
+     <param name="astar/escape_zone_radius" value="0.5" type="double"/>
+     <param name="astar/escape_margin" value="0.0" type="double"/>
+-    <param name="astar/escape_min_clearance" value="0.32" type="double"/>
+-    <param name="astar/escape_max_clearance" value="0.35" type="double"/>
++    <param name="astar/escape_min_clearance" value="0.33" type="double"/>  <!-- 2026-11-23 Step 3: 0.32 -> 0.33 -->
++    <param name="astar/escape_max_clearance" value="0.37" type="double"/>  <!-- 2026-11-23 Step 3: 0.35 -> 0.37 -->
+     <param name="astar/escape_ttl" value="3.0" type="double"/>
+ 
+   <!-- trajectory optimization -->
+diff --git a/catkin_ws/src/nidar_config/config/flight_envelope_guard.yaml b/catkin_ws/src/nidar_config/config/flight_envelope_guard.yaml
+index f0aaea24..3c97f321 100644
+--- a/catkin_ws/src/nidar_config/config/flight_envelope_guard.yaml
++++ b/catkin_ws/src/nidar_config/config/flight_envelope_guard.yaml
+@@ -70,8 +70,8 @@ flight_envelope_guard:
+   # gain * (d - hard_m) below slow_m, a scan older than stale_s disables the check.
+   # GENERATED from nidar/guard/clearance by apply_mission_config.py.
+   clearance_enable: true
+-  clearance_hard_m: 0.4
+-  clearance_slow_m: 0.85
++  clearance_hard_m: 0.31
++  clearance_slow_m: 0.38
+   clearance_gain: 1.2
+   clearance_cloud_topic: /cloud_registered_body
+   clearance_stale_s: 0.3
+@@ -115,7 +115,7 @@ flight_envelope_guard:
+   clearance_rear_mem_radius_m: 2.0
+   clearance_rear_mem_max: 4000
+   clearance_rear_mem_clear_m: 0.1
+-  clearance_rear_cap_mps: 0.25
++  clearance_rear_cap_mps: 0.08
+   clearance_rear_cap_deg: 110.0
+   # 2026-11-20 WS-2 guard mechanism (GENERATED from nidar/guard/clearance by apply_mission_config.py)
+   clearance_ws2_enable: true
+diff --git a/catkin_ws/src/nidar_config/config/flight_envelope_guard_f450_mid360.yaml b/catkin_ws/src/nidar_config/config/flight_envelope_guard_f450_mid360.yaml
+index c1d435ea..bc165d46 100644
+--- a/catkin_ws/src/nidar_config/config/flight_envelope_guard_f450_mid360.yaml
++++ b/catkin_ws/src/nidar_config/config/flight_envelope_guard_f450_mid360.yaml
+@@ -6,6 +6,6 @@ flight_envelope_guard:
+   spawn_world_y: -9.47175
+   spawn_world_z: 0.32578
+   body_offset_in_base: [0.02825, 0.02329, 0.14078]
+-  clearance_hard_m: 0.4
++  clearance_hard_m: 0.31
+   clearance_z_max_m: 0.174
+   clearance_z_min_m: -0.276
+diff --git a/catkin_ws/src/nidar_config/config/mission_config.yaml b/catkin_ws/src/nidar_config/config/mission_config.yaml
+index 3671fe11..e87a9914 100644
+--- a/catkin_ws/src/nidar_config/config/mission_config.yaml
++++ b/catkin_ws/src/nidar_config/config/mission_config.yaml
+@@ -935,8 +935,8 @@ nidar:
+     # apply_mission_config.py.
+     clearance:
+       enable: true
+-      hard_m: 0.40   # 2026-11-12: 0.32 -> 0.36 -> 0.40 (past-run analysis: 14/22 strikes had setpoint < 0.40 m)
+-      slow_m: 0.85   # was 0.60, 0.65, 0.70; 0.85 so braking starts before the true 0.68 m (batch i contact analysis)
++      hard_m: 0.31   # 2026-11-23 Step 3 (hand-off doc): 0.40 -> 0.31 so the guard is quiet while FUEL flies a validated trajectory. Was: 2026-11-12: 0.32 -> 0.36 -> 0.40 (past-run analysis: 14/22 strikes had setpoint < 0.40 m)
++      slow_m: 0.38   # 2026-11-23 Step 3: 0.85 -> 0.38. Was 0.85; earlier 0.60, 0.65, 0.70; 0.85 so braking starts before the true 0.68 m (batch i contact analysis)
+       gain: 1.2
+       cloud_topic: /cloud_registered_body
+       stale_s: 0.3
+@@ -988,7 +988,7 @@ nidar:
+       rear_mem_radius_m: 2.0    # m memory kept around the vehicle
+       rear_mem_max: 4000        # cells kept at most (newest)
+       rear_mem_clear_m: 0.10    # m a live return must lie beyond a cell to clear it (seen through)
+-      rear_cap_mps: 0.25        # m/s backward speed cap into a sector with no in-band data; 0 = off
++      rear_cap_mps: 0.08        # 2026-11-23 Step 3: 0.25 -> 0.08, must stay < gain*(slow_m-hard_m)=0.084 or the virtual rear sector (hard_m + cap/gain) falls outside slow_m and the cap never acts. m/s backward speed cap into a sector with no in-band data; 0 = off
+       rear_cap_deg: 110.0       # command direction this far off the heading = backward
+       # 2026-11-20 WS-2: guard MECHANISM change (not margins; hard_m / slow_m unchanged).
+       # PLANNING_DOCS/autonomy_fix_plan_2026-11-20.md WS-2; notes and rollback:

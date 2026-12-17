@@ -1,0 +1,53 @@
+--- a/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/behaviours.py
++++ b/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/behaviours.py
+@@ -14,6 +14,7 @@
+ ctx.out, which is a no-op object in shadow mode.
+ """
+ import math
++import time
+ 
+ import py_trees
+ from py_trees.common import Status
+@@ -720,8 +721,16 @@
+             return False
+         age = c.now - c.range_t
+         if age > p.range_fail_stale_s:
+-            ctx.safety_reason = 'rangefinder failed (no reading for %.1f s)' % age
+-            return True
++            # Also require the silence in wall time (params.range_fail_wall_s): a sim /clock jump
++            # otherwise trips this on one tick although the sensor never stopped.
++            wall = time.monotonic()
++            if getattr(self, '_range_stale_wall0', None) is None:
++                self._range_stale_wall0 = wall
++            if wall - self._range_stale_wall0 >= p.range_fail_wall_s:
++                ctx.safety_reason = 'rangefinder failed (no reading for %.1f s)' % age
++                return True
++            return False
++        self._range_stale_wall0 = None
+         if c.range_const_since is not None and c.now - c.range_const_since > p.range_fail_const_s:
+             ctx.safety_reason = 'rangefinder failed (constant %.2f m for %.1f s)' % (
+                 c.range, c.now - c.range_const_since)
+--- a/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/params.py
++++ b/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/params.py
+@@ -61,6 +61,11 @@
+     range_fail_check: bool = True
+     range_fail_min_rel: float = 0.5
+     range_fail_stale_s: float = 0.5
++    # 2026-11-22: the silence must also last this long in WALL time (time.monotonic). A sim /clock
++    # freeze (run 20261122_115641: /clock stopped ~0.48 s wall, then jumped 94.644 -> 95.108) makes
++    # every sensor look 0.5 s old on the first tick after the jump, before the queued messages are
++    # delivered. On the real drone ROS time is wall time, so this only adds this much latency.
++    range_fail_wall_s: float = 0.25
+     range_fail_const_s: float = 3.0         # 1 cm quantisation on the real sensor: 1.5 s is too tight
+     # Vision relay health (/localization/healthy)
+     relay_fault_hold_s: float = 1.0
+@@ -302,7 +307,8 @@
+     for k in ('mode_lost_s', 'descent_stall_s', 'descent_progress_m',
+               'disarm_max_vz', 'disarm_max_speed', 'disarm_max_tilt_deg', 'land_range_lost_low_m',
+               'land_range_lost_dz', 'range_fail_min_rel', 'range_fail_stale_s',
+-              'range_fail_const_s', 'relay_fault_hold_s', 'relay_healthy_stale_s'):
++              'range_fail_const_s', 'range_fail_wall_s', 'relay_fault_hold_s',
++              'relay_healthy_stale_s'):
+         setattr(p, k, float(bt.get(k, getattr(p, k))))
+     p.range_fail_check = bool(bt.get('range_fail_check', p.range_fail_check))
+     p.tick_fail_max = int(bt.get('tick_fail_max', p.tick_fail_max))

@@ -1,0 +1,1350 @@
+diff -ruN orig/catkin_ws/src/fuel/fuel_planner/exploration_manager/include/exploration_manager/plan_home_service.h new/catkin_ws/src/fuel/fuel_planner/exploration_manager/include/exploration_manager/plan_home_service.h
+--- orig/catkin_ws/src/fuel/fuel_planner/exploration_manager/include/exploration_manager/plan_home_service.h	2026-11-27 15:19:37.917270925 +0000
++++ new/catkin_ws/src/fuel/fuel_planner/exploration_manager/include/exploration_manager/plan_home_service.h	2026-11-27 21:28:22.505612594 +0000
+@@ -17,17 +17,27 @@
+ //     fails or the minimum clearance got worse. Skipped when the wall-clock budget is spent.
+ //  4. Full re-verification at 0.05 m. An empty plan means "no safe route": the caller falls
+ //     back to its own route.
++//  5. 2026-11-27 (batch 4 run 4: "no path passed re-verification", the BT flew a 64 m crumb
++//     route and landed 2.0 m off the pad): when neither the coarse path nor its centred version
++//     passes step 4, each A* segment that fails is re-planned on the map grid itself (map
++//     resolution, a window of repair_margin_m around the segment, the exact rule step 4 checks)
++//     and spliced in ("repaired"). If that fails too (or the coarse A* found nothing), one grid
++//     search over the whole box ("fine") with fine_budget_s, capped so the whole call stays
++//     within total_budget_s. The stage that produced the path is in the log line.
+ //
+ // Threading: exploration_node runs a single-threaded ros::spin(), so this callback is serialised
+ // with the map callbacks and never sees the map half-updated. No lock is needed; the price is
+ // that the map is not updated while a request runs (bounded by ~plan_home/budget_s, 0.8 s wall,
+-// plus at most one A* budget; the time is logged per call).
++// plus at most one A* budget; the time is logged per call). With the 2026-11-27 repair / fine
++// stages (only when nothing else verifies) a call may take up to ~plan_home/total_budget_s
++// (2.6 s wall) plus the coarse A* budget.
+ 
+ #include <ros/ros.h>
+ #include <nav_msgs/GetPlan.h>
+ #include <Eigen/Eigen>
+ #include <memory>
+ #include <unordered_map>
++#include <string>
+ #include <utility>
+ #include <vector>
+ 
+@@ -78,6 +88,18 @@
+   std::pair<double, double> clearStats(const Path& pts);
+   bool overBudget() const;
+   static Path resample(const Path& pts, double max_step);
++  // 2026-11-27: 8-connected A* on the map's own cells in the plane z_ (cell centres, the move
++  // test is segmentOk(.., false, ..), i.e. exactly what verify() checks for an A* segment).
++  // margin_m >= 0: a window of that margin around the bounding box of a and b; < 0: the whole
++  // planning box. out = a, the cell centres (collinear runs merged), b. Stops at deadline_.
++  bool gridSearch(const Eigen::Vector3d& a, const Eigen::Vector3d& b, double margin_m, Path& out,
++                  size_t* expanded);
++  // Every consecutive segment of raw that fails the A* rule re-planned by gridSearch within
++  // repair_margin_m and spliced in. Empty when a segment could not be repaired.
++  Path repairSegments(const Path& raw, int* repaired);
++  // Shortcut + verify of a path whose consecutive segments are A* segments; else the path
++  // itself if it verifies. False when neither does.
++  bool shortcutOrSelf(const Path& pts, Path& out, std::string& used);
+   static double length(const Path& pts);
+ 
+   std::shared_ptr<EDTEnvironment> env_;
+@@ -90,6 +112,9 @@
+   double relax_min_clear_, relax_margin_, budget_s_, z_probe_;
+   double astar_res_ = 0.1;
+   double center_max_shift_, center_resample_, center_probe_r_, center_tol_, center_lookahead_;
++  // 2026-11-27 segment repair / fine fallback (wall-clock seconds).
++  double repair_margin_m_ = 1.0, repair_budget_s_ = 0.3, fine_budget_s_ = 1.5;
++  double total_budget_s_ = 2.6;
+   // Per-call state.
+   ros::WallTime deadline_;
+   double z_ = 1.24;
+diff -ruN orig/catkin_ws/src/fuel/fuel_planner/exploration_manager/src/plan_home_service.cpp new/catkin_ws/src/fuel/fuel_planner/exploration_manager/src/plan_home_service.cpp
+--- orig/catkin_ws/src/fuel/fuel_planner/exploration_manager/src/plan_home_service.cpp	2026-11-27 15:21:30.026729328 +0000
++++ new/catkin_ws/src/fuel/fuel_planner/exploration_manager/src/plan_home_service.cpp	2026-11-27 21:42:16.669958312 +0000
+@@ -6,7 +6,10 @@
+ 
+ #include <algorithm>
+ #include <cmath>
++#include <cstdlib>
++#include <functional>
+ #include <limits>
++#include <queue>
+ 
+ namespace fast_planner {
+ 
+@@ -55,6 +58,12 @@
+   ph.param("center_probe_r", center_probe_r_, 0.80);
+   ph.param("center_tol", center_tol_, 0.05);
+   ph.param("center_lookahead_m", center_lookahead_, 3.0);
++  // 2026-11-27: repair of segments that fail re-verification, then one fine search over the
++  // whole box; total_budget_s caps the whole call (the mission tree waits call_timeout_s).
++  ph.param("repair_margin_m", repair_margin_m_, 1.0);
++  ph.param("repair_budget_s", repair_budget_s_, 0.3);
++  ph.param("fine_budget_s", fine_budget_s_, 1.5);
++  ph.param("total_budget_s", total_budget_s_, 2.6);
+ 
+   // This instance's A*: optimal (lambda_heu 1) with a 0.5 s budget (ROS time). The exploration
+   // planner's A* (astar/... in algorithm.xml: lambda_heu 10000, 1 ms) is a different instance.
+@@ -317,6 +326,146 @@
+   return l;
+ }
+ 
++bool PlanHomeService::gridSearch(const Eigen::Vector3d& a, const Eigen::Vector3d& b,
++                                 double margin_m, Path& out, size_t* expanded) {
++  out.clear();
++  if (expanded) *expanded = 0;
++  const double res = map_->getResolution();
++  Eigen::Vector3i ia, ib;
++  map_->posToIndex(Eigen::Vector3d(a.x(), a.y(), z_), ia);
++  map_->posToIndex(Eigen::Vector3d(b.x(), b.y(), z_), ib);
++  if (!map_->isInMap(ia) || !map_->isInMap(ib)) return false;
++  // Window (x/y cell indices, inclusive), clipped to the planning box.
++  Eigen::Vector3d bmin, bmax;
++  map_->getBox(bmin, bmax);
++  Eigen::Vector3d lo_p(bmin.x(), bmin.y(), z_), hi_p(bmax.x() - 1e-6, bmax.y() - 1e-6, z_);
++  if (margin_m >= 0.0) {
++    lo_p.x() = std::max(lo_p.x(), std::min(a.x(), b.x()) - margin_m);
++    lo_p.y() = std::max(lo_p.y(), std::min(a.y(), b.y()) - margin_m);
++    hi_p.x() = std::min(hi_p.x(), std::max(a.x(), b.x()) + margin_m);
++    hi_p.y() = std::min(hi_p.y(), std::max(a.y(), b.y()) + margin_m);
++  }
++  Eigen::Vector3i lo, hi;
++  map_->posToIndex(lo_p, lo);
++  map_->posToIndex(hi_p, hi);
++  for (int k = 0; k < 2; ++k) {
++    lo[k] = std::min(lo[k], std::min(ia[k], ib[k]));
++    hi[k] = std::max(hi[k], std::max(ia[k], ib[k]));
++  }
++  const int W = hi[0] - lo[0] + 1, H = hi[1] - lo[1] + 1;
++  if (W <= 0 || H <= 0) return false;
++  const int N = W * H;
++  const int zc = ia[2];
++  auto cellPos = [&](int cx, int cy) {
++    Eigen::Vector3d p;
++    map_->indexToPos(Eigen::Vector3i(cx, cy, zc), p);
++    p.z() = z_;
++    return p;
++  };
++  std::vector<float> g(N, std::numeric_limits<float>::infinity());
++  std::vector<int> parent(N, -1);
++  std::vector<signed char> ok(N, -1), closed(N, 0);
++  auto id = [&](int cx, int cy) { return (cy - lo[1]) * W + (cx - lo[0]); };
++  auto heur = [&](int cx, int cy) {
++    const double dx = std::abs(cx - ib[0]), dy = std::abs(cy - ib[1]);
++    return res * (std::max(dx, dy) + (std::sqrt(2.0) - 1.0) * std::min(dx, dy));
++  };
++  typedef std::pair<double, int> QE;  // (f, cell id)
++  std::priority_queue<QE, std::vector<QE>, std::greater<QE> > open;
++  const int s_id = id(ia[0], ia[1]), g_id = id(ib[0], ib[1]);
++  g[s_id] = 0.0f;
++  ok[s_id] = 1;  // the segment start: the vehicle / a verified path point stands there
++  open.push(QE(heur(ia[0], ia[1]), s_id));
++  const int dxs[8] = { 1, -1, 0, 0, 1, 1, -1, -1 }, dys[8] = { 0, 0, 1, -1, 1, -1, 1, -1 };
++  size_t n_exp = 0;
++  bool found = false;
++  while (!open.empty()) {
++    const int cur = open.top().second;
++    open.pop();
++    if (closed[cur]) continue;
++    closed[cur] = 1;
++    if (cur == g_id) {
++      found = true;
++      break;
++    }
++    if ((++n_exp & 255) == 0 && overBudget()) break;
++    const int cx = lo[0] + cur % W, cy = lo[1] + cur / W;
++    const Eigen::Vector3d cp = cellPos(cx, cy);
++    for (int d = 0; d < 8; ++d) {
++      const int nx = cx + dxs[d], ny = cy + dys[d];
++      if (nx < lo[0] || nx > hi[0] || ny < lo[1] || ny > hi[1]) continue;
++      const int nid = id(nx, ny);
++      if (closed[nid]) continue;
++      const Eigen::Vector3d np = cellPos(nx, ny);
++      if (ok[nid] < 0) ok[nid] = astarOk(np) ? 1 : 0;
++      if (!ok[nid]) continue;
++      const float ng = g[cur] + float(d < 4 ? res : res * std::sqrt(2.0));
++      if (ng >= g[nid]) continue;
++      // The move itself, sampled exactly as verify() samples an A* segment.
++      if (d >= 4 && !segmentOk(cp, np, false, 0.0)) continue;
++      g[nid] = ng;
++      parent[nid] = cur;
++      open.push(QE(ng + heur(nx, ny), nid));
++    }
++  }
++  if (expanded) *expanded = n_exp;
++  if (!found) return false;
++  std::vector<int> cells;
++  for (int c = g_id; c >= 0; c = parent[c]) cells.push_back(c);
++  std::reverse(cells.begin(), cells.end());
++  out.push_back(Eigen::Vector3d(a.x(), a.y(), z_));
++  // Cell centres, collinear runs merged (keep the cells where the direction changes).
++  for (size_t k = 0; k < cells.size(); ++k) {
++    if (k > 0 && k + 1 < cells.size()) {
++      const int d1 = cells[k] - cells[k - 1], d2 = cells[k + 1] - cells[k];
++      if (d1 == d2) continue;
++    }
++    const Eigen::Vector3d p = cellPos(lo[0] + cells[k] % W, lo[1] + cells[k] / W);
++    if ((p - out.back()).norm() > 1e-6) out.push_back(p);
++  }
++  const Eigen::Vector3d be(b.x(), b.y(), z_);
++  if ((be - out.back()).norm() > 1e-6) out.push_back(be);
++  return out.size() >= 2;
++}
++
++PlanHomeService::Path PlanHomeService::repairSegments(const Path& raw, int* repaired) {
++  if (repaired) *repaired = 0;
++  Path out;
++  if (raw.empty()) return out;
++  out.push_back(raw[0]);
++  for (size_t k = 0; k + 1 < raw.size(); ++k) {
++    if (segmentOk(raw[k], raw[k + 1], false, 0.0)) {
++      out.push_back(raw[k + 1]);
++      continue;
++    }
++    Path local;
++    if (overBudget() || !gridSearch(raw[k], raw[k + 1], repair_margin_m_, local, nullptr))
++      return Path();
++    for (size_t j = 1; j < local.size(); ++j) out.push_back(local[j]);
++    if (repaired) ++*repaired;
++  }
++  return out;
++}
++
++bool PlanHomeService::shortcutOrSelf(const Path& pts, Path& out, std::string& used) {
++  if (pts.size() < 2) return false;
++  const std::vector<size_t> keep = shortcut(pts, nullptr, 0.0);
++  if (verify(pts, keep, nullptr)) {
++    out.clear();
++    for (size_t k : keep) out.push_back(pts[k]);
++    used = "shortcut";
++    return true;
++  }
++  std::vector<size_t> all(pts.size());
++  for (size_t k = 0; k < pts.size(); ++k) all[k] = k;
++  if (verify(pts, all, nullptr)) {
++    out = pts;
++    used = "A*";
++    return true;
++  }
++  return false;
++}
++
+ bool PlanHomeService::callback(nav_msgs::GetPlan::Request& req,
+                                nav_msgs::GetPlan::Response& res) {
+   const ros::WallTime t0 = ros::WallTime::now();
+@@ -374,42 +523,78 @@
+   astar_->reset();
+   const int r = astar_->search(s0, goal);
+   const size_t expanded = astar_->getVisited().size();
++  // 2026-11-27: the fine search over the whole box (map resolution), with its own wall-clock
++  // budget capped by total_budget_s for the whole call. Used when the coarse A* found nothing
++  // and when no coarse, centred or repaired path passed re-verification.
++  auto fineSearch = [&](Path& fine_out, std::string& fine_used) {
++    const double left = total_budget_s_ - (ros::WallTime::now() - t0).toSec();
++    const double b = std::min(fine_budget_s_, left);
++    if (b < 0.05) {
++      ROS_WARN("[plan_home] fine search skipped: %.2f s of the %.2f s total budget left.",
++               std::max(0.0, left), total_budget_s_);
++      return false;
++    }
++    deadline_ = ros::WallTime::now() + ros::WallDuration(b);
++    Path grid;
++    size_t n_exp = 0;
++    const ros::WallTime tf = ros::WallTime::now();
++    const bool ok = gridSearch(start_, goal, -1.0, grid, &n_exp) &&
++        shortcutOrSelf(grid, fine_out, fine_used);
++    ROS_INFO("[plan_home] fine search (%.2f m cells, %.2f s budget): %s, %zu cells expanded, "
++             "%.0f ms.",
++             map_->getResolution(), b, ok ? "verified path" : "no verified path", n_exp,
++             (ros::WallTime::now() - tf).toSec() * 1e3);
++    return ok;
++  };
++  Path raw{ start_ };
++  Path out;
++  std::string used = "shortcut", stage = "coarse";
++  bool base_ok = false;
+   if (r != Astar::REACH_END) {
+     ROS_WARN("[plan_home] A* found no path (%.2f, %.2f) -> (%.2f, %.2f), %zu cells expanded, "
+-             "%.0f ms%s: empty plan.",
++             "%.0f ms%s: trying the fine search.",
+              start_.x(), start_.y(), goal.x(), goal.y(), expanded,
+              (ros::WallTime::now() - t0).toSec() * 1e3, frozen ? ", map FROZEN" : "");
+-    return true;
+-  }
+-
+-  // The vehicle flies at the cruise height, so the path is checked and returned there.
+-  Path raw{ start_ };
+-  for (auto p : astar_->getPath()) {
+-    p.z() = z_;
+-    if (raw.empty() || (p - raw.back()).norm() > 1e-6) raw.push_back(p);
+-  }
+-  if (raw.size() < 2) raw.push_back(goal);
+-  std::vector<size_t> raw_idx(raw.size());
+-  for (size_t k = 0; k < raw.size(); ++k) raw_idx[k] = k;
+-
+-  // Shortcut, then verify every segment again (0.05 m; A* itself only samples every 0.1 m).
+-  const std::vector<size_t> keep = shortcut(raw, nullptr, 0.0);
+-  Path out;
+-  for (size_t k : keep) out.push_back(raw[k]);
+-  std::string used = "shortcut";
+-  bool base_ok = verify(raw, keep, nullptr);
+-  if (!base_ok && verify(raw, raw_idx, nullptr)) {
+-    ROS_WARN("[plan_home] shortcut path failed re-verification: using the A* path.");
+-    out = raw;
+-    used = "A*";
++    if (!fineSearch(out, used)) {
++      ROS_WARN("[plan_home] A* found no path (%.2f, %.2f) -> (%.2f, %.2f), %zu cells expanded, "
++               "%.0f ms%s: empty plan.",
++               start_.x(), start_.y(), goal.x(), goal.y(), expanded,
++               (ros::WallTime::now() - t0).toSec() * 1e3, frozen ? ", map FROZEN" : "");
++      return true;
++    }
++    stage = "fine";
+     base_ok = true;
++    raw = out;
++    // Centring below only with what is left of the whole call's budget.
++    const ros::WallTime cap = t0 + ros::WallDuration(total_budget_s_);
++    if (cap < deadline_) deadline_ = cap;
++  } else {
++    // The vehicle flies at the cruise height, so the path is checked and returned there.
++    for (auto p : astar_->getPath()) {
++      p.z() = z_;
++      if (raw.empty() || (p - raw.back()).norm() > 1e-6) raw.push_back(p);
++    }
++    if (raw.size() < 2) raw.push_back(goal);
++    std::vector<size_t> raw_idx(raw.size());
++    for (size_t k = 0; k < raw.size(); ++k) raw_idx[k] = k;
++
++    // Shortcut, then verify every segment again (0.05 m; A* itself only samples every 0.1 m).
++    const std::vector<size_t> keep = shortcut(raw, nullptr, 0.0);
++    for (size_t k : keep) out.push_back(raw[k]);
++    base_ok = verify(raw, keep, nullptr);
++    if (!base_ok && verify(raw, raw_idx, nullptr)) {
++      ROS_WARN("[plan_home] shortcut path failed re-verification: using the A* path.");
++      out = raw;
++      used = "A*";
++      base_ok = true;
++    }
+   }
+   const double short_len = length(out);
+ 
+   // Centring: away from the inflation edge, then a shortcut that keeps the clearance it gained.
+   // It may also rescue a base path that clipped the inflation between A*'s 0.1 m samples; it is
+   // only accepted after its own full verification.
+-  const std::pair<double, double> before = clearStats(out);
++  std::pair<double, double> before = clearStats(out);
+   std::pair<double, double> after = before;
+   bool centred = false;
+   const bool late = overBudget();
+@@ -442,10 +627,39 @@
+     }
+   }
+   if (!base_ok && !centred) {
+-    ROS_WARN("[plan_home] no path passed re-verification at z %.2f (inflated or unknown cells "
+-             "between A* samples): empty plan.",
+-             z_);
+-    return true;
++    // 2026-11-27: repair the failing A* segments on the map grid, else one fine search.
++    int n_rep = 0;
++    deadline_ = ros::WallTime::now() + ros::WallDuration(repair_budget_s_);
++    const ros::WallTime cap = t0 + ros::WallDuration(total_budget_s_);
++    if (cap < deadline_) deadline_ = cap;  // the repair also stays within the whole budget
++    const Path rep = repairSegments(raw, &n_rep);
++    std::string rep_used;
++    Path rep_out;
++    if (!rep.empty() && shortcutOrSelf(rep, rep_out, rep_used)) {
++      ROS_WARN("[plan_home] coarse path failed re-verification: %d segment(s) repaired on the "
++               "%.2f m grid.",
++               n_rep, map_->getResolution());
++      out = rep_out;
++      used = rep_used;
++      stage = "repaired";
++      after = before = clearStats(out);
++    } else {
++      ROS_WARN("[plan_home] coarse path failed re-verification and the segment repair %s: "
++               "trying the fine search.",
++               rep.empty() ? "found no route" : "did not verify");
++      Path fine_out;
++      std::string fine_used;
++      if (!fineSearch(fine_out, fine_used)) {
++        ROS_WARN("[plan_home] no path passed re-verification at z %.2f (inflated or unknown "
++                 "cells between A* samples): empty plan.",
++                 z_);
++        return true;
++      }
++      out = fine_out;
++      used = fine_used;
++      stage = "fine";
++      after = before = clearStats(out);
++    }
+   }
+ 
+   res.plan.poses.reserve(out.size());
+@@ -459,10 +673,11 @@
+     res.plan.poses.push_back(ps);
+   }
+   ROS_INFO("[plan_home] (%.2f, %.2f) -> (%.2f, %.2f): %zu cells expanded, A* %.2f m, shortcut "
+-           "%.2f m, final (%s) %.2f m, %zu waypoints, clearance mean/min %.2f/%.2f -> %.2f/%.2f m, "
+-           "%.0f ms%s%s",
++           "%.2f m, final (%s, stage %s) %.2f m, %zu waypoints, clearance mean/min %.2f/%.2f -> "
++           "%.2f/%.2f m, %.0f ms%s%s",
+            start_.x(), start_.y(), goal.x(), goal.y(), expanded, length(raw), short_len,
+-           used.c_str(), length(out), out.size(), before.first, before.second, after.first,
++           used.c_str(), stage.c_str(), length(out), out.size(), before.first, before.second,
++           after.first,
+            after.second, (ros::WallTime::now() - t0).toSec() * 1e3,
+            astar_->lastStartBlocked() ? ", start inside the band" : "",
+            frozen ? ", map FROZEN" : "");
+diff -ruN orig/catkin_ws/src/nidar_config/config/mission_config.yaml new/catkin_ws/src/nidar_config/config/mission_config.yaml
+--- orig/catkin_ws/src/nidar_config/config/mission_config.yaml	2026-11-28 18:41:40.551685246 +0000
++++ new/catkin_ws/src/nidar_config/config/mission_config.yaml	2026-11-28 18:41:58.784192230 +0000
+@@ -636,11 +636,33 @@
+       goal_tol_m: 0.15        # a plan ending farther than this from that goal is not used
+       max_replans: 3          # replan after replan_backoffs stuck back-offs on the route
+       replan_backoffs: 2
+-      call_timeout_s: 2.0     # the tree holds position at most this long for an answer
++      call_timeout_s: 3.0     # the tree holds position at most this long for an answer
++                              # (2026-11-27: 2.0 -> 3.0; plan_home may now spend up to its
++                              # total_budget_s 2.6 s wall on segment repair + a fine search)
+       service_wait_s: 1.0     # wait_for_service inside the request thread
+       crumb_link_m: 0.5       # crumb graph: same-drift-tag crumbs closer than this are joined
+       # A map route is only used while no FAST-LIO drift shift is applied (the map is in the
+       # drifted frame); a shift appearing mid-route switches to the crumb graph / trail.
++      # 2026-11-27: while a crumb-graph / trail route is flown, ask for a map route every
++      # replan_period_s in the background (never holds; 0 = off) and switch to it when it is
++      # shorter than what is left by >= replan_min_gain_m (only with no drift shift applied).
++      replan_period_s: 10.0
++      replan_min_gain_m: 2.0
++    # 2026-11-27 RETURN speed fix 2: on the listed route sources the tree flies a moving
++    # reference along the route with velocity feed-forward (RouteFollower) instead of the
++    # position-only setpoint (PX4 pure P 0.6 x the guard's 0.5 m step = 0.30 m/s top speed, the
++    # measured 0.13-0.17 m/s average with the guard trimming the target near walls). Speed drops
++    # to corner_speed_mps at planned corners and to 0 at the pad; the reference leads the
++    # vehicle by at most max_lead_m and the feed-forward fades out when the vehicle is held
++    # back. Back-offs, stuck recovery and other sources keep the old setpoint. No guard margin
++    # changes. enabled: false = exactly the old commands. speed_mps <= 0.5 (FUEL max_vel).
++    speed_ff:
++      enabled: true
++      speed_mps: 0.30
++      accel_mps2: 0.30
++      corner_speed_mps: 0.10
++      max_lead_m: 0.35
++      sources: [map]
+ 
+   # ---------------------------------------------------------------------------
+   # DESCEND (final approach to launch pad before AUTO.LAND)
+diff -ruN orig/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/behaviours.py new/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/behaviours.py
+--- orig/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/behaviours.py	2026-11-27 15:25:02.831589179 +0000
++++ new/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/behaviours.py	2026-11-27 21:42:09.001078951 +0000
+@@ -21,6 +21,7 @@
+ from py_trees.common import Status
+ 
+ from . import logic
++from .follow import RouteFollower, trim_to_pose
+ 
+ 
+ class NullOutputs(object):
+@@ -106,6 +107,7 @@
+         self.exploring = False
+         self.return_reason = None       # latched
+         self.handover_needed = False    # True when FUEL must be asked to stop first
++        self.fuel_stop_unacked = False  # 2026-11-27: the stop handshake timed out (FUEL may run)
+         self.safety_reason = None       # latched
+         self.landing = False
+         self.mode_land_requested = False   # the landing watchdog asked for AUTO.LAND (latched)
+@@ -1079,6 +1081,7 @@
+         if self.elapsed() >= ctx.p.plateau_stop_timeout_s:
+             ctx.note('FUEL did not acknowledge the stop within %.0f s; returning anyway'
+                      % ctx.p.plateau_stop_timeout_s)
++            ctx.fuel_stop_unacked = True
+             return Status.SUCCESS
+         return Status.RUNNING
+ 
+@@ -1106,6 +1109,10 @@
+         self.replans = 0
+         self.plan_backoffs = 0          # stuck back-offs since the current map route was planned
+         self.corners, self.dwell = set(), None   # map route: corner indices, (index, since)
++        # 2026-11-27 speed fix 2 (return_speed_ff) and periodic replan (replan_period_s).
++        self.follower, self._ff = None, None      # RouteFollower, its polyline bookkeeping
++        self.bg, self.bg_t = None, ctx.c.now      # background plan_home (req, sent t, goal)
++        self.last_req = None                      # the last plan_home request sent (any kind)
+         rp = ctx.p.return_planner
+         if not rp.get('enabled', False):
+             ctx.note('RETURN: %d waypoints (%d crumbs)' % (len(wps), len(ctx.crumbs.crumbs)))
+@@ -1150,6 +1157,7 @@
+                   ctx.p.cruise_z_camera_init, rp['goal_tol_m']) if ask is not None else None
+         if req is None:
+             return 'planner service unavailable'
++        self.last_req = req
+         self.pending = (req, c.now, initial, goal)
+         self.hold_xy = (c.pose[0], c.pose[1])
+         self.stuck_since = None
+@@ -1159,6 +1167,7 @@
+         """Fixed-point hold where the request was sent (not position_cmd(0, 0): that creeps
+         towards the old integrated setpoint), with the return's trajectory id."""
+         ctx, c = self.ctx, self.ctx.c
++        self._ff = None                     # holding: the follower restarts from the vehicle
+         if ctx.active:
+             ctx.cmd(ctx.motion.hold_at((self.hold_xy[0], self.hold_xy[1],
+                                         ctx.p.cruise_z_camera_init), c.yaw, traj=3))
+@@ -1198,7 +1207,7 @@
+         self.stuck_since = None
+         self.corners, self.dwell = set(), None
+ 
+-    def _use_plan(self, pts, initial):
++    def _use_plan(self, pts, initial, note=None):
+         ctx, c, rp = self.ctx, self.ctx.c, self.ctx.p.return_planner
+         planned = logic.resample([tuple(q) for q in pts], rp['resample_m'])
+         tail = self._tail()
+@@ -1213,7 +1222,9 @@
+         self.corners = corners
+         self.plan_backoffs = 0
+         n_trail = len(ctx.crumbs.crumbs)
+-        if initial:
++        if note is not None:
++            ctx.note(note)
++        elif initial:
+             ctx.note('RETURN: planned %d waypoints %.1f m (map A*), trail would be %d crumbs' % (
+                 len(self.path.wps), logic.path_length(planned), n_trail))
+         else:
+@@ -1225,6 +1236,7 @@
+         """No map route: the shortest route over every crumb laid, else the trail as before."""
+         ctx, rp = self.ctx, self.ctx.p.return_planner
+         cr = ctx.crumbs
++        self.bg, self.bg_t = None, ctx.c.now      # periodic replan: first ask replan_period_s on
+         g = logic.crumb_graph_route(cr.history, cr.history_tags, self._goal_inside(),
+                                     rp['crumb_link_m'])
+         tail = self._tail()
+@@ -1262,6 +1274,7 @@
+             return Status.RUNNING
+         if self.source == 'map' and self._shift_applied():
+             self._fallback('a drift shift was applied during the map route')
++        self._periodic_replan()
+         if self.backoff is None:
+             why = self._replan_due()
+             if why is not None:
+@@ -1279,6 +1292,7 @@
+                     c.now - bt > p.stuck_backoff_s:
+                 self.backoff, self.stuck_since = None, None
+             else:
++                self._ff = None                 # backing off: the follower restarts afterwards
+                 ctx.cmd(ctx.motion.toward(c.pose, c.yaw, (bx, by), 0.5, 3)[0])
+                 return Status.RUNNING
+         self._corner_dwell()
+@@ -1293,11 +1307,153 @@
+             wp = self.path.wps[self.path.i]
+             self._check_stuck(wp)
+             if self.backoff is not None:
++                self._ff = None
+                 return Status.RUNNING
+-            cmd, d = ctx.motion.toward(c.pose, c.yaw, self._carrot(wp), 1.0, 3)
++            cmd = self._follow_cmd() if self._ff_on() else None
++            if cmd is None:
++                self._ff = None
++                cmd, d = ctx.motion.toward(c.pose, c.yaw, self._carrot(wp), 1.0, 3)
+             ctx.cmd(cmd)
+         return Status.RUNNING
+ 
++    # ---- speed fix 2 (2026-11-27): moving reference + velocity feed-forward ------------------
++    def _ff_on(self):
++        sf = self.ctx.p.return_speed_ff
++        return bool(sf.get('enabled', False)) and self.source in sf.get('sources', ()) \
++            and self.backoff is None and self.pending is None
++
++    def _follow_cmd(self):
++        """RouteFollower on the remaining waypoints (path.wps[path.i:]), rebuilt whenever the
++        route, its not-yet-reached coordinates (_refresh, a nudge) or path.i going backwards
++        change it. path.i still advances by acceptance radius (path.update, _corner_dwell); the
++        reference is not let past a corner that has not been accepted (half its acceptance
++        radius), so interior_accept_m keeps meaning "reached, not cut". Interior non-corner
++        points the projection has passed are accepted too (on the line, behind the vehicle)."""
++        ctx, c, path = self.ctx, self.ctx.c, self.path
++        sf = ctx.p.return_speed_ff
++        i, wps = path.i, path.wps
++        if i >= len(wps):
++            return None
++        pose = (c.pose[0], c.pose[1])
++        f = self._ff
++        if f is not None and (f['path'] is not path or i < f['i0']
++                              or tuple(wps[i:]) != f['wps'][i - f['i0']:]):
++            f = None
++        if f is None:
++            fol = self.follower
++            if fol is None:
++                fol = self.follower = RouteFollower(sf['speed_mps'], sf['accel_mps2'],
++                                                    sf['corner_speed_mps'], sf['max_lead_m'])
++            p0 = pose
++            if self._ff is not None and fol.pts:
++                q = fol.point(fol.s_ref)
++                if math.hypot(q[0] - pose[0], q[1] - pose[1]) <= fol.lead_max + 0.2:
++                    p0 = q                  # keep the reference where it was (continuity)
++            keep = self._ff is not None
++            s_of = fol.build([p0] + list(wps[i:]), keep_speed=keep)
++            f = self._ff = {'path': path, 'i0': i, 'wps': tuple(wps[i:]), 's': s_of[1:],
++                            't': c.now}
++        fol = self.follower
++        dt = max(0.0, min(0.5, c.now - f['t']))
++        f['t'] = c.now
++        i0, s_wp = f['i0'], f['s']
++        corners_s = [s_wp[j - i0] for j in sorted(self.corners) if j >= i]
++        s_max = None
++        for j in range(i, len(wps)):
++            if j in self.corners:
++                acc = path.accept if path.accepts is None else path.accepts[j]
++                s_max = s_wp[j - i0] + 0.5 * acc
++                break
++        stop_m = path.accept if path.accepts is None else path.accepts[-1]
++        q, v = fol.step(pose, dt, corners_s, s_max, stop_m)
++        # Interior points the projection has passed (not corners, not the last point).
++        while path.i < len(wps) - 1 and path.i not in self.corners and \
++                fol.s_veh > s_wp[path.i - i0] + 0.05:
++            path.i += 1
++        return ctx.motion.along(q, v, c.yaw, 3)
++
++    # ---- periodic replan (2026-11-27) ----------------------------------------------------------
++    def _periodic_replan(self):
++        """Crumb-graph / trail route: every replan_period_s ask /planning/plan_home in the
++        background (the tick never waits); a verified map route shorter than what is left of
++        the current route by replan_min_gain_m replaces it (only with no drift shift applied)."""
++        ctx, c, rp = self.ctx, self.ctx.c, self.ctx.p.return_planner
++        per = float(rp.get('replan_period_s', 0.0))
++        if not rp.get('enabled', False) or per <= 0.0 or self.source not in ('crumb-graph', 'trail'):
++            self.bg = None
++            return
++        if self.bg is not None:
++            req, t0, goal = self.bg
++            if getattr(req, 'done', False):
++                self.bg, self.bg_t = None, c.now
++                self._consider_switch(getattr(req, 'result', None),
++                                      getattr(req, 'error', None) or 'empty plan', goal)
++            elif c.now - t0 > rp['call_timeout_s']:
++                self.bg, self.bg_t = None, c.now
++                ctx.note('RETURN periodic replan: no answer in %.1f s: keeping the %s route'
++                         % (rp['call_timeout_s'], self.source))
++            return
++        if self.backoff is not None or self.pending is not None or c.pose is None or \
++                self._shift_applied() or c.now - self.bg_t < per:
++            return
++        # FUEL must be done (completed / acknowledged the stop / gone): a stop handshake that
++        # timed out may leave it exploring in the same single-threaded node. And never stack a
++        # request on one still running in the service (even one the tree timed out).
++        if getattr(ctx, 'fuel_stop_unacked', False) and not c.exploration_completed:
++            return
++        if self.last_req is not None and not getattr(self.last_req, 'done', True):
++            return
++        ask = getattr(ctx.out, 'plan_home', None)
++        self.bg_t = c.now
++        if ask is None:
++            return
++        goal = self._goal_inside()
++        req = ask((c.pose[0], c.pose[1]), goal, rp['service'], rp['service_wait_s'],
++                  ctx.p.cruise_z_camera_init, rp['goal_tol_m'])
++        if req is not None:
++            self.bg = (req, c.now, goal)
++            self.last_req = req
++
++    def _remaining_route_m(self):
++        """What is left of the current route up to the door tail's first point."""
++        c, wps, i = self.ctx.c, self.path.wps, self.path.i
++        n = len(wps) - len(self._tail())
++        if i >= n:
++            return None
++        return (math.hypot(wps[i][0] - c.pose[0], wps[i][1] - c.pose[1])
++                + logic.path_length(wps[i:n + 1]))
++
++    def _consider_switch(self, pts, why, goal):
++        ctx, c, rp = self.ctx, self.ctx.c, self.ctx.p.return_planner
++        src = self.source
++        if pts:
++            miss = math.hypot(pts[-1][0] - goal[0], pts[-1][1] - goal[1])
++            if miss > rp['goal_tol_m'] + 1e-6:
++                pts, why = None, 'plan ends %.2f m from the goal' % miss
++            elif self._shift_applied():
++                pts, why = None, 'a drift shift is applied'
++        if not pts:
++            ctx.note('RETURN periodic replan: no map route (%s): keeping the %s route' % (why, src))
++            return
++        # Planned from the pose at request time (up to call_timeout_s old): start at the
++        # vehicle's projection on its first 1.5 m instead of turning back to that pose.
++        pts = trim_to_pose(pts, (c.pose[0], c.pose[1]), 1.5)
++        rem = self._remaining_route_m()
++        if rem is None:
++            return                          # already on the door tail
++        t0 = self._tail()[0]
++        new = (math.hypot(pts[0][0] - c.pose[0], pts[0][1] - c.pose[1])
++               + logic.path_length([tuple(q) for q in pts])
++               + math.hypot(t0[0] - pts[-1][0], t0[1] - pts[-1][1]))
++        gain = rem - new
++        if gain < rp['replan_min_gain_m']:
++            ctx.note('RETURN periodic replan: map route %.1f m vs %.1f m left on the %s route: '
++                     'keeping it' % (new, rem, src))
++            return
++        self._use_plan(pts, False, note='RETURN periodic replan: map route %.1f m replaces the '
++                       '%s route (%.1f m left), from (%.2f, %.2f)' % (
++                           new, src, rem, c.pose[0], c.pose[1]))
++
+     def _carrot(self, wp):
+         """Map route: aim at the farthest planned point within the 1.0 m lead, never past the
+         next corner (a straight run to it stays on the planned line, and the corner itself is
+diff -ruN orig/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/follow.py new/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/follow.py
+--- orig/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/follow.py	1970-01-01 00:00:00.000000000 +0000
++++ new/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/follow.py	2026-11-27 21:43:27.024754799 +0000
+@@ -0,0 +1,210 @@
++"""Moving reference with velocity feed-forward along a waypoint polyline (2026-11-27, RETURN
++speed fix 2). ROS-free.
++
++Why: the RETURN leg sent a position-only setpoint (Motion.toward, zero feed-forward). PX4 is a
++pure P loop on position (MPC_XY_P 0.6) and flight_envelope_guard caps the setpoint step at
++0.5 m, so the top speed was 0.30 m/s and, with the guard trimming the target near walls, the
++measured average 0.13-0.17 m/s (returns of 120-250 s, some at the 240 s deadline).
++
++RouteFollower keeps an arc-length reference s_ref on the polyline and, each tick:
++  * projects the vehicle on the polyline (forward search from the last projection in a small
++    window: never more than back_m backwards, never across to a far segment);
++  * v_target = min(speed, sqrt(vc^2 + 2 a (s_corner - s_ref)), sqrt(2 a (s_end - s_ref))) for
++    the next corner ahead of s_ref (vc = corner_speed) and the end of the polyline;
++  * v_ref rises towards v_target at <= accel (it drops to v_target at once: the braking curves
++    are themselves accel-limited, so that only matters at a discontinuity such as a rebuild);
++  * s_ref += v_ref dt, clamped to [s_vehicle, s_vehicle + max_lead] and to s_max (the caller's
++    gate: not past a corner that has not been accepted yet) and s_end; v_ref never winds up
++    above the rate the reference actually moved;
++  * feed-forward v_ff = v_ref, scaled down linearly from lead 0.7 max_lead to 0 at max_lead, so
++    a vehicle held back (the guard) is never pushed by a feed-forward that keeps going (while
++    held v_ref is not wound up and falls to max(corner_speed, half the vehicle's progress), so
++    a restart does not ramp from 0 and the lead can come back down);
++  * v_ff is also braked on the VEHICLE's distance to the end, to zero at the final acceptance
++    radius (stop_m) + 5 cm, so the hand-off to AlignOverPad carries no feed-forward.
++
++trim_to_pose(): a plan computed from an older pose starts at the projection of the vehicle on
++its first max_s metres, so the route does not turn back to where the request was sent.
++Output: the polyline point at s_ref and v_ff along the unit tangent there.
++"""
++import math
++
++MAX_SPEED_MPS = 0.5     # FUEL's max_vel; the follower never commands more
++STOP_MARGIN_M = 0.05    # feed-forward is zero this far outside the final acceptance radius
++
++
++class RouteFollower(object):
++    def __init__(self, speed_mps, accel_mps2, corner_speed_mps, max_lead_m, back_m=0.3):
++        self.speed = max(0.0, min(float(speed_mps), MAX_SPEED_MPS))
++        self.accel = max(1e-3, float(accel_mps2))
++        self.vc = max(0.0, min(float(corner_speed_mps), self.speed))
++        self.lead_max = max(0.05, float(max_lead_m))
++        self.back = float(back_m)
++        self.pts, self.cum = [], []
++        self.s_ref = self.s_veh = self.v_ref = self.v_ff = 0.0
++        self._fresh = True
++
++    # ---- geometry -------------------------------------------------------------------------
++    def build(self, pts, keep_speed=True):
++        """New polyline (list of (x, y)); the reference restarts at its first point. Zero-length
++        segments are dropped. Returns the arc length of every input point (same order)."""
++        out, cum, s_of = [], [], []
++        for p in pts:
++            p = (float(p[0]), float(p[1]))
++            if out and math.hypot(p[0] - out[-1][0], p[1] - out[-1][1]) < 1e-9:
++                s_of.append(cum[-1])
++                continue
++            cum.append(cum[-1] + math.hypot(p[0] - out[-1][0], p[1] - out[-1][1]) if out else 0.0)
++            out.append(p)
++            s_of.append(cum[-1])
++        self.pts, self.cum = out, cum
++        self.s_ref = self.s_veh = 0.0
++        if not keep_speed:
++            self.v_ref = 0.0
++        self._fresh = True
++        return s_of
++
++    @property
++    def s_end(self):
++        return self.cum[-1] if self.cum else 0.0
++
++    def _seg(self, s):
++        """Index k of the segment [k, k+1] holding s (the next one at an interior vertex)."""
++        n = len(self.pts)
++        if n < 2:
++            return 0
++        lo, hi = 0, n - 2
++        while lo < hi:
++            mid = (lo + hi + 1) // 2
++            if self.cum[mid] <= s:
++                lo = mid
++            else:
++                hi = mid - 1
++        return lo
++
++    def point(self, s):
++        if not self.pts:
++            return None
++        if len(self.pts) == 1:
++            return self.pts[0]
++        s = max(0.0, min(s, self.s_end))
++        k = self._seg(s)
++        a, b = self.pts[k], self.pts[k + 1]
++        L = self.cum[k + 1] - self.cum[k]
++        t = (s - self.cum[k]) / L if L > 0 else 0.0
++        return (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)
++
++    def tangent(self, s):
++        if len(self.pts) < 2:
++            return (0.0, 0.0)
++        k = self._seg(max(0.0, min(s, self.s_end)))
++        a, b = self.pts[k], self.pts[k + 1]
++        L = self.cum[k + 1] - self.cum[k]
++        return ((b[0] - a[0]) / L, (b[1] - a[1]) / L) if L > 0 else (0.0, 0.0)
++
++    def project(self, pos, s_lo, s_hi):
++        """Arc length in [s_lo, s_hi] of the polyline point closest to pos."""
++        if len(self.pts) < 2:
++            return 0.0
++        s_lo, s_hi = max(0.0, s_lo), min(self.s_end, s_hi)
++        best, best_d = s_lo, float('inf')
++        for k in range(self._seg(s_lo), len(self.pts) - 1):
++            c0, c1 = self.cum[k], self.cum[k + 1]
++            if c0 > s_hi:
++                break
++            L = c1 - c0
++            if L <= 0:
++                continue
++            a, b = self.pts[k], self.pts[k + 1]
++            t = ((pos[0] - a[0]) * (b[0] - a[0]) + (pos[1] - a[1]) * (b[1] - a[1])) / (L * L)
++            t = max((s_lo - c0) / L, min((s_hi - c0) / L, t))
++            t = max(0.0, min(1.0, t))
++            d = math.hypot(a[0] + (b[0] - a[0]) * t - pos[0], a[1] + (b[1] - a[1]) * t - pos[1])
++            if d < best_d - 1e-12:
++                best, best_d = c0 + t * L, d
++        return best
++
++    # ---- one tick ---------------------------------------------------------------------------
++    def step(self, pos, dt, corners_s=(), s_max=None, stop_m=0.0):
++        """pos: vehicle (x, y). dt: seconds since the last step (<= 0: no advance). corners_s:
++        arc lengths where the speed must be down to corner_speed. s_max: the reference is not
++        moved past this (default the end). stop_m: the feed-forward is braked to zero by the
++        time the VEHICLE is stop_m + STOP_MARGIN_M from the end (the last waypoint's acceptance
++        radius: the hand-off then gets no residual feed-forward); the position reference still
++        runs on to the end. Returns ((x, y), (vx, vy))."""
++        if not self.pts:
++            return None, (0.0, 0.0)
++        L = self.lead_max
++        win = max(1.0, L + 0.5)
++        self.s_veh = self.project(pos, self.s_veh - self.back, self.s_veh + win)
++        s_end = self.s_end
++        s_cap = s_end if s_max is None else max(0.0, min(s_end, s_max))
++        s0 = self.s_ref
++        # Speed profile at the current reference.
++        v_t = self.speed
++        for sc in sorted(corners_s):
++            if sc > s0 + 1e-6:
++                v_t = min(v_t, math.sqrt(self.vc ** 2 + 2.0 * self.accel * (sc - s0)))
++                break
++        v_t = min(v_t, math.sqrt(2.0 * self.accel * max(0.0, s_end - s0)))
++        if self._fresh:
++            self.v_ref = min(self.v_ref, v_t)
++            self._fresh = False
++        v_prev = self.v_ref
++        if dt > 0:
++            self.v_ref = min(v_t, self.v_ref + self.accel * dt)
++            s_new = s0 + self.v_ref * dt
++        else:
++            self.v_ref = min(self.v_ref, v_t)
++            s_new = s0
++        s_want = s_new
++        s_new = min(s_new, s_cap)
++        capped = s_new < s_want - 1e-12
++        # Lead limit: along the line, and in the plane (a vehicle pushed off the line).
++        s_lead = min(s_new, self.s_veh + L)
++        if s_lead > s0:
++            q = self.point(s_lead)
++            if math.hypot(q[0] - pos[0], q[1] - pos[1]) > L:
++                s_lead = s0
++        held = s_lead < s_new - 1e-12
++        s_new = max(s_lead, min(self.s_veh, s_cap))
++        s_new = max(0.0, min(s_new, s_end))
++        if dt > 0 and s_new < s0 + self.v_ref * dt - 1e-12:
++            if held and not capped:
++                # Held back by the lead limit (the guard holding the vehicle): the lead scale
++                # below zeroes the feed-forward. v_ref is not wound up, and drops to below the
++                # vehicle's own progress (half of it), but not under corner_speed: a restart
++                # does not ramp from 0, and the reference moving slower than the vehicle's
++                # P-only speed (KP * max_lead) lets the lead come down so the feed-forward
++                # returns (keeping v_ref at full speed would pin the lead at max_lead).
++                rate = max(0.0, (s_new - s0) / dt)
++                self.v_ref = min(self.v_ref, v_prev, max(self.vc, 0.5 * rate))
++            else:
++                # Stopped by the corner gate / the end: v_ref follows the reference's real rate.
++                self.v_ref = min(self.v_ref, max(0.0, (s_new - s0) / dt))
++        self.s_ref = s_new
++        q = self.point(s_new)
++        lead = max(s_new - self.s_veh, math.hypot(q[0] - pos[0], q[1] - pos[1]))
++        scale = max(0.0, min(1.0, 1.0 - (lead - 0.7 * L) / (0.3 * L)))
++        self.v_ff = self.v_ref * scale if s_new < s_end - 1e-9 else 0.0
++        # Brake the feed-forward on the vehicle's own distance to the end.
++        self.v_ff = min(self.v_ff, math.sqrt(2.0 * self.accel * max(
++            0.0, s_end - stop_m - STOP_MARGIN_M - self.s_veh)))
++        tx, ty = self.tangent(s_new)
++        return q, (self.v_ff * tx, self.v_ff * ty)
++
++
++def trim_to_pose(pts, pos, max_s=1.5):
++    """pts (list of (x, y)) started at the projection of pos onto the first max_s metres of the
++    polyline (the points before it dropped). Unchanged when the projection is the first point."""
++    pts = [(float(p[0]), float(p[1])) for p in pts]
++    if len(pts) < 2:
++        return pts
++    f = RouteFollower(0.0, 1.0, 0.0, 1.0)
++    s_of = f.build(pts)
++    s = f.project(pos, 0.0, max_s)
++    if s <= 1e-9:
++        return pts
++    start = f.point(s)
++    rest = [p for p, sp in zip(pts, s_of) if sp > s + 1e-9]
++    return [start] + rest if rest else [start]
+diff -ruN orig/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/motion.py new/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/motion.py
+--- orig/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/motion.py	2026-10-16 19:03:02.659662054 +0000
++++ new/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/motion.py	2026-11-27 21:21:38.167002432 +0000
+@@ -137,3 +137,10 @@
+         self.setpoint_xy = [pose[0] + ex, pose[1] + ey]
+         yaw = self.entry_yaw if self.entry_yaw is not None else yaw_now
+         return self._cmd(self.setpoint_xy[0], self.setpoint_xy[1], yaw, traj), d
++
++    def along(self, point, vel, yaw_now, traj=3):
++        """2026-11-27 RETURN speed fix: a reference point on the route with velocity feed-forward
++        (follow.RouteFollower), same yaw rule and trajectory id as toward()."""
++        self.setpoint_xy = [point[0], point[1]]
++        yaw = self.entry_yaw if self.entry_yaw is not None else yaw_now
++        return self._cmd(point[0], point[1], yaw, traj, vel[0], vel[1])
+diff -ruN orig/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/params.py new/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/params.py
+--- orig/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/params.py	2026-11-27 15:25:02.831589179 +0000
++++ new/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/params.py	2026-11-27 21:42:09.002078935 +0000
+@@ -61,6 +61,22 @@
+         'service_wait_s': 1.0,        # wait_for_service inside the request thread
+         'crumb_link_m': 0.5,          # crumb graph: same-tag crumbs closer than this are joined
+         'replan_backoffs': 2,         # stuck back-offs on the planned route before a replan
++        # 2026-11-27: while a crumb-graph / trail route is flown, ask for a map route every
++        # replan_period_s (0 = off) in the background; switch when it is shorter than what is
++        # left of the current route by at least replan_min_gain_m (no drift shift applied).
++        'replan_period_s': 0.0,       # absent = off (mission_config.yaml sets 10.0)
++        'replan_min_gain_m': 2.0,
++    })
++    # 2026-11-27 RETURN speed fix 2: moving reference with velocity feed-forward on the route
++    # (follow.RouteFollower) for the route sources listed. /nidar/return/speed_ff/<key>; absent =
++    # off = the position-only toward() setpoint exactly as before. speed_mps is capped at 0.5.
++    return_speed_ff: dict = field(default_factory=lambda: {
++        'enabled': False,
++        'speed_mps': 0.30,
++        'accel_mps2': 0.30,
++        'corner_speed_mps': 0.10,
++        'max_lead_m': 0.35,
++        'sources': ['map'],
+     })
+     # BT-only (nidar.mission_bt)
+     tick_hz: float = 10.0
+@@ -319,6 +335,15 @@
+             val = val.strip().lower() in ('1', 'true', 'yes', 'on') if isinstance(val, str) \
+                 else bool(val)
+         p.return_planner[k] = type(v)(val)
++    for k, v in list(p.return_speed_ff.items()):
++        val = get('/nidar/return/speed_ff/' + k, v)
++        if isinstance(v, bool):
++            val = val.strip().lower() in ('1', 'true', 'yes', 'on') if isinstance(val, str) \
++                else bool(val)
++        elif isinstance(v, list):
++            val = [val] if isinstance(val, str) else list(val or [])
++        p.return_speed_ff[k] = type(v)(val)
++    p.return_speed_ff['speed_mps'] = min(p.return_speed_ff['speed_mps'], 0.5)   # FUEL max_vel
+     p.descend_accept = float(get('/nidar/descend/accept_radius', p.descend_accept))
+     p.descend_timeout = float(get('/nidar/descend/timeout', p.descend_timeout))
+ 
+diff -ruN orig/catkin_ws/src/nidar_mission_bt/test/test_follow.py new/catkin_ws/src/nidar_mission_bt/test/test_follow.py
+--- orig/catkin_ws/src/nidar_mission_bt/test/test_follow.py	1970-01-01 00:00:00.000000000 +0000
++++ new/catkin_ws/src/nidar_mission_bt/test/test_follow.py	2026-11-27 21:43:52.329282010 +0000
+@@ -0,0 +1,387 @@
++#!/usr/bin/env python3
++"""2026-11-27 RETURN speed fix 2 (return_speed_ff: moving reference + velocity feed-forward on
++the map route) and the periodic replan of a crumb-graph / trail route (replan_period_s)."""
++import math
++import os
++import sys
++import unittest
++
++sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'src'))
++sys.path.insert(0, os.path.dirname(__file__))
++
++from py_trees.common import Status                                          # noqa: E402
++
++from nidar_mission_bt import logic                                          # noqa: E402
++from nidar_mission_bt.follow import RouteFollower, trim_to_pose             # noqa: E402
++from nidar_mission_bt.params import MissionParams                           # noqa: E402
++from nidar_mission_bt import params as params_mod                           # noqa: E402
++from test_planhome import (FakePlanner, Req, planner_sim, start_leaf, tick,  # noqa: E402
++                           notes, line)
++
++KP, VMAX, STEP = 0.6, 0.6, 0.5      # PX4 MPC_XY_P, a speed cap, the guard's setpoint step cap
++
++
++def vehicle_step(pos, cmd, dt, step=STEP):
++    """PX4-like: velocity = feed-forward + KP * position error, the setpoint first step-limited
++    to `step` m from the vehicle (flight_envelope_guard: 0.5 m, less where its clearance clamp
++    trims the target near walls), speed capped at VMAX."""
++    ex, ey = cmd['x'] - pos[0], cmd['y'] - pos[1]
++    d = math.hypot(ex, ey)
++    if d > step:
++        ex, ey = ex * step / d, ey * step / d
++    vx, vy = cmd.get('vx', 0.0) + KP * ex, cmd.get('vy', 0.0) + KP * ey
++    v = math.hypot(vx, vy)
++    if v > VMAX:
++        vx, vy = vx * VMAX / v, vy * VMAX / v
++    pos[0] += vx * dt
++    pos[1] += vy * dt
++    return v
++
++
++def follow(fol, pos, dt, seconds, corners=(), hold=False):
++    """Drive a RouteFollower with the vehicle model; returns the per-tick samples."""
++    out = []
++    for _ in range(int(round(seconds / dt))):
++        q, v = fol.step((pos[0], pos[1]), dt, corners)
++        cmd = {'x': q[0], 'y': q[1], 'vx': v[0], 'vy': v[1]}
++        speed = 0.0 if hold else vehicle_step(pos, cmd, dt)
++        out.append((fol.s_ref, fol.s_veh, fol.v_ref, math.hypot(*v), speed, tuple(pos)))
++    return out
++
++
++class TestRouteFollower(unittest.TestCase):
++    dt = 0.05
++
++    def make(self, speed=0.30):
++        return RouteFollower(speed, 0.30, 0.10, 0.35)
++
++    def test_straight_line_reaches_the_commanded_speed(self):
++        fol = self.make()
++        fol.build([(0.0, 0.0), (10.0, 0.0)])
++        pos = [0.0, 0.0]
++        smp = follow(fol, pos, self.dt, 20.0)
++        mid = [s[4] for s in smp if 3.0 < s[5][0] < 7.0]
++        self.assertTrue(mid)
++        self.assertAlmostEqual(sum(mid) / len(mid), 0.30, delta=0.03)
++        self.assertLessEqual(max(s[3] for s in smp), 0.30 + 1e-9)       # feed-forward <= speed
++        self.assertLessEqual(max(s[0] - s[1] for s in smp), 0.35 + 1e-9)  # lead <= max_lead
++        self.assertTrue(all(abs(s[5][1]) < 1e-9 for s in smp))           # on the line
++
++    def test_speed_is_capped_at_fuel_max_vel(self):
++        self.assertEqual(RouteFollower(0.9, 0.3, 0.1, 0.35).speed, 0.5)
++
++    def test_slows_to_corner_speed_at_a_corner(self):
++        fol = self.make()
++        s_of = fol.build([(0.0, 0.0), (5.0, 0.0), (5.0, 5.0)])
++        corner = s_of[1]
++        pos = [0.0, 0.0]
++        smp = follow(fol, pos, self.dt, 40.0, corners=[corner])
++        at = [s[2] for s in smp if s[0] >= corner - 1e-9][0]   # the step that crosses it
++        self.assertLessEqual(at, 0.10 + 0.02)
++        before = [s[2] for s in smp if 1.0 < s[0] < 2.5]
++        self.assertGreater(min(before), 0.25)               # full speed well before it
++        after = [s[2] for s in smp if 7.0 < s[0] < 8.5]
++        self.assertGreater(min(after), 0.25)                # and again after it
++        # the vehicle stays close to the corner (feed-forward does not fling it wide)
++        worst = max(min(abs(p[1]) if p[0] <= 5.0 else 9.0, abs(p[0] - 5.0) if p[1] >= 0 else 9.0)
++                    for *_, p in smp)
++        self.assertLess(worst, 0.08)
++
++    def test_stops_at_the_end(self):
++        fol = self.make()
++        fol.build([(0.0, 0.0), (3.0, 0.0)])
++        pos = [0.0, 0.0]
++        smp = follow(fol, pos, self.dt, 30.0)
++        self.assertAlmostEqual(fol.s_ref, 3.0, places=6)
++        self.assertEqual(smp[-1][3], 0.0)
++        self.assertLess(math.hypot(pos[0] - 3.0, pos[1]), 0.02)
++        self.assertLessEqual(max(s[5][0] for s in smp), 3.0 + 0.02)      # no overshoot
++
++    def test_held_vehicle_gets_no_feed_forward(self):
++        fol = self.make()
++        fol.build([(0.0, 0.0), (10.0, 0.0)])
++        pos = [0.0, 0.0]
++        follow(fol, pos, self.dt, 3.0)                       # under way
++        v0 = fol.v_ref
++        smp = follow(fol, pos, self.dt, 3.0, hold=True)      # the guard holds it
++        self.assertLessEqual(fol.s_ref - fol.s_veh, 0.35 + 1e-9)
++        self.assertEqual(smp[-1][3], 0.0)                    # no feed-forward pushing it
++        self.assertLessEqual(max(s[2] for s in smp), v0 + 1e-9)   # no wind-up above v_ref
++        self.assertGreaterEqual(fol.v_ref, 0.10 - 1e-9)      # not reset to 0
++        # released: at least the P-only speed at once, full feed-forward back within 5 s
++        smp = follow(fol, pos, self.dt, 5.0)
++        self.assertGreater(min(x[4] for x in smp), 0.2)
++        self.assertLess(max(x[4] for x in smp), 0.5)         # FUEL max_vel
++        self.assertGreater(smp[-1][3], 0.29)
++
++    def test_feed_forward_is_zero_at_the_stop_radius(self):
++        fol = self.make()
++        fol.build([(0.0, 0.0), (5.0, 0.0)])
++        pos = [0.0, 0.0]
++        for _ in range(int(40.0 / self.dt)):
++            q, v = fol.step((pos[0], pos[1]), self.dt, (), None, 0.35)
++            if 5.0 - pos[0] <= 0.35 + 0.05:
++                self.assertLess(math.hypot(*v), 1e-9)
++            vehicle_step(pos, {'x': q[0], 'y': q[1], 'vx': v[0], 'vy': v[1]}, self.dt)
++        self.assertAlmostEqual(fol.s_ref, 5.0, places=6)     # the reference still reaches the end
++        self.assertLess(5.0 - pos[0], 0.05)
++
++    def test_trim_to_pose(self):
++        pts = [(5.0, 4.0), (2.6, 4.0), (2.6, 0.0)]
++        self.assertEqual(trim_to_pose(pts, (4.0, 4.1)), [(4.0, 4.0), (2.6, 4.0), (2.6, 0.0)])
++        self.assertEqual(trim_to_pose(pts, (5.3, 4.0)), pts)           # behind the start
++        # never further than max_s along the plan
++        self.assertEqual(trim_to_pose(pts, (2.6, 3.0), 1.5)[0], (3.5, 4.0))
++
++    def test_projection_never_jumps_to_the_other_leg_of_a_hairpin(self):
++        fol = self.make()
++        fol.build([(0.0, 0.0), (4.0, 0.0), (4.0, 0.5), (0.0, 0.5)])
++        for x in (0.5, 1.0, 1.5, 2.0):
++            fol.step((x, 0.35), self.dt)                     # nearer the return leg (y=0.5)
++            self.assertLess(fol.s_veh, 4.0)                  # still on the first leg
++            self.assertAlmostEqual(fol.s_veh, x, delta=0.06)
++
++    def test_no_advance_without_dt(self):
++        fol = self.make()
++        fol.build([(0.0, 0.0), (10.0, 0.0)])
++        q, v = fol.step((0.0, 0.0), 0.0)
++        self.assertEqual(q, (0.0, 0.0))
++        self.assertEqual(v, (0.0, 0.0))
++
++
++def l_route_sim(enabled, sources=('map',)):
++    s = planner_sim()
++    s.p.return_speed_ff = dict(MissionParams().return_speed_ff)
++    s.p.return_speed_ff['enabled'] = enabled
++    s.p.return_speed_ff['sources'] = list(sources)
++    plan = [(7.0, 4.0), (7.0, 0.0), (2.6, 0.0)]
++    s.out.plan_home = FakePlanner(Req(plan))
++    return s, plan
++
++
++def fly(s, seconds, pos, step=STEP):
++    leaf = start_leaf(s, pos)
++    cmds = []
++    for _ in range(int(seconds / s.ctx.dt)):
++        n = len(s.out.cmds)
++        if tick(s, leaf, pos) == Status.SUCCESS:
++            return leaf, cmds, True
++        if len(s.out.cmds) > n:
++            c = s.out.cmds[-1][1]
++            cmds.append(dict(c))
++            vehicle_step(pos, c, s.ctx.dt, step)
++    return leaf, cmds, False
++
++
++class TestReturnIntegration(unittest.TestCase):
++    def test_default_params_are_off(self):
++        sf = MissionParams().return_speed_ff
++        self.assertFalse(sf['enabled'])
++        p = params_mod.load(lambda k, d=None: {'/nidar/return/speed_ff/enabled': 'true',
++                                               '/nidar/return/speed_ff/sources': 'map',
++                                               '/nidar/return/speed_ff/speed_mps': 0.8}.get(k, d))
++        self.assertTrue(p.return_speed_ff['enabled'])
++        self.assertEqual(p.return_speed_ff['sources'], ['map'])
++        self.assertEqual(p.return_speed_ff['speed_mps'], 0.5)
++        self.assertEqual(p.return_planner['replan_period_s'], 0.0)     # absent = off
++
++    def test_disabled_sends_position_only_and_equals_a_source_not_listed(self):
++        a, _ = l_route_sim(False)
++        la, ca, _ = fly(a, 60.0, [7.0, 4.0])
++        b, _ = l_route_sim(True, sources=('crumb-graph',))
++        lb, cb, _ = fly(b, 60.0, [7.0, 4.0])
++        self.assertEqual(la.source, 'map')
++        self.assertTrue(ca)
++        self.assertTrue(all(c['vx'] == 0.0 and c['vy'] == 0.0 for c in ca))
++        self.assertEqual(ca, cb)
++
++    def test_same_top_speed_without_trimming(self):
++        """Untrimmed 0.5 m step: the old 1.0 m carrot also tops out at KP * 0.5 = 0.30 m/s, so
++        with speed_mps 0.30 the times are close (the gain is where the lead is trimmed)."""
++        a, _ = l_route_sim(False)
++        la, ca, done_a = fly(a, 200.0, [7.0, 4.0])
++        b, _ = l_route_sim(True)
++        lb, cb, done_b = fly(b, 200.0, [7.0, 4.0])
++        self.assertTrue(done_a and done_b)
++        self.assertLessEqual(len(cb), len(ca))
++
++    def test_enabled_map_route_is_faster_where_the_guard_trims_the_lead(self):
++        """Guard trimming the setpoint to 0.25 m from the vehicle (near walls): position-only
++        tops out at KP * 0.25 = 0.15 m/s (the measured 0.13-0.17 m/s); the feed-forward is not
++        trimmed and keeps ~0.30 m/s."""
++        a, plan = l_route_sim(False)
++        la, ca, done_a = fly(a, 200.0, [7.0, 4.0], step=0.25)
++        b, _ = l_route_sim(True)
++        pos = [7.0, 4.0]
++        lb, cb, done_b = fly(b, 200.0, pos, step=0.25)
++        self.assertTrue(done_a and done_b)
++        self.assertLess(len(cb), 0.65 * len(ca))
++        self.assertTrue(any(math.hypot(c['vx'], c['vy']) > 0.25 for c in cb))
++        self.assertTrue(all(math.hypot(c['vx'], c['vy']) <= 0.30 + 1e-9 for c in cb))
++        self.assertTrue(all(c['traj'] == 3 for c in cb))
++        self.assertEqual(lb.path.i, len(lb.path.wps))       # every waypoint accepted in order
++
++    def test_corner_is_not_cut_with_feed_forward(self):
++        def dseg(p, a, b):
++            dx, dy = b[0] - a[0], b[1] - a[1]
++            t = max(0.0, min(1.0, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / (dx * dx + dy * dy)))
++            return math.hypot(p[0] - a[0] - t * dx, p[1] - a[1] - t * dy)
++        s, plan = l_route_sim(True)
++        pos = [7.0, 4.0]
++        leaf = start_leaf(s, pos)
++        w = 0.0
++        for _ in range(int(60.0 / s.ctx.dt)):
++            n = len(s.out.cmds)
++            if tick(s, leaf, pos) == Status.SUCCESS or leaf.path.i >= len(leaf.path.wps) - 4:
++                break
++            if len(s.out.cmds) > n:
++                vehicle_step(pos, s.out.cmds[-1][1], s.ctx.dt)
++            w = max(w, min(dseg(pos, plan[0], plan[1]), dseg(pos, plan[1], plan[2])))
++        self.assertLess(w, 0.12)
++
++    def test_hand_off_carries_no_feed_forward(self):
++        s, _ = l_route_sim(True)
++        leaf, cmds, done = fly(s, 200.0, [7.0, 4.0])
++        self.assertTrue(done)
++        self.assertLess(math.hypot(cmds[-1]['vx'], cmds[-1]['vy']), 0.05)
++
++    def test_backoff_sends_no_feed_forward(self):
++        s, _ = l_route_sim(True)
++        pos = [7.0, 4.0]
++        leaf = start_leaf(s, pos)
++        for _ in range(40):
++            tick(s, leaf, pos)
++            vehicle_step(pos, s.out.cmds[-1][1], s.ctx.dt)
++        self.assertGreater(math.hypot(s.out.cmds[-1][1]['vx'], s.out.cmds[-1][1]['vy']), 0.0)
++        leaf.backoff = (pos[0] + 0.5, pos[1], s.c.now)
++        tick(s, leaf, pos)
++        c = s.out.cmds[-1][1]
++        self.assertEqual((c['vx'], c['vy']), (0.0, 0.0))
++        self.assertIsNone(leaf._ff)
++
++    def test_shifted_waypoints_rebuild_the_follower(self):
++        s, _ = l_route_sim(True)
++        pos = [7.0, 4.0]
++        leaf = start_leaf(s, pos)
++        for _ in range(20):
++            tick(s, leaf, pos)
++            vehicle_step(pos, s.out.cmds[-1][1], s.ctx.dt)
++        f0 = leaf._ff
++        i = leaf.path.i
++        leaf.nudge[i + 1] = (0.2, 0.0)                     # what _check_stuck does
++        tick(s, leaf, pos)
++        self.assertIsNot(leaf._ff, f0)
++        self.assertAlmostEqual(leaf._ff['wps'][1][0], leaf.base[i + 1][0] + 0.2, places=9)
++
++
++class TestPeriodicReplan(unittest.TestCase):
++    def crumb_route(self, period=10.0):
++        """Out along y=0, up to y=4 and back west to x=4: the crumb graph has to go back round
++        (~14 m), the map route from (4, 4) is ~4.3 m."""
++        s = planner_sim(trail=line((2.5, 0.0), (8.0, 0.0)) + line((8.0, 0.5), (8.0, 4.0))
++                        + line((7.5, 4.0), (4.0, 4.0)))
++        s.p.return_planner['replan_period_s'] = period
++        s.c.ground_speed = lambda: 0.3                      # hovering in place, not stuck
++        fake = s.out.plan_home = FakePlanner(Req(None, error='empty plan'))
++        pos = (4.0, 4.0)
++        leaf = start_leaf(s, pos)
++        tick(s, leaf, pos)
++        self.assertEqual(leaf.source, 'crumb-graph')
++        return s, fake, leaf, pos
++
++    def test_shorter_map_route_replaces_the_crumb_graph(self):
++        s, fake, leaf, pos = self.crumb_route()
++        deadline = leaf.path.deadline
++        fake.replies = [Req([(4.0, 4.0), (2.6, 0.0)])]
++        tick(s, leaf, pos, int(9.0 / s.ctx.dt))
++        self.assertEqual(len(fake.calls), 1)                # not before replan_period_s
++        tick(s, leaf, pos, int(1.5 / s.ctx.dt))
++        self.assertEqual(len(fake.calls), 2)
++        self.assertEqual(leaf.source, 'map')
++        self.assertEqual(leaf.base[:-4], logic.resample([(4.0, 4.0), (2.6, 0.0)], 0.3))
++        self.assertTrue(leaf.corners)
++        self.assertEqual(leaf.path.deadline, deadline)
++        self.assertEqual(leaf.replans, 0)                  # not counted against max_replans
++        self.assertTrue(notes(s, 'RETURN periodic replan: map route'))
++        self.assertTrue(notes(s, 'replaces the crumb-graph route'))
++
++    def test_plan_from_an_older_pose_starts_at_the_vehicle(self):
++        s, fake, leaf, pos = self.crumb_route()
++        # requested from (5.0, 4.0); the vehicle is at (4.0, 4.0) when it is used
++        fake.replies = [Req([(5.0, 4.0), (2.6, 4.0), (2.6, 0.0)])]
++        tick(s, leaf, pos, int(10.5 / s.ctx.dt))
++        self.assertEqual(leaf.source, 'map')
++        self.assertEqual(leaf.base[0], (4.0, 4.0))
++        self.assertTrue(all(b[0] <= 4.0 + 1e-9 for b in leaf.base))   # never turns back east
++
++    def test_no_request_while_the_fuel_stop_is_unacknowledged(self):
++        s, fake, leaf, pos = self.crumb_route()
++        s.ctx.fuel_stop_unacked = True
++        s.c.exploration_completed = False
++        tick(s, leaf, pos, int(25.0 / s.ctx.dt))
++        self.assertEqual(len(fake.calls), 1)
++        s.c.exploration_completed = True                   # FUEL acknowledged after all
++        tick(s, leaf, pos, 2)
++        self.assertEqual(len(fake.calls), 2)
++
++    def test_no_request_while_the_previous_one_still_runs(self):
++        s, fake, leaf, pos = self.crumb_route()
++        stuck = Req(None, done=False)
++        fake.replies = [stuck]
++        tick(s, leaf, pos, int(13.0 / s.ctx.dt))           # sent at 10 s, timed out at 13 s
++        self.assertEqual(len(fake.calls), 2)
++        tick(s, leaf, pos, int(20.0 / s.ctx.dt))           # still running in the service
++        self.assertEqual(len(fake.calls), 2)
++        stuck.done = True
++        tick(s, leaf, pos, 2)
++        self.assertEqual(len(fake.calls), 3)
++
++    def test_not_shorter_by_two_metres_keeps_the_route(self):
++        s, fake, leaf, pos = self.crumb_route()
++        base = list(leaf.base)
++        rem = leaf._remaining_route_m()
++        # a detour as long as what is left
++        detour = [(4.0, 4.0), (4.0, 7.0), (12.0, 7.0), (12.0, 0.0), (2.6, 0.0)]
++        fake.replies = [Req(detour)]
++        self.assertGreater(logic.path_length(detour), rem - 2.0)
++        tick(s, leaf, pos, int(10.5 / s.ctx.dt))
++        self.assertEqual(len(fake.calls), 2)
++        self.assertEqual(leaf.source, 'crumb-graph')
++        self.assertEqual(leaf.base, base)
++        self.assertTrue(notes(s, 'keeping it'))
++
++    def test_never_blocks_the_tick(self):
++        s, fake, leaf, pos = self.crumb_route()
++        fake.replies = [Req(None, done=False)]
++        n0 = len(s.out.cmds)
++        k = int(13.0 / s.ctx.dt)
++        tick(s, leaf, pos, k)
++        self.assertEqual(len(fake.calls), 2)
++        self.assertIsNone(leaf.pending)
++        self.assertEqual(len(s.out.cmds) - n0, k)          # commanded on every tick
++        self.assertTrue(notes(s, 'RETURN periodic replan: no answer in 2.0 s'))
++        self.assertEqual(leaf.source, 'crumb-graph')
++
++    def test_no_request_while_a_shift_is_applied(self):
++        s, fake, leaf, pos = self.crumb_route()
++        s.c.drift_shift = lambda: (0.3, 0.0)
++        tick(s, leaf, pos, int(25.0 / s.ctx.dt))
++        self.assertEqual(len(fake.calls), 1)
++
++    def test_period_zero_is_off(self):
++        s, fake, leaf, pos = self.crumb_route(period=0.0)
++        tick(s, leaf, pos, int(25.0 / s.ctx.dt))
++        self.assertEqual(len(fake.calls), 1)
++
++    def test_planner_disabled_never_asks(self):
++        s = planner_sim(enabled=False)
++        fake = s.out.plan_home = FakePlanner(Req([(12.0, 0.45), (2.6, 0.0)]))
++        pos = (12.0, 0.45)
++        leaf = start_leaf(s, pos)
++        tick(s, leaf, pos, int(25.0 / s.ctx.dt))
++        self.assertEqual(fake.calls, [])
++        self.assertEqual(leaf.source, 'trail')
++
++
++if __name__ == '__main__':
++    unittest.main()

@@ -1,0 +1,28 @@
+diff --git a/catkin_ws/src/nidar_config/config/generated/nidar_hw.params b/catkin_ws/src/nidar_config/config/generated/nidar_hw.params
+index 6fba15a5..342afabb 100644
+--- a/catkin_ws/src/nidar_config/config/generated/nidar_hw.params
++++ b/catkin_ws/src/nidar_config/config/generated/nidar_hw.params
+@@ -72,7 +72,7 @@
+ 1	1	BAT1_N_CELLS	6	6
+ 1	1	BAT1_V_CHARGED	4.2	9
+ 1	1	BAT1_V_EMPTY	3.3	9
+-1	1	BAT1_CAPACITY	15000.0	9
++1	1	BAT1_CAPACITY	10000.0	9
+ 1	1	MPC_TILTMAX_AIR	25.0	9
+ 1	1	RC_MAP_KILL_SW	5	6
+ 1	1	GF_MAX_VER_DIST	2.2	9
+diff --git a/catkin_ws/src/nidar_config/config/hardware.yaml b/catkin_ws/src/nidar_config/config/hardware.yaml
+index 6a2ee3e2..626bd949 100644
+--- a/catkin_ws/src/nidar_config/config/hardware.yaml
++++ b/catkin_ws/src/nidar_config/config/hardware.yaml
+@@ -234,7 +234,8 @@ hardware:
+     # Stick-move threshold (% of full travel) that hands control back to the pilot, in auto modes and
+     # in OFFBOARD (COM_RC_OVERRIDE 3, COM_RC_STICK_OV). PX4 default 30.
+     rc_stick_override_pct: 30.0
+-    # Battery: 6S3P Samsung 50S (21700, 5000 mAh/cell, 3 parallel = 15000 mAh).
++    # Battery: 6S2P Samsung INR21700-50S (3.6 V nominal, 5000 mAh/cell, 9C; 2 parallel = 10000 mAh).
++    # Set on the FC 2026-11-14 (was 6S3P 15000 in this file; FC had 4S 5000).
+     # v_empty is conservative: under load a 50S can be taken to 3.0-3.2 V, 3.3 keeps a margin (PX4's
+     # 3.6 default is for LiPo). The voltage divider and amps-per-volt depend on the power module (by hand).
+-    battery: {cells: 6, v_charged: 4.2, v_empty: 3.3, capacity_mah: 15000}
++    battery: {cells: 6, v_charged: 4.2, v_empty: 3.3, capacity_mah: 10000}

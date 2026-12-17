@@ -1,0 +1,113 @@
+--- a/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/cache.py
++++ b/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/cache.py
+@@ -52,6 +52,11 @@
+         self.battery_v = None
+         # localisation
+         self.odom_t = None
++        # 2026-11-22: non-finite FAST-LIO odometry (NaN/inf pose, runs 20261122_121913 and
++        # 20261120_153024). Such a message is not "fresh odometry": it does not refresh odom_t and
++        # is not used as a pose; AnyCritical treats it as localisation lost at once while airborne.
++        self.odom_nonfinite_t = None      # receive time of the latest non-finite message
++        self.odom_nonfinite_n = 0
+         # FAST-LIO vs optical-flow cross-check (on_odom / on_flow). FAST-LIO's own twist is not
+         # used: the recorded one is in body axes, and the velocity of the pose itself is what a
+         # slide corrupts (2026-10-18: pose-difference velocity matches truth to 0.04 m/s).
+@@ -264,6 +269,9 @@
+     def on_odom(self, t, x=None, y=None, yaw=None, stamp=None):
+         """t: receive time. stamp: the scan's own time (pose steps are timed by it, not by the
+         callback's jitter); defaults to t."""
++        if any(v is not None and not math.isfinite(v) for v in (x, y, yaw, stamp)):
++            self.on_odom_nonfinite(t)
++            return
+         self.odom_t = t
+         if x is None:
+             return
+@@ -284,6 +292,11 @@
+         self._update_lio_flow(t, dt)
+         self._update_slip(t, x, y, dt)
+ 
++    def on_odom_nonfinite(self, t):
++        """A FAST-LIO odometry message with a NaN/inf field (pose, orientation or stamp)."""
++        self.odom_nonfinite_t = t
++        self.odom_nonfinite_n += 1
++
+     def on_flow(self, t, vx, vy, sigma=None):
+         # 2026-11-22 fix B: a sample whose 1-sigma exceeds lio_flow_max_sigma is not used at all
+         # (poor floor texture gives low-quality, wrong flow). No sigma = trusted (tests, old nodes).
+--- a/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/behaviours.py
++++ b/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/behaviours.py
+@@ -631,6 +631,12 @@
+                     ctx.note('pilot has control (%s): no new safety latch, no mode change' % c.mode)
+             elif ms is not None and ms >= p.clock_limit_s and not ctx.landing:
+                 ctx.safety_reason = 'mission clock hard limit %.0f s' % p.clock_limit_s
++            elif airborne and c.odom_nonfinite_t is not None and \
++                    c.now - c.odom_nonfinite_t <= p.odom_timeout_s:
++                # 2026-11-22: FAST-LIO state went NaN (it publishes NaN poses, or with the
++                # non-finite guard should never publish one): no waiting for the stale timeout.
++                ctx.safety_reason = 'localisation lost (FAST-LIO odometry non-finite, %d msgs)' % \
++                    c.odom_nonfinite_n
+             elif airborne and (c.odom_t is None or
+                                c.now - c.odom_t > p.odom_timeout_s + p.localisation_recover_s):
+                 ctx.safety_reason = 'localisation lost (FAST-LIO odometry stale)'
+--- a/catkin_ws/src/nidar_mission_bt/scripts/mission_bt_node.py
++++ b/catkin_ws/src/nidar_mission_bt/scripts/mission_bt_node.py
+@@ -378,6 +378,11 @@
+ 
+     def odom_cb(self, m):
+         q, pos = m.pose.pose.orientation, m.pose.pose.position
++        if not all(math.isfinite(v) for v in (pos.x, pos.y, pos.z, q.x, q.y, q.z, q.w)):
++            self.c.on_odom_nonfinite(self.t())      # 2026-11-22: NaN pose = localisation lost
++            rospy.logerr_throttle(2.0, "[BT] FAST-LIO odometry is non-finite (NaN/inf pose); "
++                                  "treated as localisation lost (%d msgs)" % self.c.odom_nonfinite_n)
++            return
+         _, _, yaw = euler_from_quaternion([q.x, q.y, q.z, q.w])
+         self.c.on_odom(self.t(), pos.x, pos.y, yaw, m.header.stamp.to_sec())
+         if self.detector is not None and self.sub_cloud is not None:
+--- /dev/null
++++ b/catkin_ws/src/nidar_mission_bt/test/test_nonfinite.py
+@@ -0,0 +1,45 @@
++#!/usr/bin/env python3
++"""2026-11-22: non-finite FAST-LIO odometry = localisation lost at once (not after the 1.5 s stale timeout)."""
++import os
++import sys
++import unittest
++
++sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'src'))
++sys.path.insert(0, os.path.dirname(__file__))
++import test_active as TA  # noqa: E402  (module import: its TestCases are not re-run here)
++
++NAN = float('nan')
++
++
++class TestNonFiniteOdom(unittest.TestCase, TA._Helpers):
++    airborne = TA.TestHardening.airborne
++    go = TA.TestHardening.go
++
++    def test_cache_rejects_nonfinite(self):
++        s = self.airborne()
++        t0, pose0 = s.c.odom_t, s.c._lio_now
++        s.c.on_odom(s.t + 0.05, NAN, 1.0, 0.0, s.t + 0.05)
++        self.assertEqual(s.c.odom_t, t0)                 # not fresh odometry
++        self.assertEqual(s.c._lio_now, pose0)            # NaN never becomes the pose
++        self.assertEqual(s.c.odom_nonfinite_n, 1)
++        s.c.on_odom(s.t + 0.1, 1.0, 1.0, float('inf'))
++        self.assertEqual(s.c.odom_nonfinite_n, 2)
++
++    def test_one_nan_message_airborne_latches_at_once(self):
++        s = self.airborne()
++        self.assertIsNone(s.ctx.safety_reason)
++        s.c.on_odom_nonfinite(s.t)
++        self.go(s, 0.1)                                  # two ticks, odometry otherwise fine
++        self.assertIn('non-finite', s.ctx.safety_reason or '')
++        self.assertTrue(s.ctx.safety_reason.startswith('localisation lost'))
++        self.assertEqual(s.ctx.phase, 'LAND')
++
++    def test_old_nan_on_ground_does_not_latch_later(self):
++        s = self.airborne()
++        s.c.on_odom_nonfinite(s.t - 5.0)                 # long ago (older than odom_timeout_s)
++        self.go(s, 0.5)
++        self.assertIsNone(s.ctx.safety_reason)
++
++
++if __name__ == '__main__':
++    unittest.main()

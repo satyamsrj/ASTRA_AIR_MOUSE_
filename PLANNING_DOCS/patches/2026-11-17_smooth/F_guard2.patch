@@ -1,0 +1,421 @@
+diff --git a/catkin_ws/src/nidar_safety/scripts/clearance.py b/catkin_ws/src/nidar_safety/scripts/clearance.py
+index 8bfa7926..1fde20c7 100644
+--- a/catkin_ws/src/nidar_safety/scripts/clearance.py
++++ b/catkin_ws/src/nidar_safety/scripts/clearance.py
+@@ -340,6 +340,66 @@ def brake_accel_smooth(acc_xy, vel_xy, sectors, r_hard, a_max, a_on, a_full, t_l
+     return bx, by, urgent
+ 
+ 
++def urgent_path_length(speed, ttc, margin):
++    """2026-11-17 guard F. Look-ahead length (m) of the urgent-brake path test: ttc * speed +
++    margin. Head-on (toward speed = speed) this is the round-1 time-to-contact rule plus margin,
++    so a real head-on approach is urgent at least as early as before."""
++    return max(0.0, ttc) * max(0.0, float(speed)) + max(0.0, margin)
++
++
++def path_min_distance(pts, vel_xy, length, step_m=0.02, max_samples=100):
++    """2026-11-17 guard F. Smallest distance from the straight path origin -> length * v/|v|
++    (samples after the origin, end point included) to any point of pts (M, 2). inf with no
++    points, no speed or no length."""
++    vx, vy = float(vel_xy[0]), float(vel_xy[1])
++    sp = math.hypot(vx, vy)
++    if pts.shape[0] == 0 or sp < 1e-6 or length <= 0.0:
++        return float('inf')
++    ux, uy = vx / sp, vy / sp
++    n = min(max(int(math.ceil(length / step_m)), 1), max_samples)
++    t = np.linspace(length / n, length, n)
++    s = np.stack([t * ux, t * uy], axis=1)
++    d2 = ((s[:, None, :] - pts[None, :, :]) ** 2).sum(axis=2)
++    return float(math.sqrt(d2.min()))
++
++
++def brake_urgent_path(pts, vel_xy, r_hard, length, in_m=0.01, step_m=0.02):
++    """2026-11-17 guard F. Is a wall really being approached? True when the straight path of the
++    measured velocity over `length` (urgent_path_length) comes within r_hard of a scan point
++    (vehicle outside r_hard), or gets more than in_m closer than now (vehicle already inside
++    r_hard). The sector law alone also flags oblique sector points of a wall the vehicle is
++    sliding along (toward speed v * sin(angle) with s close to 0), and a slow creep inside
++    r_hard; neither reaches hard_m / gets deeper on the current course."""
++    if vel_xy is None or pts.shape[0] == 0:
++        return False
++    if math.hypot(float(vel_xy[0]), float(vel_xy[1])) < 1e-6 or length <= 0.0:
++        return False
++    d_now = float(np.sqrt((pts * pts).sum(axis=1).min()))
++    reach = length + max(r_hard, d_now) + step_m
++    near = pts[(pts * pts).sum(axis=1) <= reach * reach]
++    d_path = path_min_distance(near, vel_xy, length, step_m)
++    if d_now > r_hard:
++        return d_path < r_hard
++    return d_path < d_now - in_m
++
++
++
++def brake_urgent_confirmed(pts, vel_xy, r_hard, ttc, margin, confirm, sector_urgent, in_m=0.01):
++    """2026-11-17 guard F. Urgent brake bypass decision. True when the measured-velocity course
++    reaches r_hard (or gets in_m deeper inside it) within urgent_path_length(|v|, ttc, margin);
++    a wall the sector time-to-contact rule flags (sector_urgent) also counts if the course
++    reaches r_hard within urgent_path_length(|v|, confirm * ttc, margin) (the averaged sector
++    normals can overstate the toward speed of an oblique approach; confirm 2 covers every
++    flat-wall approach up to 70 deg the sector rule flags). A course that never reaches r_hard
++    (sliding along a wall, a creep parallel to it inside r_hard) is not urgent."""
++    if vel_xy is None:
++        return False
++    sp = math.hypot(float(vel_xy[0]), float(vel_xy[1]))
++    if brake_urgent_path(pts, vel_xy, r_hard, urgent_path_length(sp, ttc, margin), in_m):
++        return True
++    return bool(sector_urgent) and confirm > 1.0 and brake_urgent_path(
++        pts, vel_xy, r_hard, urgent_path_length(sp, confirm * ttc, margin), in_m)
++
+ class VectorSmoother(object):
+     """2026-11-17 smooth B. First-order low-pass (tau_s) then a rate limit on a 2-D vector:
+     magnitude growth at most rate_on per second, shrink / turn at most rate_off per second.
+diff --git a/catkin_ws/src/nidar_safety/scripts/flight_envelope_guard.py b/catkin_ws/src/nidar_safety/scripts/flight_envelope_guard.py
+index d119de5e..910e9181 100755
+--- a/catkin_ws/src/nidar_safety/scripts/flight_envelope_guard.py
++++ b/catkin_ws/src/nidar_safety/scripts/flight_envelope_guard.py
+@@ -405,6 +405,13 @@ class FlightEnvelopeGuard:
+     clearance_pos_blend_tau_s = 0.0      # s blend of the sent position; 0 = off
+     clearance_ff_vel_rate = 0.0          # m/s^2 max change of the velocity FF (not into walls)
+     clearance_ff_jerk = 0.0              # m/s^3 max change of the accel FF (not into walls)
++    # 2026-11-17 guard F: the urgent brake bypass needs a real approach (clr.brake_urgent_path):
++    # the measured-velocity path reaches hard_m (or gets deeper inside it) within
++    # urgent_ttc_s x speed + margin. False = the sector time-to-contact rule alone (round 1).
++    clearance_brake_urgent_path = False
++    clearance_brake_urgent_margin_m = 0.03   # m added to the path length urgent_ttc_s x speed
++    clearance_brake_urgent_in_m = 0.01       # m deeper (inside hard_m) that counts as approaching
++    clearance_brake_urgent_confirm = 2.0     # x urgent_ttc_s: course horizon for sector-flagged walls
+     _SMOOTH_B_PARAMS = (
+         'clearance_brake_v_dead', 'clearance_brake_dead_s_m', 'clearance_brake_a_on',
+         'clearance_brake_a_full', 'clearance_brake_t_lag_s', 'clearance_brake_tau_s',
+@@ -412,7 +419,8 @@ class FlightEnvelopeGuard:
+         'clearance_brake_ahead_cos0', 'clearance_brake_ahead_cos1', 'clearance_accel_ramp',
+         'clearance_cap_rise_mps', 'clearance_cap_alpha_up', 'clearance_cap_hyst_m',
+         'clearance_pos_lead_s', 'clearance_pos_blend_tau_s', 'clearance_ff_vel_rate',
+-        'clearance_ff_jerk')
++        'clearance_ff_jerk', 'clearance_brake_urgent_path', 'clearance_brake_urgent_margin_m',
++        'clearance_brake_urgent_in_m', 'clearance_brake_urgent_confirm')
+ 
+     def _init_clearance_runtime(self):
+         """Runtime state of the wall-contact fixes (also called by the unit tests)."""
+@@ -786,6 +794,22 @@ class FlightEnvelopeGuard:
+                 dead_s_m=self.clearance_brake_dead_s_m, cos0=self.clearance_brake_ahead_cos0,
+                 cos1=self.clearance_brake_ahead_cos1, urgent_ttc=self.clearance_brake_urgent_ttc_s)
+             br = (bx, by)
++            if self.clearance_brake_urgent_path and vm_b is not None and (bx != 0.0 or by != 0.0):
++                # 2026-11-17 guard F: bypass the brake filter only for a real approach (batch s1:
++                # ~17 urgent onsets/min, median 0.1 s, ~99 % of the brake jerk; about half from
++                # oblique sector points of a wall being slid along or a creep inside hard_m,
++                # estimated from the logs). Decided
++                # on the scan points, independently of the sector rule above: a head-on
++                # approach is urgent at least as early as with the time-to-contact rule.
++                # A sector the time-to-contact rule flags stays urgent if the course reaches
++                # hard_m within urgent_confirm x that time (the sector normals are averaged and
++                # can overstate the toward speed of an oblique approach); a course that never
++                # reaches hard_m (sliding along the wall) is not urgent.
++                urgent = clr.brake_urgent_confirmed(
++                    self.clearance_pts, vm_b, self.clearance_hard_m,
++                    self.clearance_brake_urgent_ttc_s, self.clearance_brake_urgent_margin_m,
++                    self.clearance_brake_urgent_confirm, urgent,
++                    in_m=self.clearance_brake_urgent_in_m)
+         else:
+             br = clr.brake_accel(acc_b, vm_b, sectors, self.clearance_hard_m,
+                                  self.clearance_brake_acc_max, v_dead=self.clearance_brake_v_dead)
+diff --git a/catkin_ws/src/nidar_safety/test/test_clearance.py b/catkin_ws/src/nidar_safety/test/test_clearance.py
+index 885207bd..61d0a8a4 100644
+--- a/catkin_ws/src/nidar_safety/test/test_clearance.py
++++ b/catkin_ws/src/nidar_safety/test/test_clearance.py
+@@ -593,5 +593,87 @@ class SmoothFiltersTest(unittest.TestCase):
+                                                       0.1), (0.4, 0.3))
+ 
+ 
++class UrgentPathTest(unittest.TestCase):
++    """2026-11-17 guard F: clr.urgent_path_length / clr.brake_urgent_path."""
++
++    def wall_side(self, dist, half=2.0, n=161):
++        """Flat wall on the right at body y = -dist, spanning x in [-half, half]."""
++        xs = np.linspace(-half, half, n)
++        return np.stack([xs, np.full_like(xs, -dist)], axis=1)
++
++    def sector_urgent(self, pts, v):
++        secs = clr.sector_obstacles(pts, SLOW)
++        return clr.brake_accel_smooth((0.0, 0.0), v, secs, H, AMAX, **BRAKE)
++
++    def test_path_length(self):
++        self.assertAlmostEqual(clr.urgent_path_length(1.0, 0.35, 0.03), 0.38)
++        self.assertAlmostEqual(clr.urgent_path_length(0.0, 0.35, 0.03), 0.03)
++        self.assertAlmostEqual(clr.urgent_path_length(-1.0, -0.35, -0.03), 0.0)
++
++    def test_real_approach_urgent_whenever_the_sector_rule_is(self):
++        """Never later than round 1 on a real approach: a flat wall approached at 0..70 deg,
++        0.30..0.85 m, 0.05..1.5 m/s. Every case the time-to-contact rule flags is also urgent
++        with the shipped config (margin 0.03, confirm 2). The path test alone (confirm off)
++        misses some oblique ones: the averaged sector normal overstates the toward speed."""
++        n_old = n_miss_plain = 0
++        for ang in (0.0, 15.0, 30.0, 45.0, 60.0, 70.0):
++            a = math.radians(ang)
++            for d in np.arange(0.30, 0.86, 0.01):
++                pts = wall_x(float(d))
++                for sp in np.arange(0.05, 1.55, 0.05):
++                    v = (sp * math.cos(a), sp * math.sin(a))
++                    bx, by, old = self.sector_urgent(pts, v)
++                    if not old:
++                        continue
++                    n_old += 1
++                    self.assertTrue(
++                        clr.brake_urgent_confirmed(pts, v, H, 0.35, 0.03, 2.0, old),
++                        msg='d=%.2f v=%.2f ang=%.0f' % (d, sp, ang))
++                    n_miss_plain += not clr.brake_urgent_confirmed(pts, v, H, 0.35, 0.03, 0.0, old)
++        self.assertGreater(n_old, 1000)
++        self.assertGreater(n_miss_plain, 0)
++
++    def test_one_mps_head_on_is_urgent_well_before_hard(self):
++        L = clr.urgent_path_length(1.0, 0.35, 0.03)
++        self.assertTrue(clr.brake_urgent_path(wall_x(0.62), (1.0, 0.0), H, L))   # 0.22 s
++        self.assertTrue(clr.brake_urgent_path(wall_x(0.77), (1.0, 0.0), H, L))   # 0.37 s + margin
++        self.assertFalse(clr.brake_urgent_path(wall_x(0.80), (1.0, 0.0), H, L))
++
++    def test_sliding_along_a_wall_is_not_urgent(self):
++        """Batch s1: ~half the urgent bypasses came from oblique sector points of a wall the
++        vehicle slides along. Parallel at 0.42 m, 0.5 m/s: the sector rule flags it, the path
++        test does not (the path stays 0.42 m from the wall)."""
++        pts = self.wall_side(0.42)
++        v = (0.5, 0.0)
++        bx, by, old = self.sector_urgent(pts, v)
++        self.assertTrue(old)
++        self.assertGreater(math.hypot(bx, by), 0.0)
++        L = clr.urgent_path_length(0.5, 0.35, 0.03)
++        self.assertFalse(clr.brake_urgent_path(pts, v, H, L))
++        self.assertFalse(clr.brake_urgent_confirmed(pts, v, H, 0.35, 0.03, 2.0, old))
++        # drifting toward it at 10 deg: the path reaches hard_m within L -> urgent
++        a = math.radians(-10.0)
++        self.assertTrue(clr.brake_urgent_path(pts, (0.5 * math.cos(a), 0.5 * math.sin(a)), H,
++                                              clr.urgent_path_length(0.5, 0.35, 0.03)))
++
++    def test_inside_hard_creep_parallel_not_urgent_deeper_is(self):
++        pts = self.wall_side(0.37)
++        L = clr.urgent_path_length(0.3, 0.35, 0.03)
++        self.assertFalse(clr.brake_urgent_path(pts, (0.3, 0.0), H, L))          # parallel
++        self.assertFalse(clr.brake_urgent_path(pts, (0.3, 0.2), H, L))          # moving out
++        L = clr.urgent_path_length(0.1, 0.35, 0.03)
++        self.assertTrue(clr.brake_urgent_path(pts, (0.0, -0.1), H, L))          # deeper, 0.1 m/s
++
++    def test_degenerate_inputs(self):
++        pts = wall_x(0.5)
++        self.assertFalse(clr.brake_urgent_path(pts, None, H, 0.3))
++        self.assertFalse(clr.brake_urgent_path(pts, (0.0, 0.0), H, 0.3))
++        self.assertFalse(clr.brake_urgent_path(np.zeros((0, 2)), (1.0, 0.0), H, 0.3))
++        self.assertFalse(clr.brake_urgent_path(pts, (1.0, 0.0), H, 0.0))
++        self.assertFalse(clr.brake_urgent_confirmed(pts, None, H, 0.35, 0.03, 2.0, True))
++        self.assertEqual(clr.path_min_distance(np.zeros((0, 2)), (1.0, 0.0), 0.5), float('inf'))
++        self.assertAlmostEqual(clr.path_min_distance(pts, (1.0, 0.0), 0.3), 0.2, places=6)
++
++
+ if __name__ == '__main__':
+     unittest.main()
+diff --git a/catkin_ws/src/nidar_safety/test/test_flight_envelope_guard.py b/catkin_ws/src/nidar_safety/test/test_flight_envelope_guard.py
+index 529095ee..b3c6169c 100644
+--- a/catkin_ws/src/nidar_safety/test/test_flight_envelope_guard.py
++++ b/catkin_ws/src/nidar_safety/test/test_flight_envelope_guard.py
+@@ -1305,7 +1305,7 @@ class GuardLogicTest(unittest.TestCase):
+         g = self.g
+         rng = np.random.default_rng(seed)
+         p, v, ar = np.zeros(2), np.array(v0, dtype=float), np.zeros(2)
+-        dmin, sent, brake_x, acc = 9.0, [], [], []
++        dmin, sent, brake_x, acc, urgent = 9.0, [], [], [], []
+         for i in range(steps):
+             self.t += 0.01
+             g.last_vision_time = g.last_range_time = rospy.Time.from_sec(self.t)
+@@ -1326,6 +1326,7 @@ class GuardLogicTest(unittest.TestCase):
+             aff = np.array([-t.acceleration_or_force.y, t.acceleration_or_force.x])
+             sent.append(psp)
+             brake_x.append(g.clr_brake_w[0])
++            urgent.append(bool(g.clr_brake_urgent))
+             acc.append(aff)
+             a = aff + 1.8 * (vff + 0.95 * (psp - p) - v) if px4 else aff
+             n = math.hypot(*a)
+@@ -1334,7 +1335,8 @@ class GuardLogicTest(unittest.TestCase):
+             ar += (a - ar) * 0.01 / 0.06
+             v = v + ar * 0.01
+             p = p + v * 0.01
+-        return dict(dmin=dmin, sent=np.array(sent), brake_x=np.array(brake_x), acc=np.array(acc))
++        return dict(dmin=dmin, sent=np.array(sent), brake_x=np.array(brake_x), acc=np.array(acc),
++                    urgent=np.array(urgent))
+ 
+     @staticmethod
+     def brake_transitions(bx, thr=0.05):
+@@ -1363,11 +1365,14 @@ class GuardLogicTest(unittest.TestCase):
+         self.assertLess(jerk(smooth['acc']), 0.2 * jerk(legacy['acc']))
+         self.assertGreater(smooth['dmin'], 0.40)
+ 
+-    def approach(self, smooth, v0, angle_deg=0.0, px4=True, wall_y=1.33):
++    def approach(self, smooth, v0, angle_deg=0.0, px4=True, wall_y=1.33, urgent_path=None):
+         """Straight at a wall (world y = wall_y) at v0, FUEL keeps commanding v0 and a point
+-        0.5 m further on (it ignores the wall)."""
++        0.5 m further on (it ignores the wall). urgent_path: override of
++        clearance_brake_urgent_path (None = shipped config)."""
+         self.setUp()
+         self.smooth_on(smooth)
++        if urgent_path is not None:
++            self.g.clearance_brake_urgent_path = urgent_path
+         a = math.radians(angle_deg)
+         u = np.array([math.sin(a), math.cos(a)])
+ 
+@@ -1496,6 +1501,109 @@ class GuardLogicTest(unittest.TestCase):
+         self.assertGreater(b[-1], 0.05)
+         self.assertLessEqual(max(np.diff([0.0] + b)), 5.0 * 0.01 + 1e-9)   # onset jerk 5 m/s^3
+ 
++    # -- 2026-11-17 guard F: urgent brake bypass only for a real approach ---------------------
++    def brake_steps(self, walls, vel, n=20, fuel_vel=None):
++        """n commands at a fixed pose with a fixed measured velocity (body fwd, left) and walls;
++        returns (brake magnitudes, urgent flags)."""
++        g = self.g
++        self.world_pose(0.0, 0.0, 1.5)
++        b, u = [], []
++        for _ in range(n):
++            self.t += 0.01
++            g.last_vision_time = g.last_range_time = rospy.Time.from_sec(self.t)
++            self.set_vel(*vel)
++            self.scan_pts(self.walls_body(walls))
++            m = self.cmd(0.0, 0.0, 1.5)
++            if fuel_vel is not None:
++                m.velocity.x, m.velocity.y = fuel_vel
++            g.fuel_cb(m)
++            b.append(math.hypot(*g.clr_brake_w))
++            u.append(bool(g.clr_brake_urgent))
++        return np.array(b), np.array(u)
++
++    def test_guard_f_shipped_config(self):
++        cfg = self.smooth_on()
++        self.assertTrue(cfg['clearance_brake_urgent_path'])
++        self.assertEqual(cfg['clearance_hard_m'], 0.40)
++        self.assertEqual(cfg['clearance_slow_m'], 0.85)
++        self.assertEqual(cfg['clearance_pos_blend_tau_s'], 0.25)    # unchanged (see F_notes)
++        self.assertEqual(cfg['clearance_brake_urgent_confirm'], 2.0)
++
++    def test_guard_f_sliding_along_wall_brake_smoothed_not_urgent(self):
++        """Batch s1: the bypass fired ~17 times/min, mostly sliding along a wall at ~0.4 m.
++        Parallel to a wall 0.42 m away at 0.5 m/s: round 1 flags it urgent (raw brake at once);
++        now the brake still acts but through the filter (onset <= brake_jerk_on)."""
++        self.smooth_on()
++        self.g.clearance_brake_urgent_path = False
++        b0, u0 = self.brake_steps([('right', 0.42)], (0.5, 0.0), fuel_vel=(0.5, 0.0))
++        self.assertTrue(u0.any())
++        self.setUp()
++        self.smooth_on()
++        b1, u1 = self.brake_steps([('right', 0.42)], (0.5, 0.0), fuel_vel=(0.5, 0.0))
++        self.assertFalse(u1.any())
++        self.assertGreater(b1[-1], 0.0)                            # still braking ...
++        self.assertLessEqual(max(np.diff(np.r_[0.0, b1])), 5.0 * 0.01 + 1e-9)   # ... smoothly
++        self.assertGreater(max(np.diff(np.r_[0.0, b0])), 5.0 * 0.01)            # round 1: a step
++
++    def test_guard_f_inside_hard_creep_vs_real_approach(self):
++        """Inside hard_m (PUSH): moving parallel to the wall is not urgent; moving deeper at
++        0.1 m/s is (raw brake on the first command)."""
++        self.smooth_on()
++        _, u = self.brake_steps([('right', 0.38)], (0.3, 0.0), n=5)
++        self.assertFalse(u.any())
++        self.setUp()
++        self.smooth_on()
++        b, u = self.brake_steps([('right', 0.38)], (0.0, -0.1), n=1)
++        self.assertTrue(u[0])
++        self.assertGreater(b[0], 0.5)                              # raw value at once
++
++    def test_guard_f_head_on_urgent_at_least_as_early(self):
++        """1.0 m/s straight at a wall: urgent (raw brake on the first command) at 0.62 m as in
++        round 1, and already at 0.75 m (0.35 s from hard_m, + margin) where round 1 was not."""
++        for d, path, expect in ((0.62, True, True), (0.62, False, True), (0.75, True, True),
++                                (0.75, False, False)):
++            self.setUp()
++            self.smooth_on()
++            self.g.clearance_brake_urgent_path = path
++            b, u = self.brake_steps([('front', d)], (1.0, 0.0), n=1)
++            self.assertEqual(bool(u[0]), expect, msg='d=%.2f path=%s' % (d, path))
++            if expect:
++                self.assertGreater(b[0], 0.5)
++
++    def test_guard_f_stops_before_hard_m_at_1mps(self):
++        """Closed loop, FUEL ignoring the wall, shipped config (urgent path test on): never
++        inside hard_m. Brake alone (vehicle follows only the accel FF): the
++        urgent path fires on the head-on approach and the closest distance is no worse than
++        with the round-1 urgent rule."""
++        for v0 in (0.6, 1.0, 1.2):
++            for ang in (0.0, 30.0, 60.0):
++                r = self.approach(True, v0, ang)
++                self.assertGreater(r['dmin'], 0.40, msg='v0=%.1f angle=%.0f' % (v0, ang))
++        for v0 in (1.0, 1.1):
++            new = self.approach(True, v0, px4=False)
++            old = self.approach(True, v0, px4=False, urgent_path=False)
++            self.assertTrue(new['urgent'].any(), msg='v0=%.1f' % v0)
++            self.assertGreater(new['dmin'], 0.39, msg='v0=%.1f' % v0)
++            self.assertGreaterEqual(new['dmin'], old['dmin'] - 0.002, msg='v0=%.1f' % v0)
++
++    def test_guard_f_corridor_fewer_urgent(self):
++        """Noisy 1.2 m corridor (FUEL weaving): urgent commands with the path test <= round 1,
++        no wall closer than hard_m."""
++        counts = {}
++        for path in (False, True):
++            self.setUp()
++            self.smooth_on()
++            self.g.clearance_brake_urgent_path = path
++            w = 2 * math.pi * 0.3
++
++            def fuel(t, p):
++                return ((0.12 * math.sin(w * t), p[1] + 0.3), (0.12 * w * math.cos(w * t), 0.5))
++            r = self.closed_loop(fuel, lambda p: [('right', 0.6 - p[0]), ('left', 0.6 + p[0])],
++                                 (0.0, 0.5), 800, noise=0.02, vnoise=0.05, seed=3)
++            counts[path] = int(r['urgent'].sum())
++            self.assertGreater(r['dmin'], 0.40)
++        self.assertLessEqual(counts[True], counts[False])
++
+     def test_smooth_push_is_immediate(self):
+         """Inside hard_m the push acts on the first command exactly as on 12 Nov (no blending)
+         and its feed-forward is not rate-limited."""
+diff --git a/catkin_ws/src/nidar_config/config/flight_envelope_guard.yaml b/catkin_ws/src/nidar_config/config/flight_envelope_guard.yaml
+index 002b9cc0..d9f1b0e5 100644
+--- a/catkin_ws/src/nidar_config/config/flight_envelope_guard.yaml
++++ b/catkin_ws/src/nidar_config/config/flight_envelope_guard.yaml
+@@ -106,6 +106,10 @@ flight_envelope_guard:
+   clearance_pos_blend_tau_s: 0.25
+   clearance_ff_vel_rate: 1.5
+   clearance_ff_jerk: 3.0
++  clearance_brake_urgent_path: true
++  clearance_brake_urgent_margin_m: 0.03
++  clearance_brake_urgent_in_m: 0.01
++  clearance_brake_urgent_confirm: 2.0
+   # Acceleration feed-forward limits (GENERATED from nidar/guard by apply_mission_config.py)
+   max_accel_ff_xy: 1.0
+   max_accel_ff_z: 0.5
+diff --git a/catkin_ws/src/nidar_config/config/mission_config.yaml b/catkin_ws/src/nidar_config/config/mission_config.yaml
+index 1efbb62f..500dfb82 100644
+--- a/catkin_ws/src/nidar_config/config/mission_config.yaml
++++ b/catkin_ws/src/nidar_config/config/mission_config.yaml
+@@ -923,6 +923,15 @@ nidar:
+       pos_blend_tau_s: 0.25     # s blend of the sent position (no PUSH/CLAMP jumps); 0 = off
+       ff_vel_rate: 1.5          # m/s^2 max change of the velocity FF, except toward safety; 0 = off
+       ff_jerk: 3.0              # m/s^3 max change of the accel FF, except toward safety; 0 = off
++      # 2026-11-17 guard F (PLANNING_DOCS/patches/2026-11-17_smooth/F_notes.md): the urgent brake bypass
++      # (no filtering) needs a real approach: the measured-velocity path reaches hard_m (or gets
++      # urgent_in_m deeper inside it) within urgent_ttc_s x speed + urgent_margin_m (or, for a wall the
++      # time-to-contact rule flags, within urgent_confirm x urgent_ttc_s x speed + margin). Sliding along
++      # a wall / creeping inside hard_m no longer bypasses the brake filter. false = round-1 rule.
++      brake_urgent_path: true       # false = time-to-contact rule alone (round 1)
++      brake_urgent_margin_m: 0.03   # m added to the path length (head-on: earlier than round 1)
++      brake_urgent_in_m: 0.01       # m deeper inside hard_m that counts as approaching
++      brake_urgent_confirm: 2.0     # a wall the time-to-contact rule flags stays urgent if the course reaches hard_m within 2 x urgent_ttc_s
+ 
+   # ---------------------------------------------------------------------------
+   # SURVIVOR DETECTION  (Phase 4)
+diff --git a/catkin_ws/src/nidar_config/scripts/apply_mission_config.py b/catkin_ws/src/nidar_config/scripts/apply_mission_config.py
+index 7aa1b2fa..ddf719d5 100755
+--- a/catkin_ws/src/nidar_config/scripts/apply_mission_config.py
++++ b/catkin_ws/src/nidar_config/scripts/apply_mission_config.py
+@@ -898,7 +898,8 @@ def main():
+                 'brake_tau_s', 'brake_jerk_on', 'brake_jerk_off', 'brake_urgent_ttc_s',
+                 'brake_ahead_cos0', 'brake_ahead_cos1', 'accel_ramp', 'cap_rise_mps',
+                 'cap_alpha_up', 'cap_hyst_m', 'pos_lead_s', 'pos_blend_tau_s', 'ff_vel_rate',
+-                'ff_jerk'):
++                'ff_jerk', 'brake_urgent_path', 'brake_urgent_margin_m', 'brake_urgent_in_m',
++                'brake_urgent_confirm'):
+         if key not in cl:
+             continue
+         val = str(bool(cl[key])).lower() if isinstance(cl[key], bool) else cl[key]

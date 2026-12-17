@@ -1,0 +1,363 @@
+--- a/catkin_ws/src/fuel/fuel_planner/plan_manage/src/traj_server.cpp
++++ b/catkin_ws/src/fuel/fuel_planner/plan_manage/src/traj_server.cpp
+@@ -96,6 +96,20 @@
+ // treats max_vel as a soft cost: FUEL's own command exceeded 0.66 m/s 13.5 % of the time on
+ // 2026-11-16. Position is NOT re-timed (that would desynchronise the planner's replan seed).
+ double max_vel_cap_ = 0.66;  // [m/s]; <= 0 disables
++// 2026-11-17 smooth E: position-consistent speed cap. With only the velocity capped, the spline
++// position kept running at its own speed (s1 batch: median 0.70, p95 0.87 m/s while the
++// velocity read 0.66, 19.5 % of the time), so PX4's position term (MPC_XY_P x error) pushed the
++// vehicle back up to the spline speed: a velocity/position mismatch that surges. Now the sent
++// XY position lags the spline by cap_lag_ (what the cap withheld) and the published velocity is
++// the true derivative of the sent position. The lag is paid back after the episode at no more
++// than the cap, with time constant cap_catchup_tau_, so the speed stays continuous. Lag is
++// bounded by cap_max_lag_ (beyond it the spline speed is passed through, as before E).
++bool cap_position_ = false;         // traj_server/cap_position; false = smooth A behaviour
++double cap_max_lag_ = 0.3;          // [m]
++double cap_catchup_tau_ = 0.5;      // [s]
++Eigen::Vector2d cap_lag_ = Eigen::Vector2d::Zero();  // spline XY - sent XY
++bool cap_time_init_ = false;
++ros::Time cap_time_;
+ 
+ double wrapAngle(double a) {
+   while (a > M_PI) a -= 2.0 * M_PI;
+@@ -617,7 +631,46 @@
+   }
+ 
+   // 2026-11-17 smooth A: hard XY cap on the velocity feed-forward (see max_vel_cap_).
+-  if (max_vel_cap_ > 0.0) {
++  if (max_vel_cap_ > 0.0 && cap_position_) {
++    // 2026-11-17 smooth E: cap position and velocity together (see cap_lag_).
++    const double dt = cap_time_init_
++        ? std::min(std::max((time_now - cap_time_).toSec(), 0.0), 0.05) : 0.0;
++    cap_time_ = time_now;
++    cap_time_init_ = true;
++    const Eigen::Vector2d v(vel(0), vel(1));
++    Eigen::Vector2d v_out = v;
++    const double s = v.norm();
++    if (s > max_vel_cap_) {
++      v_out = v * (max_vel_cap_ / s);
++      cap_lag_ += (v - v_out) * dt;
++      // Do not command a further speed-up along the track while capped.
++      const Eigen::Vector2d u = v / s;
++      const double a_t = acc(0) * u(0) + acc(1) * u(1);
++      if (a_t > 0.0) {
++        acc(0) -= a_t * u(0);
++        acc(1) -= a_t * u(1);
++      }
++    } else if (cap_lag_.norm() > 1e-4 && dt > 0.0) {
++      // Pay the lag back along it, at most |lag|/tau and never above the cap overall.
++      const double L = cap_lag_.norm();
++      const Eigen::Vector2d l = cap_lag_ / L;
++      const double vl = v.dot(l);
++      const double s_max = -vl + std::sqrt(std::max(vl * vl - v.squaredNorm() +
++                                                    max_vel_cap_ * max_vel_cap_, 0.0));
++      const double c = std::min(std::min(std::max(s_max, 0.0), L / cap_catchup_tau_), L / dt);
++      v_out = v + c * l;
++      cap_lag_ -= c * l * dt;
++    }
++    const double L = cap_lag_.norm();
++    if (L > cap_max_lag_) {  // beyond the bound the spline position passes (smooth A behaviour)
++      cap_lag_ *= cap_max_lag_ / L;
++      ROS_WARN_THROTTLE(1.0, "[Traj server] speed-cap lag at its %.2f m bound.", cap_max_lag_);
++    }
++    pos(0) -= cap_lag_(0);
++    pos(1) -= cap_lag_(1);
++    vel(0) = v_out(0);
++    vel(1) = v_out(1);
++  } else if (max_vel_cap_ > 0.0) {
+     const double sxy = std::hypot(vel(0), vel(1));
+     if (sxy > max_vel_cap_) {
+       vel(0) *= max_vel_cap_ / sxy;
+@@ -825,6 +878,14 @@
+     nh.param("traj_server/max_vel_factor", factor, 1.1);
+     max_vel_cap_ = (max_vel > 0.0 && factor > 0.0) ? max_vel * factor : -1.0;
+   }
++  // 2026-11-17 smooth E: position-consistent speed cap (see cap_lag_).
++  nh.param("traj_server/cap_position", cap_position_, false);
++  nh.param("traj_server/cap_max_lag", cap_max_lag_, 0.3);
++  nh.param("traj_server/cap_catchup_tau", cap_catchup_tau_, 0.5);
++  cap_max_lag_ = std::max(cap_max_lag_, 0.0);
++  cap_catchup_tau_ = std::max(cap_catchup_tau_, 0.05);
++  ROS_INFO("[Traj server] smooth E: cap position %s, max lag %.2f m, catch-up tau %.2f s.",
++           cap_position_ ? "on" : "off", cap_max_lag_, cap_catchup_tau_);
+   ROS_INFO("[Traj server] smooth A: bridge %.2f s, brake %.2f m/s^2, blend %.2f s / %.2f m, "
+            "yaw rate cap %.2f rad/s, speed cap %.2f m/s.", bridge_time_, bridge_brake_acc_,
+            blend_time_, blend_max_offset_, max_yaw_rate_, max_vel_cap_);
+--- a/catkin_ws/src/fuel/fuel_planner/exploration_manager/src/fast_exploration_manager.cpp
++++ b/catkin_ws/src/fuel/fuel_planner/exploration_manager/src/fast_exploration_manager.cpp
+@@ -56,6 +56,16 @@
+   nh.param("exploration/target_fail_limit", ep_->target_fail_limit_, 5);
+   nh.param("exploration/target_fail_min_seconds", ep_->target_fail_min_seconds_, 3.0);
+   nh.param("exploration/target_reached_dist", ep_->target_reached_dist_, 0.4);
++  // 2026-11-17 smooth E: pass-through (see ExplorationParam::pass_through_).
++  nh.param("exploration/pass_through", ep_->pass_through_, false);
++  nh.param("exploration/pass_through_max_len", ep_->pass_through_max_len_, 3.0);
++  nh.param("exploration/pass_through_min_sep", ep_->pass_through_min_sep_, 0.5);
++  nh.param("exploration/pass_through_max_turn_deg", ep_->pass_through_max_turn_deg_, 100.0);
++  nh.param("exploration/pass_through_reached_dist", ep_->pass_through_reached_dist_, 0.7);
++  ROS_INFO("[FUEL] smooth E pass-through %s: max len %.2f m, min sep %.2f m, max turn %.0f deg, "
++           "reached %.2f m.", ep_->pass_through_ ? "on" : "off", ep_->pass_through_max_len_,
++           ep_->pass_through_min_sep_, ep_->pass_through_max_turn_deg_,
++           ep_->pass_through_reached_dist_);
+   nh.param("exploration/target_match_dist", ep_->target_match_dist_, 2.0);
+   nh.param("exploration/target_stale_seconds", ep_->target_stale_seconds_, 20.0);
+   nh.param("exploration/target_progress_eps", ep_->target_progress_eps_, 0.15);
+@@ -149,6 +159,7 @@
+   // Do global and local tour planning and retrieve the next viewpoint
+   Vector3d next_pos;
+   double next_yaw;
++  bool local_tour_ok = false;  // 2026-11-17 smooth E: refined_points_ is from THIS call
+   if (ed_->points_.size() > 1) {
+     // Find the global tour passing through all viewpoints
+     // Create TSP and solve by LKH
+@@ -183,6 +194,7 @@
+       refineLocalTour(pos, vel, yaw, ed_->n_points_, n_yaws, ed_->refined_points_, refined_yaws);
+       next_pos = ed_->refined_points_[0];
+       next_yaw = refined_yaws[0];
++      local_tour_ok = true;
+ 
+       // Get marker for view visualization
+       for (int i = 0; i < ed_->refined_points_.size(); ++i) {
+@@ -266,7 +278,14 @@
+   // Note the hold is self-reinforcing in the right way: as the vehicle turns toward the held
+   // target its yaw cost falls, so a committed target naturally gets cheaper to keep.
+   if (ep_->target_switch_margin_ > 0.0 && ed_->has_last_target_) {
+-    const bool reached = (ed_->last_next_pos_ - pos).norm() < ep_->target_reached_dist_;
++    // 2026-11-17 smooth E: a view the last plan passed through counts as reached a little
++    // earlier (pass_through_reached_dist_), as the leg no longer slows down onto it.
++    const double reach_r =
++        (ed_->pass_through_active_ &&
++         (ed_->pass_through_view_ - ed_->last_next_pos_).norm() < 1e-3)
++            ? std::max(ep_->target_reached_dist_, ep_->pass_through_reached_dist_)
++            : ep_->target_reached_dist_;
++    const bool reached = (ed_->last_next_pos_ - pos).norm() < reach_r;
+ 
+     // Ask the frontier finder about EVERY sampled viewpoint, not ed_->points_. points_ holds
+     // only the best-ranked viewpoint per frontier and getTopViewpointsInfo() re-picks those
+@@ -457,11 +476,69 @@
+   const double radius_far = 5.0;
+   const double radius_close = 1.5;
+   const double len = Astar::pathLength(ed_->path_next_goal_);
++  ed_->pass_through_active_ = false;  // 2026-11-17 smooth E: set again below if this plan passes
+   if (len < radius_close || (escaping && len <= radius_far)) {
+     // Next viewpoint is very close, no need to search kinodynamic path, just use waypoints-based
+     // optimization
+-    planner_manager_->planExploreTraj(ed_->path_next_goal_, vel, acc, time_lb);
+-    ed_->next_goal_ = next_pos;
++    // 2026-11-17 smooth E: pass-through. Continue the leg along A* to the next local-tour view,
++    // so the trajectory crosses next_pos at speed instead of ending at rest on it. Only from a
++    // clear start (no escape zone in use), from and to admissible cells, and for turns at the
++    // view up to pass_through_max_turn_deg_. Any failure falls back to the original leg.
++    vector<Vector3d> leg = ed_->path_next_goal_;
++    if (ep_->pass_through_ && local_tour_ok && !escaping &&
++        !planner_manager_->path_finder_->lastStartBlocked() &&
++        edt_environment_->sdf_map_->getInflateOccupancy(next_pos) != 1) {
++      const auto& rp = ed_->refined_points_;
++      size_t first = 0;
++      for (size_t i = 0; i < rp.size(); ++i)
++        if ((rp[i] - next_pos).norm() < 0.3) { first = i + 1; break; }
++      Vector3d v2;
++      bool have_v2 = false;
++      for (size_t j = first; j < rp.size(); ++j)
++        if ((rp[j] - next_pos).norm() >= ep_->pass_through_min_sep_) {
++          v2 = rp[j];
++          have_v2 = true;
++          break;
++        }
++      if (have_v2) {
++        Eigen::Vector2d a = (next_pos - pos).head<2>(), b = (v2 - next_pos).head<2>();
++        const double turn = (a.norm() < 0.05)
++            ? 0.0 : std::acos(std::max(-1.0, std::min(1.0, a.dot(b) / (a.norm() * b.norm()))));
++        if (turn * 180.0 / M_PI <= ep_->pass_through_max_turn_deg_ &&
++            edt_environment_->sdf_map_->getInflateOccupancy(v2) != 1) {
++          planner_manager_->path_finder_->reset();
++          if (planner_manager_->path_finder_->search(next_pos, v2) == Astar::REACH_END &&
++              !planner_manager_->path_finder_->lastUsedEscape() &&
++              !planner_manager_->path_finder_->lastStartBlocked()) {
++            vector<Vector3d> p2 = planner_manager_->path_finder_->getPath();
++            shortenPath(p2);
++            double total = len;
++            for (size_t i = 1; i < p2.size() && total < ep_->pass_through_max_len_ - 1e-3; ++i) {
++              const double seg = (p2[i] - leg.back()).norm();
++              if (seg < 0.05) continue;
++              if (total + seg > ep_->pass_through_max_len_) {
++                leg.push_back(leg.back() +
++                              (p2[i] - leg.back()) * ((ep_->pass_through_max_len_ - total) / seg));
++                total = ep_->pass_through_max_len_;
++              } else {
++                leg.push_back(p2[i]);
++                total += seg;
++              }
++            }
++            if (total - len > 0.3) {
++              ed_->pass_through_active_ = true;
++              ed_->pass_through_view_ = next_pos;
++              ROS_INFO_THROTTLE(1.0, "[FUEL] smooth E pass-through: view %.2f m, leg %.2f m, "
++                                "turn %.0f deg.", len, total, turn * 180.0 / M_PI);
++            } else {
++              leg = ed_->path_next_goal_;
++            }
++          }
++        }
++      }
++    }
++    planner_manager_->planExploreTraj(leg, vel, acc, time_lb);
++    ed_->next_goal_ = ed_->pass_through_active_ ? leg.back() : next_pos;
+ 
+   } else if (len > radius_far) {
+     // Next viewpoint is far away, select intermediate goal on geometric path (this also deal with
+--- a/catkin_ws/src/fuel/fuel_planner/exploration_manager/include/exploration_manager/expl_data.h
++++ b/catkin_ws/src/fuel/fuel_planner/exploration_manager/include/exploration_manager/expl_data.h
+@@ -58,6 +58,9 @@
+ 
+   Vector3d next_goal_;
+   vector<Vector3d> path_next_goal_;
++  // 2026-11-17 smooth E: the view the last plan passed through (see pass_through_).
++  bool pass_through_active_ = false;
++  Vector3d pass_through_view_ = Vector3d::Zero();
+ 
+   // Target hysteresis state. planExploreMotion() is re-entered on every replan
+   // (~0.2-1.5 s) and upstream recomputes the next viewpoint from scratch with no
+@@ -151,6 +154,17 @@
+   // t=270.9 s with coverage at 75.7% -- a crash reported as a finished mission.
+   double target_fail_min_seconds_;
+   double target_reached_dist_;
++  // 2026-11-17 smooth E: pass-through. A close (< 1.5 m) viewpoint used to be planned as a
++  // rest-to-rest leg ending ON it, and the hold only released within target_reached_dist_, so
++  // the vehicle slowed to ~0.2-0.4 m/s at every view (s1 batch: 7.0 of 8.9 FUEL speed dips/min
++  // at a view switch, 0.39 m from the old view). With pass_through_ the close leg continues
++  // along A* to the next local-tour view (capped at pass_through_max_len_), so the vehicle
++  // crosses the view at speed. See FastExplorationManager::planExploreMotion.
++  bool pass_through_;                 // exploration/pass_through (default false)
++  double pass_through_max_len_;       // [m] total planned length of a pass-through leg
++  double pass_through_min_sep_;       // [m] next view must be at least this far beyond
++  double pass_through_max_turn_deg_;  // [deg] no pass-through for sharper turns at the view
++  double pass_through_reached_dist_;  // [m] hold release radius for a passed-through view
+   double target_match_dist_;
+   // Retire a held target that has gone this long without closing any further. A legitimate
+   // traverse keeps shrinking the distance every cycle, so its timer resets continuously; only a
+--- a/catkin_ws/src/fuel/fuel_planner/exploration_manager/launch/algorithm.xml
++++ b/catkin_ws/src/fuel/fuel_planner/exploration_manager/launch/algorithm.xml
+@@ -215,6 +215,17 @@
+     <param name="manager/max_yawdot" value="$(eval 60 * 3.1415926 / 180.0)" type="double"/>;
+     <param name="exploration/target_switch_margin" value="3.0" type="double"/>
+     <param name="exploration/target_reached_dist" value="0.4" type="double"/>
++    <!-- 2026-11-17 smooth E: pass-through. A close (< 1.5 m) view leg continues along A* to the
++         next local-tour view (total <= pass_through_max_len), so the vehicle crosses the view at
++         speed instead of slowing onto it. s1 batch: 7.0 of 8.9 FUEL speed dips/min came at a
++         view switch, 0.39 m (median) from the old view. A passed-through view releases the hold
++         within pass_through_reached_dist. Undo: pass_through false.
++         See PLANNING_DOCS/patches/2026-11-17_smooth/E_notes.md. -->
++    <param name="exploration/pass_through" value="true" type="bool"/>
++    <param name="exploration/pass_through_max_len" value="3.0" type="double"/>
++    <param name="exploration/pass_through_min_sep" value="0.5" type="double"/>
++    <param name="exploration/pass_through_max_turn_deg" value="100.0" type="double"/>
++    <param name="exploration/pass_through_reached_dist" value="0.7" type="double"/>
+     <param name="exploration/target_match_dist" value="3.5" type="double"/>
+ 
+     <!-- Progress watchdog. target_fail_limit above only counts A* failures, so it cannot see a
+@@ -289,6 +300,11 @@
+          ceil(inflation/resolution) quantises 0.45 to 5 cells = 0.50 m, which severs this arena
+          down to 0.8 m2 of free space. The standoff moves viewpoints only; the map is untouched. -->
+     <param name="frontier/viewpoint_standoff" value="0.25" type="double"/>
++    <!-- 2026-11-17 smooth E: middle tier, tried before the no-standoff fallback: ~0.55 m from the
++         wall. s1 batch: viewpoints median 0.60 m from the wall, 20 % under 0.50 m, and the
++         fallback pass was in use on 93 % of the diag lines. Note the DIAG "pass" index: with
++         this tier on, pass 2 (not 1) is the old fallback. Undo: 0. -->
++    <param name="frontier/viewpoint_standoff2" value="0.15" type="double"/>
+     <param name="frontier/candidate_dphi" value="$(eval 10 * 3.1415926 / 180.0)" type="double"/>
+     <param name="frontier/candidate_rnum" value="5" type="int"/>
+     <!-- rmin was 0.4. Viewpoints are clamped to z in [1.35,1.45] (below) while frontier cells span
+@@ -413,7 +429,11 @@
+ 
+   <!-- trajectory optimization -->
+     <param name="optimization/ld_smooth" value="20.0" type="double"/>
+-    <param name="optimization/ld_dist" value="10.0" type="double"/>
++    <!-- 2026-11-17 smooth E: 10 -> 20 (with dist0 0.5 -> 0.6 below). Soft wall repulsion only:
++         A* and the inflation are unchanged, so no door closes. Offline (E_opt_harness.cpp):
++         mean wall distance +0.05 / +0.07 m in 1.6 / 2.0 m corridors, doors and 1.2 m corridors
++         unchanged (already at their geometric centre). Undo: 10.0. -->
++    <param name="optimization/ld_dist" value="20.0" type="double"/>
+     <param name="optimization/ld_feasi" value="2.0" type="double"/>
+     <param name="optimization/ld_start" value="100.0" type="double"/>
+     <param name="optimization/ld_end" value="0.5" type="double"/>
+@@ -437,7 +457,10 @@
+          0.5 keeps a genuine repulsion margin beyond the 0.42 hard inflation while being
+          achievable in the parts of this arena the vehicle can actually occupy. Paired with the
+          obstacles_inflation change above; revert both together if reverting either. -->
+-    <param name="optimization/dist0" value="0.5" type="double"/>
++    <!-- 2026-11-17 smooth E: 0.5 -> 0.6, i.e. repulsion from ~1.0 m of the wall surface, past the
++         guard's 0.85 m slow zone (the s1 batch commanded 82 % of the time inside 0.85 m; arena v3
++         median FUEL clearance 0.68 m, so the band coverage barely changes). Undo: 0.5. -->
++    <param name="optimization/dist0" value="0.6" type="double"/>
+     <param name="optimization/max_vel" value="$(arg max_vel)" type="double"/>
+     <param name="optimization/max_acc" value="$(arg max_acc)" type="double"/>
+     <param name="optimization/algorithm1" value="15" type="int"/>
+--- a/catkin_ws/src/fuel/fuel_planner/active_perception/include/active_perception/frontier_finder.h
++++ b/catkin_ws/src/fuel/fuel_planner/active_perception/include/active_perception/frontier_finder.h
+@@ -180,6 +180,9 @@
+   // ESDF clearance a viewpoint must keep beyond the inflation band; 0 disables. See the
+   // comment on sampleViewpoints for why this is a two-pass preference, not a hard filter.
+   double viewpoint_standoff_;
++  // 2026-11-17 smooth E: a second, smaller standoff tried before the no-standoff fallback.
++  // 0 disables it (two passes, as before E).
++  double viewpoint_standoff2_;
+   // Information-gain weighting of the ATSP cost matrix. 0 disables and reproduces the
+   // travel-cost-only matrix exactly. See getFullCostMatrix.
+   double gain_weight_;
+--- a/catkin_ws/src/fuel/fuel_planner/active_perception/src/frontier_finder.cpp
++++ b/catkin_ws/src/fuel/fuel_planner/active_perception/src/frontier_finder.cpp
+@@ -34,6 +34,8 @@
+   // Metres of ESDF clearance a viewpoint must have BEYOND the inflation band. 0 disables the
+   // first pass entirely and restores the previous behaviour exactly.
+   nh.param("frontier/viewpoint_standoff", viewpoint_standoff_, 0.0);
++  // 2026-11-17 smooth E: middle tier between viewpoint_standoff and 0 (see sampleViewpoints).
++  nh.param("frontier/viewpoint_standoff2", viewpoint_standoff2_, 0.0);
+   // Information gain in the ATSP cost. 0 = travel cost only, i.e. exactly the old matrix.
+   nh.param("exploration/gain_weight", gain_weight_, 0.0);
+   nh.param("exploration/gain_ref_cells", gain_ref_cells_, 200.0);
+@@ -830,8 +832,17 @@
+ void FrontierFinder::sampleViewpoints(Frontier& frontier) {
+   int n_total = 0, n_out_map = 0, n_coll = 0, n_clearance = 0, n_low_vis = 0, n_acc = 0;
+   int n_standoff = 0, pass_used = 0;
+-  for (int pass = 0; pass < 2; ++pass) {
+-    const double standoff = (pass == 0) ? viewpoint_standoff_ : 0.0;
++  // 2026-11-17 smooth E: three tiers. s1 batch: 93 % of the (throttled) diag lines show the
++  // no-standoff pass in use (0.65 m from the wall is out of reach in corridors under ~1.3 m), and
++  // the chosen viewpoints sat a median 0.60 m from the wall (20 % under 0.50 m), so every leg
++  // started and ended there. The middle tier (viewpoint_standoff2_, e.g. 0.15 = ~0.55 m from
++  // the wall) is tried before giving up on standoff. Still a preference: the last pass is the
++  // old behaviour, so no frontier can be lost. Old: pass 0 = viewpoint_standoff_, pass 1 = 0.
++  const bool tier2 = viewpoint_standoff2_ > 0.0 && viewpoint_standoff2_ < viewpoint_standoff_;
++  const int n_pass = tier2 ? 3 : 2;
++  for (int pass = 0; pass < n_pass; ++pass) {
++    const double standoff = (pass == 0) ? viewpoint_standoff_
++                                        : ((tier2 && pass == 1) ? viewpoint_standoff2_ : 0.0);
+     pass_used = pass;
+     n_total = n_out_map = n_coll = n_clearance = n_low_vis = n_acc = n_standoff = 0;
+   // Evaluate sample viewpoints on circles, find ones that cover most cells
+@@ -896,7 +907,7 @@
+       }
+     }
+     // Pass 0 found somewhere to stand that is not against a wall: done. Otherwise fall through
+-    // to pass 1, which is byte-for-byte the old behaviour.
++    // to the next pass; the last one (standoff 0) is byte-for-byte the old behaviour.
+     if (!frontier.viewpoints_.empty() || viewpoint_standoff_ <= 0.0) break;
+   }
+ 
+--- a/catkin_ws/src/nidar_bringup/launch/nidar_fuel_upstream.launch
++++ b/catkin_ws/src/nidar_bringup/launch/nidar_fuel_upstream.launch
+@@ -88,6 +88,12 @@
+     <param name="traj_server/init_y" value="$(arg init_y)" type="double"/>
+     <param name="traj_server/init_z" value="$(arg init_z)" type="double"/>
+     <param name="traj_server/z_cruise" value="1.24" type="double"/>
++    <!-- 2026-11-17 smooth E: cap the sent XY position together with the velocity (0.66 m/s cap),
++         so PX4's position term no longer pushes back up to the spline speed. Undo: false.
++         See PLANNING_DOCS/patches/2026-11-17_smooth/E_notes.md. -->
++    <param name="traj_server/cap_position" value="true" type="bool"/>
++    <param name="traj_server/cap_max_lag" value="0.3" type="double"/>
++    <param name="traj_server/cap_catchup_tau" value="0.5" type="double"/>
+   </node>
+ 
+   <!-- Upstream Waypoint Generator: REMOVED on 2026-09-05, deliberately.

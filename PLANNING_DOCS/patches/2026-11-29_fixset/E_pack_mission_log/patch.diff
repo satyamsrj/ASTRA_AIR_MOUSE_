@@ -1,0 +1,232 @@
+--- a/tools/flightlog/README.md
++++ b/tools/flightlog/README.md
+@@ -48,6 +48,8 @@
+ raw/               fuel.log.gz + the .ulg, so nothing is unrecoverable; survivor_detector.jsonl.gz
+                    (per-tick survivor detector log, format in schema.py DETECTION_LOG) when the
+                    detector ran during this run (pack.py --det-log, default /tmp/survivor_detector.jsonl)
++                   mission.log.gz = the mission launch stdout with all "[BT] ..." notes (DWELL, CAMERA SWEEP,
++                   stuck escapes, return reasons; pack.py --mission-log, default /tmp/mission.log, schema.MISSION_LOG)
+ ```
+ 
+ Typical size is a few MB plus the archived `.ulg`. The map is stored as a dense voxel grid
+--- a/tools/flightlog/pack.py
++++ b/tools/flightlog/pack.py
+@@ -2,7 +2,7 @@
+ """Consolidate one run into a single self-contained, self-describing bundle.
+ 
+     python3 tools/flightlog/pack.py [--run logs/runs/<id>] [--ulog x.ulg] [--fuel-log /tmp/fuel.log]
+-                                    [--lio-log /tmp/fast_lio.log]
++                                    [--lio-log /tmp/fast_lio.log] [--mission-log /tmp/mission.log]
+ 
+ Merges the three sources that together describe a flight, none of which is sufficient alone:
+ 
+@@ -23,7 +23,9 @@
+     events.jsonl      recorder events merged with planner events (FSM, plan failures)
+     raw/              the original fuel.log and fast_lio.log (gzipped) and .ulg, so nothing is
+                       unrecoverable; raw/survivor_detector.jsonl.gz, the survivor detector's
+-                      per-tick log (schema.DETECTION_LOG), when it was written during this run
++                      per-tick log (schema.DETECTION_LOG), when it was written during this run;
++                      raw/mission.log.gz, the mission launch stdout with every "[BT] ..." note
++                      (schema.MISSION_LOG), when it was written during this run
+     summary.json      headline numbers, computed by load.py
+ """
+ import argparse, glob, gzip, json, os, re, shutil, sys
+@@ -260,6 +262,36 @@
+     return n
+ 
+ 
++def summarise_mission_log(path):
++    """Counts from the mission launch's stdout (plain or .gz): lines, "[BT]" notes, "[EDM]" phase
++    transitions, WARN / ERROR lines, and the BT notes that explain an early end of exploration or a
++    return (DWELL, CAMERA SWEEP, STUCK, escape, revive). Never raises on binary junk."""
++    op = gzip.open if path.endswith('.gz') else open
++    n = {'lines': 0, 'bt': 0, 'edm': 0, 'warn': 0, 'error': 0, 'key': {}}
++    keys = ('DWELL', 'CAMERA SWEEP', 'STUCK', 'ESCAPE', 'revive', 'return')
++    with op(path, 'rt', errors='replace') as f:
++        for line in f:
++            line = strip_ansi(line)
++            n['lines'] += 1
++            if '[BT]' in line:
++                n['bt'] += 1
++                for k in keys:
++                    if k in line:
++                        n['key'][k] = n['key'].get(k, 0) + 1
++            if '[EDM] State Transition' in line:
++                n['edm'] += 1
++            if line.startswith('[WARN]'):
++                n['warn'] += 1
++            elif line.startswith('[ERROR]') or line.startswith('[FATAL]'):
++                n['error'] += 1
++    return n
++
++
++def format_mission_summary(n):
++    return '%d lines, %d [BT] notes, %d phase transitions, %d warn, %d error, key notes %s' % (
++        n['lines'], n['bt'], n['edm'], n['warn'], n['error'], n['key'])
++
++
+ def format_det_summary(n):
+     return ('%d ticks (%d dup frames, %d unhealthy), %d boxes, %d usable, %d tracked, rejects %s, '
+             'frame age median %s s, latency median %s ms' % (
+@@ -278,6 +310,8 @@
+                     help='FAST-LIO stdout (test_takeoff.sh redirects it here)')
+     ap.add_argument('--det-log', default=schema.DETECTION_LOG,
+                     help='survivor detector per-tick JSONL (survivor_detector.py ~detection_log)')
++    ap.add_argument('--mission-log', default=schema.MISSION_LOG,
++                    help='mission launch stdout with the BT notes (test_takeoff.sh redirects it here)')
+     ap.add_argument('--no-raw', action='store_true', help='skip archiving the raw sources')
+     a = ap.parse_args()
+ 
+@@ -291,6 +325,8 @@
+     print('lio log  :', a.lio_log if os.path.exists(a.lio_log) else '(none)')
+     det_ok, det_why = det_log_belongs(a.det_log, run)
+     print('det log  :', a.det_log if det_ok else '(%s)' % det_why)
++    mis_ok, mis_why = det_log_belongs(a.mission_log, run)      # same rule: written since the run began
++    print('mission  :', a.mission_log if mis_ok else '(%s)' % mis_why)
+ 
+     events = []
+     ev_path = os.path.join(run, 'events.jsonl')
+@@ -350,6 +386,14 @@
+                     gzip.open(os.path.join(rawdir, 'survivor_detector.jsonl.gz'), 'wb') as fo:
+                 shutil.copyfileobj(fi, fo)
+             print('  detections: %s' % format_det_summary(summarise_det_log(a.det_log)))
++        if mis_ok:
++            # The BT notes (DWELL, CAMERA SWEEP, stuck escapes, return reasons) exist nowhere else:
++            # mission_bt_node logs them with rospy.loginfo into this launch stdout, which
++            # test_takeoff.sh truncates at every launch.
++            with open(a.mission_log, 'rb') as fi, \
++                    gzip.open(os.path.join(rawdir, 'mission.log.gz'), 'wb') as fo:
++                shutil.copyfileobj(fi, fo)
++            print('  mission  : %s' % format_mission_summary(summarise_mission_log(a.mission_log)))
+         dst = os.path.join(rawdir, os.path.basename(ulog)) if ulog else None
+         # Re-packing an old bundle from its own raw/*.ulg must not try to copy it onto itself.
+         if ulog and os.path.exists(ulog) and not (os.path.exists(dst) and os.path.samefile(ulog, dst)):
+--- a/tools/flightlog/schema.py
++++ b/tools/flightlog/schema.py
+@@ -113,6 +113,13 @@
+ #                    ENU, m, at target_height_m), "track" (tracker id the box went to)}]}
+ #   {"kind": "truncated", ...}   size cap reached, nothing after it
+ DETECTION_LOG = '/tmp/survivor_detector.jsonl'
++
++# The mission layer's stdout: test_takeoff.sh runs `roslaunch nidar_bringup mission_only.launch ... >
++# /tmp/mission.log`, so every "[BT] ..." note of nidar_mission_bt (rospy.loginfo in mission_bt_node.py,
++# which has no log file of its own), the "[EDM] State Transition" lines and the camera-coverage /
++# mission-manager nodes land here. It is TRUNCATED at every launch, so pack.py archives it as
++# raw/mission.log.gz (29 Nov, fix E).
++MISSION_LOG = '/tmp/mission.log'
+ DETECTION_REJECTS = ('border', 'small', 'no_cinfo', 'tf', 'ray', 'range', 'arena')
+ 
+ SCHEMA_VERSION = 1
+--- /dev/null
++++ b/tools/flightlog/test_pack_missionlog.py
+@@ -0,0 +1,110 @@
++#!/usr/bin/env python3
++"""pack.py mission-log (BT notes) archiving, 29 Nov fix E. No ROS needed.
++
++    cd tools/flightlog && python3 -m unittest test_pack_missionlog
++"""
++import gzip
++import os
++import shutil
++import sys
++import tempfile
++import time
++import unittest
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++import pack  # noqa: E402
++import schema  # noqa: E402
++
++LINES = [
++    '... logging to /home/x/.ros/log/roslaunch.log\n',
++    '\x1b[0m[INFO] [1795909162.805846, 27.408000]: [BT] mission_bt up in ACTIVE mode\x1b[0m\n',
++    '[INFO] [1795909170.1, 35.0]: [EDM] State Transition: TAKEOFF ---> EXPLORATION (BT ArmAndClimb)\n',
++    '[WARN] [1795909900.0, 876.5]: [BT] DWELL 2: 64 s within 1.2 m of (3.00, 4.00), the second time\n',
++    '[INFO] [1795909910.0, 880.0]: [BT] CAMERA SWEEP start: framed 40 %\n',
++    '[ERROR] [1795909911.0, 881.0]: something failed\n',
++    'binary junk \xff\xfe not utf8 ok\n',
++]
++
++
++class MissionLog(unittest.TestCase):
++    def setUp(self):
++        self.d = tempfile.mkdtemp()
++        self.run = os.path.join(self.d, time.strftime('%Y%m%d_%H%M%S', time.localtime(time.time() - 60)))
++        os.makedirs(self.run)
++        self.log = os.path.join(self.d, 'mission.log')
++        with open(self.log, 'wb') as f:
++            for ln in LINES:
++                f.write(ln.encode('utf-8', 'surrogateescape') if '\xff' not in ln else ln.encode('latin-1'))
++
++    def tearDown(self):
++        shutil.rmtree(self.d)
++
++    def test_schema_default_is_test_takeoff_path(self):
++        self.assertEqual(schema.MISSION_LOG, '/tmp/mission.log')
++
++    def test_summary(self):
++        n = pack.summarise_mission_log(self.log)
++        self.assertEqual(n['lines'], len(LINES))
++        self.assertEqual(n['bt'], 3)
++        self.assertEqual(n['edm'], 1)
++        self.assertEqual((n['warn'], n['error']), (1, 1))
++        self.assertEqual(n['key'].get('DWELL'), 1)
++        self.assertEqual(n['key'].get('CAMERA SWEEP'), 1)
++        self.assertIn('3 [BT] notes', pack.format_mission_summary(n))
++
++    def test_summary_gz(self):
++        gz = self.log + '.gz'
++        with open(self.log, 'rb') as fi, gzip.open(gz, 'wb') as fo:
++            fo.write(fi.read())
++        self.assertEqual(pack.summarise_mission_log(gz)['bt'], 3)
++
++    def test_belongs_to_run(self):
++        self.assertEqual(pack.det_log_belongs(self.log, self.run), (True, ''))
++        old = time.time() - 3600
++        os.utime(self.log, (old, old))
++        ok, why = pack.det_log_belongs(self.log, self.run)
++        self.assertFalse(ok)
++        self.assertIn('stale', why)
++        self.assertEqual(pack.det_log_belongs(os.path.join(self.d, 'missing'), self.run), (False, 'none'))
++
++    def test_main_copies_it_into_raw(self):
++        argv = sys.argv
++        sys.argv = ['pack.py', '--run', self.run, '--mission-log', self.log, '--fuel-log',
++                    os.path.join(self.d, 'nofuel'), '--lio-log', os.path.join(self.d, 'nolio'),
++                    '--det-log', os.path.join(self.d, 'nodet')]
++        try:
++            home = os.environ.get('HOME')
++            os.environ['HOME'] = self.d                 # no ~/.ros/log ulog is picked up
++            try:
++                rc = pack.main()
++            finally:
++                os.environ['HOME'] = home if home is not None else ''
++        finally:
++            sys.argv = argv
++        self.assertEqual(rc, 0)
++        gz = os.path.join(self.run, 'raw', 'mission.log.gz')
++        self.assertTrue(os.path.exists(gz))
++        with gzip.open(gz, 'rb') as f:
++            self.assertEqual(f.read(), open(self.log, 'rb').read())
++
++    def test_main_skips_a_stale_log_and_no_raw(self):
++        old = time.time() - 3600
++        os.utime(self.log, (old, old))
++        argv = sys.argv
++        sys.argv = ['pack.py', '--run', self.run, '--mission-log', self.log, '--fuel-log',
++                    os.path.join(self.d, 'nofuel'), '--lio-log', os.path.join(self.d, 'nolio'),
++                    '--det-log', os.path.join(self.d, 'nodet')]
++        try:
++            home = os.environ.get('HOME')
++            os.environ['HOME'] = self.d
++            try:
++                pack.main()
++            finally:
++                os.environ['HOME'] = home if home is not None else ''
++        finally:
++            sys.argv = argv
++        self.assertFalse(os.path.exists(os.path.join(self.run, 'raw', 'mission.log.gz')))
++
++
++if __name__ == '__main__':
++    unittest.main()

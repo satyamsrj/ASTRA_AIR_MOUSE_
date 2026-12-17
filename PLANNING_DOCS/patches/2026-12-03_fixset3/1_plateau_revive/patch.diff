@@ -1,0 +1,947 @@
+--- a/catkin_ws/src/nidar_config/config/mission_config.yaml
++++ b/catkin_ws/src/nidar_config/config/mission_config.yaml
+@@ -750,7 +750,17 @@
+     # the floor to 85 does not re-open that hazard -- it just permits the plateau detector
+     # to fire earlier on runs where LiDAR degeneracy or planner deadlock has pinned
+     # coverage below 95%.
+-    min_coverage_pct: 85.0
++    # RAISED 85 -> 90 on 2026-12-03 (coverage90 plan, Phase 2 rule R2+R1; evidence
++    # nidar_analysis/coverage90_rca/phase2_table.csv, batches 10-12 = 15 runs): batch 12 run 4
++    # (20261129_105941) ended on the plateau at 88.2 % with 7 retired clusters and 786 s of budget
++    # left, finished at 89.2 %; 5 of 15 runs plateaued under 92 %, 2 under 90 %. The floor is no
++    # longer a detection threshold: the plateau is still DETECTED from mission_bt.plateau_detect_pct
++    # (85, the old floor), and what happens under this floor is decided by the plateau_revive_* /
++    # plateau_fallback_s / plateau_extend_* keys in mission_bt (revive once, fall back to the old
++    # return after 90 s, extension <= 240 s, none after 1200 s of mission time). The 1500 s
++    # clock-reserve return and the 1800 s cap are unchanged, so this cannot reopen the 11 Sep
++    # blind landing. NOTE: mission_manager.py (the legacy EDM) reads this same key.
++    min_coverage_pct: 90.0
+     # Observe-only. The trigger is evaluated and logged every cycle but does not act until this
+     # is true. Arm it only after >= 3 runs confirm 'would_trigger' first goes true above 98 %
+     # coverage and 50-150 s before the run actually ended.
+@@ -1490,6 +1500,22 @@
+     dwell_revive_margin_s: 120.0
+     dwell_revive_info_s: 10.0
+     dwell_revive_lookback_s: 0.0      # <= 0: revive every retired cluster
++    # 3 Dec (coverage90 R2+R1, evidence as exploration_completion.min_coverage_pct above): a coverage
++    # plateau under exploration_completion.min_coverage_pct (90) revives FUEL's retired clusters
++    # (/mission/revive_retired, same lookback/freshness keys as the dwell revive) instead of
++    # returning, resets the plateau window and keeps exploring. At most plateau_revive_max times
++    # (0 = the old behaviour: the plateau returns from plateau_detect_pct up). Return anyway when the
++    # plateau is still there plateau_fallback_s after the last revive, when FUEL has no retired
++    # clusters, or when the extension reaches plateau_extend_cap_s; start no extension at or after
++    # plateau_extend_no_start_s of mission time. Needs exploration_completion.force_enabled.
++    # no_start + cap must stay <= clock_limit_s - clock_return_margin_s (validated): the clock
++    # reserve return still wins. dwell_revive_coverage_pct stays 85 on purpose: it is tied to
++    # complete_min_coverage_pct (FUEL "completed" re-arm floor, validated), not to the plateau floor.
++    plateau_detect_pct: 85.0
++    plateau_revive_max: 1
++    plateau_fallback_s: 90.0
++    plateau_extend_cap_s: 240.0
++    plateau_extend_no_start_s: 1200.0
+     # Final approach and landing. land_mode offboard: align over the recorded pad on FAST-LIO's
+     # distance, then descend in OFFBOARD onto it (xy = pad + low-passed EKF-minus-LIO, frozen
+     # under land_xy_freeze_m of range; AUTO.LAND if FAST-LIO goes stale). auto: the old EKF
+--- a/catkin_ws/src/nidar_config/scripts/apply_mission_config.py
++++ b/catkin_ws/src/nidar_config/scripts/apply_mission_config.py
+@@ -380,6 +380,32 @@
+                           float(mb['dwell_revive_coverage_pct']),
+                           float(mb.get('complete_min_coverage_pct', 85.0))))
+ 
++    # Plateau revive (3 Dec coverage90 R2+R1): bounded, and the extension must end before the
++    # return reserve so the clock-reserve return (the 25 min cap) still wins.
++    ec = cfg.get('exploration_completion') or {}
++    floor = float(ec.get('min_coverage_pct', 85.0))
++    detect = float(mb.get('plateau_detect_pct', 85.0))
++    if not 0.0 < detect <= floor:
++        errors.append('mission_bt.plateau_detect_pct %.1f must be in (0, exploration_completion.'
++                      'min_coverage_pct %.1f]' % (detect, floor))
++    if not 0 <= int(mb.get('plateau_revive_max', 1)) <= 3:
++        errors.append('mission_bt.plateau_revive_max %s must be 0..3' % mb.get('plateau_revive_max'))
++    fb = float(mb.get('plateau_fallback_s', 90.0))
++    cap = float(mb.get('plateau_extend_cap_s', 240.0))
++    nostart = float(mb.get('plateau_extend_no_start_s', 1200.0))
++    if fb < float(ec.get('plateau_window_s', 30.0)):
++        errors.append('mission_bt.plateau_fallback_s %.0f under the plateau window %.0f s: the '
++                      'fallback could never be seen' % (fb, float(ec.get('plateau_window_s', 30.0))))
++    if cap < fb or cap > 600.0:
++        errors.append('mission_bt.plateau_extend_cap_s %.0f must be plateau_fallback_s %.0f .. 600'
++                      % (cap, fb))
++    if nostart <= 0.0 or nostart + cap > float(ms_cfg.get('clock_limit_s', 1800.0)) - \
++            float(ms_cfg.get('clock_return_margin_s', 300.0)):
++        errors.append('mission_bt.plateau_extend_no_start_s %.0f + plateau_extend_cap_s %.0f '
++                      'reaches the return reserve (%.0f s): the clock reserve must stay the hard '
++                      'limit' % (nostart, cap, float(ms_cfg.get('clock_limit_s', 1800.0)) -
++                                 float(ms_cfg.get('clock_return_margin_s', 300.0))))
++
+     # Vehicle profile (own frame, own prop geometry): exact lowest-ray / prop-disc test, and the
+     # rangefinder must read on the pad (the iris lost its height pin when it could not).
+     if cfg['vehicle']['model'] in VEHICLE_PROFILES:
+--- /dev/null
++++ b/catkin_ws/src/nidar_config/test/test_plateau_revive_validation.py
+@@ -0,0 +1,61 @@
++#!/usr/bin/env python3
++"""3 Dec coverage90 R2+R1: apply_mission_config.validate bounds the plateau revive."""
++import copy
++import os
++import sys
++import unittest
++
++import yaml
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++sys.path.insert(0, os.path.join(HERE, '..', 'scripts'))
++import apply_mission_config as amc  # noqa: E402
++
++CFG = yaml.safe_load(open(os.path.join(HERE, '..', 'config', 'mission_config.yaml')))['nidar']
++
++
++def errs(cfg):
++    return [e for e in amc.validate(cfg)[0] if 'plateau' in e]
++
++
++def with_bt(**kw):
++    c = copy.deepcopy(CFG)
++    c['mission_bt'].update(kw)
++    return c
++
++
++class PlateauReviveValidation(unittest.TestCase):
++    def test_shipped_clean_and_values(self):
++        self.assertEqual(errs(CFG), [])
++        self.assertEqual(CFG['exploration_completion']['min_coverage_pct'], 90.0)
++        bt = CFG['mission_bt']
++        self.assertEqual((bt['plateau_detect_pct'], bt['plateau_revive_max'], bt['plateau_fallback_s'],
++                          bt['plateau_extend_cap_s'], bt['plateau_extend_no_start_s']),
++                         (85.0, 1, 90.0, 240.0, 1200.0))
++        self.assertEqual((CFG['mission']['clock_limit_s'], CFG['mission']['clock_return_margin_s']),
++                         (1800.0, 300.0))
++
++    def test_detect_above_floor_rejected(self):
++        self.assertTrue(errs(with_bt(plateau_detect_pct=95.0)))
++
++    def test_revive_max_unbounded_rejected(self):
++        self.assertTrue(errs(with_bt(plateau_revive_max=9)))
++
++    def test_fallback_under_window_rejected(self):
++        self.assertTrue(errs(with_bt(plateau_fallback_s=10.0)))
++
++    def test_cap_bounds_rejected(self):
++        self.assertTrue(errs(with_bt(plateau_extend_cap_s=60.0)))
++        self.assertTrue(errs(with_bt(plateau_extend_cap_s=900.0)))
++
++    def test_extension_reaching_the_return_reserve_rejected(self):
++        self.assertTrue(errs(with_bt(plateau_extend_no_start_s=1300.0)))
++        self.assertTrue(errs(with_bt(plateau_extend_no_start_s=0.0)))
++
++    def test_dwell_gate_still_tied_to_the_completion_floor(self):
++        c = with_bt(dwell_revive_coverage_pct=90.0)
++        self.assertTrue([e for e in amc.validate(c)[0] if 'dwell_revive_coverage_pct' in e])
++
++
++if __name__ == '__main__':
++    unittest.main()
+--- a/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/behaviours.py
++++ b/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/behaviours.py
+@@ -105,8 +105,14 @@
+         self.pad_guide = PadGuide(self)
+         self.events = []                # (t, kind, text) drift / dwell trips, for tests and the status
+         self.crumbs = logic.Breadcrumbs(params.crumb_spacing, params.crumb_loop_radius)
++        # 3 Dec: the monitor detects a plateau from plateau_detect_pct up; plateau_gate() below
++        # decides what a plateau under the (higher) min_coverage_pct floor means.
+         self.plateau = logic.PlateauMonitor(params.plateau_window_s, params.plateau_growth_m2,
+-                                            params.min_coverage_pct)
++                                            min(params.plateau_detect_pct, params.min_coverage_pct))
++        self.plateau_revives = 0        # 3 Dec: plateaus under the floor answered with a revive
++        self.plateau_first_revive_t = None    # c.now of the first one (the extension starts here)
++        self.plateau_last_revive_t = None
++        self.plateau_cap_noted = False
+         self._last_cov_t = None
+         self.door_crossed_t = None
+         self.exploring = False
+@@ -192,6 +198,75 @@
+                 return 'FUEL lost with %.0f s of mission clock left' % left
+         return None
+ 
++    def plateau_gate(self, fired):
++        """3 Dec (coverage90 R2+R1): does the plateau arm the return? `fired` = the monitor's raw
++        answer for this tick. At or above min_coverage_pct, or with the rule off (not
++        plateau_force, plateau_revive_max 0), a plateau ends the exploration as before. Under
++        it, the FIRST plateau revives FUEL's retired clusters and restarts the window (at most
++        plateau_revive_max times, only while mission_s < plateau_extend_no_start_s and the
++        extension is under plateau_extend_cap_s); a plateau still there plateau_fallback_s after
++        the last revive, an exhausted extension, or no retired clusters end it as before. The
++        clock-reserve return in ReturnRequired is evaluated first and is not touched."""
++        c, p = self.c, self.p
++        if self.plateau_first_revive_t is not None:
++            ext = c.now - self.plateau_first_revive_t
++            if ext >= p.plateau_extend_cap_s:
++                if not self.plateau_cap_noted:
++                    self.plateau_cap_noted = True
++                    self.note('PLATEAU extension cap reached (%.0f s of %.0f s): ending the '
++                              'exploration' % (ext, p.plateau_extend_cap_s))
++                return True
++        if not fired:
++            return False
++        pct = c.coverage_pct()
++        if not p.plateau_force or p.plateau_revive_max <= 0 or pct is None or \
++                pct >= p.min_coverage_pct:
++            return True
++        last = self.plateau_last_revive_t
++        if last is not None and c.now - last >= p.plateau_fallback_s:
++            self.note('PLATEAU persists %.0f s after the revive at %.1f %%: ending the exploration'
++                      % (c.now - last, pct))
++            return True
++        why = self._plateau_revive_block()
++        if why is not None:
++            if last is None:
++                self.note('PLATEAU at %.1f %% < %.0f %%, revive not used: %s' % (
++                    pct, p.min_coverage_pct, why))
++                return True
++            return False        # still inside the fallback window of an earlier revive: keep going
++        self.plateau_revives += 1
++        if self.plateau_first_revive_t is None:
++            self.plateau_first_revive_t = c.now
++        self.plateau_last_revive_t = c.now
++        n = c.retired_count
++        self.out.revive_retired(p.dwell_revive_lookback_s)
++        self.plateau.reset()
++        self.events.append((c.now, 'plateau', 'PLATEAU at %.1f %% < %.0f %% with %d retired '
++                            'cluster(s): reviving them %d/%d instead of ending the exploration' % (
++                                pct, p.min_coverage_pct, n, self.plateau_revives,
++                                p.plateau_revive_max)))
++        self.note(self.events[-1][2])
++        return False
++
++    def _plateau_revive_block(self):
++        """Why a plateau under the floor may NOT revive (None = it may). Unknown = no revive."""
++        c, p = self.c, self.p
++        if self.plateau_revives >= p.plateau_revive_max:
++            return '%d/%d revives used' % (self.plateau_revives, p.plateau_revive_max)
++        n, age = c.retired_count, c.retired_count_age()
++        if n is None or age is None or age > p.dwell_revive_info_s:
++            return 'no fresh retired-cluster count from FUEL'
++        if n <= 0:
++            return 'FUEL has no retired clusters'
++        ms = c.mission_s()
++        if ms is None or ms >= p.plateau_extend_no_start_s:
++            return 'mission clock %s s >= %.0f s (no extension starts)' % (
++                'unknown' if ms is None else '%.0f' % ms, p.plateau_extend_no_start_s)
++        if self.plateau_first_revive_t is not None and \
++                c.now - self.plateau_first_revive_t >= p.plateau_extend_cap_s:
++            return 'extension cap used'
++        return None
++
+     def update_plateau(self):
+         """Feed new coverage samples only (EDM coverage_cb runs per message)."""
+         if self.c.coverage_t is not None and self.c.coverage_t != self._last_cov_t:
+@@ -2598,5 +2673,6 @@
+         if ctx.unstick.check():
+             return Status.RUNNING       # retreating along the crumbs: do not lay new ones
+         ctx.record_crumb()
+-        ctx.plateau_would = ctx.update_plateau() or getattr(ctx, 'plateau_would', False)
++        ctx.plateau_would = ctx.plateau_gate(ctx.update_plateau()) or \
++            getattr(ctx, 'plateau_would', False)
+         return Status.RUNNING
+--- a/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/params.py
++++ b/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/params.py
+@@ -247,6 +247,16 @@
+     dwell_revive_margin_s: float = 120.0
+     dwell_revive_info_s: float = 10.0
+     dwell_revive_lookback_s: float = 0.0
++    # 3 Dec (coverage90 R2+R1): the plateau test detects at plateau_detect_pct (the old 85 floor)
++    # but a plateau under min_coverage_pct (now 90) first revives FUEL's retired clusters (once,
++    # plateau_revive_max) instead of returning; a plateau still there plateau_fallback_s after the
++    # last revive returns as before. Total extension <= plateau_extend_cap_s, none started at or
++    # after plateau_extend_no_start_s of mission time. The clock reserve / mission cap are untouched.
++    plateau_detect_pct: float = 85.0
++    plateau_revive_max: int = 1
++    plateau_fallback_s: float = 90.0
++    plateau_extend_cap_s: float = 240.0
++    plateau_extend_no_start_s: float = 1200.0
+     # Match-starvation trigger (2026-10-22 trial run 10): FAST-LIO's matched fraction
+     # (/Fast_LIO/match_frac) under starve_frac for starve_hold_s also starts the re-localisation,
+     # ~30 s before the slip check tripped there. 0.10 / 2 s fired 6 times in 13 recorded runs, 4 of
+@@ -519,9 +529,11 @@
+               'align_near_m', 'align_corr_tau_near_s', 'align_target_rate_mps', 'align_trim_gain',
+               'align_trim_max_m', 'return_extend_s', 'return_extend_min_m', 'return_extend_progress_m', 'land_allow_s',
+               'dwell_revive_coverage_pct', 'dwell_revive_margin_s', 'dwell_revive_info_s',
+-              'dwell_revive_lookback_s'):
++              'dwell_revive_lookback_s', 'plateau_detect_pct', 'plateau_fallback_s',
++              'plateau_extend_cap_s', 'plateau_extend_no_start_s'):
+         setattr(p, k, float(bt.get(k, getattr(p, k))))
+     p.dwell_revive_max = max(0, int(bt.get('dwell_revive_max', p.dwell_revive_max)))
++    p.plateau_revive_max = max(0, int(bt.get('plateau_revive_max', p.plateau_revive_max)))
+     p.drift_hard_trips = int(bt.get('drift_hard_trips', p.drift_hard_trips))
+     p.dwell_check = bool(bt.get('dwell_check', p.dwell_check))
+     p.land_mode = str(bt.get('land_mode', p.land_mode)).strip().lower()
+--- /dev/null
++++ b/catkin_ws/src/nidar_mission_bt/test/data/run4_20261129_105941_coverage.csv
+@@ -0,0 +1,398 @@
++# batch 12 run 4 (20261129_105941) /sdf_map/coverage: t [s, log time; armed at 35.364], free_m2 (data[3]), pct (data[7]).
++# From nidar_analysis/coverage90_rca/runs/20261129_105941/streams.npz. FUEL reported 7 retired clusters at the plateau (planner diag).
++t,free_m2,pct
++36.856,0.0000,0.000000
++38.852,0.0000,0.000000
++40.876,2.3728,1.172906
++42.896,3.8055,1.881236
++44.856,4.1610,2.057184
++46.856,4.6375,2.293031
++48.876,5.0468,2.495645
++50.860,5.4665,2.703461
++52.876,6.0233,2.979189
++54.864,6.1118,3.022888
++56.888,6.2068,3.069970
++58.896,6.2318,3.082522
++60.896,6.2345,3.084092
++62.896,6.2473,3.090403
++64.896,6.2895,3.111384
++66.896,6.3105,3.121858
++68.876,6.3180,3.125560
++70.872,6.3155,3.124440
++72.888,6.3293,3.131203
++74.900,6.3603,3.146540
++76.896,6.4115,3.172055
++78.888,6.4288,3.180758
++80.904,6.4393,3.185831
++82.900,6.4560,3.194265
++84.880,6.4595,3.196423
++86.872,6.9650,3.447337
++88.684,7.9453,3.933876
++90.688,14.3533,7.112752
++92.704,16.3328,8.097947
++94.684,16.2790,8.074701
++96.684,16.6770,8.273286
++98.680,16.6915,8.284157
++100.684,16.6338,8.259256
++102.684,17.1065,8.501751
++104.680,19.1058,9.501437
++106.684,19.1520,9.523573
++108.684,19.1815,9.537128
++110.684,19.4403,9.668147
++112.680,21.5958,10.744462
++114.680,23.5818,11.727809
++116.684,23.5880,11.731267
++118.680,23.5983,11.736117
++120.676,23.6708,11.771163
++122.684,23.7398,11.810292
++124.680,24.3230,12.106582
++126.684,29.0160,14.448346
++128.680,30.2463,15.067244
++130.688,30.5930,15.241611
++132.684,31.0330,15.463634
++134.692,31.2458,15.573352
++136.680,31.4730,15.691133
++138.708,35.0068,17.473931
++140.716,38.4868,19.229530
++142.716,44.4503,22.234825
++144.680,47.4430,23.766061
++146.676,48.4923,24.305796
++148.680,48.7635,24.445798
++150.692,48.7995,24.462803
++152.716,48.9173,24.513965
++154.692,48.9950,24.547823
++156.688,49.0378,24.573213
++158.684,50.6970,25.417254
++160.696,54.3748,27.296150
++162.680,54.5830,27.417759
++164.680,54.7825,27.531489
++166.676,55.1150,27.715443
++168.680,57.9183,29.136640
++170.680,58.0950,29.227542
++172.676,58.4510,29.416894
++174.688,60.6653,30.535226
++176.676,63.5695,32.008127
++178.696,65.7498,33.128056
++180.700,66.5238,33.518417
++182.688,67.3693,33.966034
++184.676,68.6340,34.633114
++186.664,70.0425,35.361248
++188.684,76.5515,38.658078
++190.680,80.6325,40.763167
++192.688,81.4555,41.188859
++194.668,81.8440,41.399648
++196.660,81.9948,41.483143
++198.664,82.0285,41.508565
++200.664,82.0933,41.547007
++202.660,82.5313,41.789562
++204.660,83.4843,42.296795
++206.664,83.6133,42.351155
++208.660,83.6715,42.375937
++210.660,84.0435,42.581052
++212.664,84.6465,42.908577
++214.660,84.7615,42.973244
++216.696,84.8300,42.996365
++218.668,84.8638,43.008076
++220.660,84.9705,43.069542
++222.664,84.9493,43.073836
++224.672,85.0700,43.146056
++226.660,85.3983,43.326877
++228.664,87.0223,44.148967
++230.676,87.2895,44.278037
++232.660,87.2678,44.287335
++234.664,87.7598,44.537245
++236.668,89.8893,45.559738
++238.676,89.9890,45.636839
++240.664,90.2278,45.785142
++242.672,91.2245,46.319256
++244.664,91.4110,46.415365
++246.660,91.4238,46.427320
++248.660,91.9093,46.687443
++250.660,91.9183,46.693023
++252.660,91.9513,46.707058
++254.660,91.9815,46.733818
++256.660,91.9763,46.746648
++258.660,91.9985,46.753976
++260.660,91.9968,46.753859
++262.660,91.9705,46.747586
++264.664,92.0025,46.764208
++266.680,92.0135,46.768789
++268.676,92.0573,46.783239
++270.668,92.0410,46.780270
++272.664,91.9955,46.771586
++274.660,91.9538,46.767004
++276.660,92.0113,46.807198
++278.660,92.0380,46.827774
++280.660,92.2855,46.896971
++282.672,92.2635,46.897111
++284.660,92.2055,46.882464
++286.660,92.2253,46.888393
++288.664,92.1973,46.881189
++290.660,92.1700,46.874662
++292.660,92.1325,46.868284
++294.668,92.1060,46.863981
++296.672,92.1523,46.876780
++298.660,92.0995,46.863237
++300.668,92.1158,46.879914
++302.684,94.2053,47.984337
++304.660,100.0020,50.963575
++306.676,101.4783,51.740432
++308.676,102.5495,52.295626
++310.660,102.7728,52.436080
++312.672,102.9198,52.515971
++314.680,103.6820,52.901341
++316.668,104.8995,53.560392
++318.688,104.9363,53.583875
++320.660,105.2003,53.734597
++322.660,105.2215,53.771612
++324.680,105.2393,53.781439
++326.684,105.2798,53.792858
++328.668,105.2730,53.808448
++330.680,105.6065,53.994228
++332.664,108.0343,55.246215
++334.684,108.5250,55.501218
++336.676,109.7980,56.169484
++338.684,111.2758,56.933394
++340.660,111.3140,56.959522
++342.668,111.5688,57.088417
++344.664,111.7698,57.207073
++346.660,111.8093,57.227730
++348.676,111.9923,57.306803
++350.672,111.9715,57.304982
++352.660,111.9660,57.308693
++354.672,112.0285,57.330120
++356.756,112.0055,57.332432
++358.676,112.0115,57.341888
++360.676,112.0150,57.347496
++362.672,112.8683,57.804822
++364.660,114.5048,58.667509
++366.660,115.3093,59.117790
++368.664,115.8475,59.416363
++370.660,117.2450,60.139057
++372.660,119.1723,61.128708
++374.660,119.4453,61.294366
++376.672,119.6288,61.404758
++378.660,120.5228,61.910437
++380.660,122.3658,62.900531
++382.660,123.0858,63.272589
++384.660,123.0785,63.278784
++386.668,123.8063,63.629636
++388.660,125.7518,64.574922
++390.672,126.0583,64.740707
++392.660,126.0390,64.753851
++394.660,126.0788,64.798742
++396.660,128.7120,66.156958
++398.660,129.5515,66.545699
++400.692,133.8230,68.702929
++402.660,134.3593,69.012422
++404.660,134.4868,69.075872
++406.660,134.5855,69.161138
++408.656,136.0823,69.986757
++410.656,138.2368,71.055618
++412.664,138.5868,71.254843
++414.660,138.9888,71.465574
++416.660,139.7945,71.884035
++418.660,140.6418,72.279561
++420.660,140.6598,72.300702
++422.660,140.6065,72.314776
++424.660,140.7930,72.445065
++426.660,140.8420,72.460864
++428.660,140.8415,72.462471
++430.656,140.9125,72.507207
++432.656,141.0745,72.574880
++434.660,141.0928,72.581749
++436.664,141.1253,72.587359
++438.664,141.2275,72.603261
++440.680,141.2350,72.605250
++442.664,141.2558,72.608265
++444.656,141.2898,72.613145
++446.660,141.3473,72.626180
++448.660,141.2835,72.617397
++450.716,141.2675,72.615145
++452.704,141.2825,72.617443
++454.696,141.2313,72.610321
++456.692,141.2265,72.609652
++458.728,141.2218,72.608983
++460.712,141.2133,72.607786
++462.700,141.2100,72.607329
++464.720,141.2230,72.609160
++466.684,141.2253,72.609570
++468.692,141.2385,72.611435
++470.712,141.2155,72.608197
++472.716,141.2245,72.609464
++474.688,141.2335,72.610731
++476.680,141.2420,72.611928
++478.724,141.2350,72.610943
++480.692,141.1778,72.602879
++482.704,141.1235,72.595233
++484.724,141.1435,72.598052
++486.696,141.1570,72.599955
++488.704,141.1490,72.598828
++490.700,141.1598,72.600343
++492.660,141.1743,72.602386
++494.692,141.1575,72.600119
++496.704,141.1640,72.601035
++498.692,141.1668,72.601422
++500.664,141.1840,72.603853
++502.664,141.2095,72.607445
++504.724,141.3308,72.624512
++506.720,141.5998,72.663699
++508.688,141.5895,72.663100
++510.692,141.5988,72.664584
++512.668,141.5890,72.663216
++514.676,141.5903,72.663392
++516.680,141.5865,72.662866
++518.676,141.5928,72.663742
++520.676,141.5748,72.661217
++522.664,141.5753,72.661287
++524.668,141.5588,72.658972
++526.668,141.5640,72.659709
++528.676,141.5508,72.657849
++530.660,141.5038,72.651251
++532.668,141.4998,72.650689
++534.672,141.4710,72.646652
++536.656,141.4658,72.645914
++538.660,141.4563,72.644580
++540.656,141.4080,72.637800
++542.656,141.3443,72.628837
++544.680,141.3195,72.625355
++546.660,141.3738,72.633078
++548.660,141.3510,72.629879
++550.660,141.3203,72.625647
++552.684,141.2730,72.619092
++554.664,141.2975,72.623006
++556.660,141.3108,72.625057
++558.676,141.2195,72.612307
++560.684,141.3625,72.645400
++562.676,141.5015,72.686015
++564.672,141.5533,72.743612
++566.660,143.1490,73.605648
++568.660,143.6438,73.879987
++570.660,146.0663,75.175340
++572.696,150.9490,77.764870
++574.684,151.9843,78.347950
++576.652,152.1428,78.426928
++578.660,152.2443,78.480564
++580.660,152.2890,78.501103
++582.660,152.4880,78.598922
++584.660,153.3978,79.089962
++586.676,154.4030,79.643366
++588.672,155.3413,80.182544
++590.688,156.3423,80.745702
++592.676,157.7258,81.473805
++594.704,158.3210,81.773258
++596.672,158.4480,81.832302
++598.656,158.5180,81.855138
++600.656,158.5393,81.862835
++602.656,158.5485,81.866237
++604.660,158.5255,81.866409
++606.680,158.5388,81.870609
++608.668,158.5810,81.882385
++610.672,158.6158,81.891554
++612.660,158.6055,81.892075
++614.676,158.6273,81.894848
++616.668,158.6333,81.898580
++618.672,158.6820,81.906940
++620.684,158.7005,81.910253
++622.672,158.7248,81.914207
++624.684,158.7480,81.917645
++626.656,158.7405,81.918636
++628.664,158.7188,81.924112
++630.708,158.7308,81.928191
++632.668,158.7253,81.928630
++634.664,158.7135,81.931974
++636.664,158.7103,81.947535
++638.688,158.6908,81.952912
++640.660,159.1938,82.229345
++642.656,162.2063,83.827953
++644.680,162.8890,84.177317
++646.700,163.1105,84.267723
++648.844,163.2813,84.342647
++650.712,163.4078,84.388484
++652.660,163.5643,84.448262
++654.664,163.5693,84.488685
++656.672,163.5620,84.488650
++658.672,165.1205,85.270025
++660.672,165.0803,85.280948
++662.672,164.9293,85.271662
++664.684,164.8858,85.272538
++666.660,164.8998,85.275257
++668.660,164.8820,85.278426
++670.660,164.8408,85.282344
++672.660,164.9278,85.339386
++674.692,165.1900,85.464912
++676.692,165.5668,85.657284
++678.708,165.6125,85.687824
++680.680,165.6038,85.708131
++682.700,165.6158,85.714896
++684.672,165.6513,85.724950
++686.680,165.6200,85.727411
++688.668,165.6625,85.737982
++690.708,165.6668,85.749723
++692.668,165.7103,85.763693
++694.684,165.8823,85.804418
++696.680,165.9598,85.814988
++698.736,165.9723,85.824114
++700.760,166.0215,85.844809
++702.696,166.0775,85.865329
++704.660,166.0803,85.873744
++706.656,166.1210,85.883934
++708.660,166.1165,85.886603
++710.664,167.6483,86.605795
++712.656,168.8948,87.266745
++714.656,169.0098,87.350086
++716.660,169.2058,87.493213
++718.656,169.8205,87.839931
++720.656,170.3170,88.089798
++722.660,170.3623,88.118443
++724.656,170.3255,88.127126
++726.660,170.2825,88.140905
++728.656,170.2558,88.144625
++730.656,170.2945,88.147687
++732.664,170.3060,88.150446
++734.660,170.3163,88.152671
++736.656,170.3188,88.154992
++738.660,170.3065,88.157549
++740.668,170.3000,88.159547
++742.668,170.2970,88.160275
++744.672,170.2820,88.159698
++746.656,170.2583,88.158927
++748.660,170.2748,88.160395
++750.852,170.2773,88.161347
++752.860,170.2843,88.163488
++754.872,170.4990,88.234244
++756.872,170.5750,88.284539
++758.860,170.9128,88.453969
++760.864,171.0413,88.527804
++762.832,171.1020,88.544925
++764.852,171.2708,88.593512
++766.888,172.1738,89.023769
++768.868,172.3830,89.076464
++770.876,172.4500,89.080360
++772.880,172.4448,89.080409
++774.892,172.4725,89.107632
++776.872,172.4658,89.108173
++778.832,172.4840,89.110581
++780.844,172.5443,89.155872
++782.832,172.5318,89.165423
++784.836,172.5110,89.167833
++786.840,172.5855,89.177762
++788.864,172.7738,89.201748
++790.844,172.8793,89.243776
++792.828,172.8618,89.243035
++794.852,172.8990,89.245103
++796.844,172.9128,89.245866
++798.856,172.9175,89.246130
++800.864,172.9270,89.246657
++802.868,172.9220,89.246380
++804.872,172.9293,89.246782
++806.848,172.9373,89.247226
++808.852,172.9393,89.247337
++810.852,172.9430,89.247545
++812.856,172.9368,89.247198
++814.856,172.9295,89.246796
++816.864,172.9320,89.246934
++818.856,172.9365,89.247184
++820.864,172.9443,89.247614
++822.836,172.9423,89.247503
++824.840,172.9423,89.247503
+--- /dev/null
++++ b/catkin_ws/src/nidar_mission_bt/test/test_plateau_revive.py
+@@ -0,0 +1,266 @@
++#!/usr/bin/env python3
++"""3 Dec coverage90 R2+R1: a coverage plateau under exploration_completion.min_coverage_pct (90)
++revives FUEL's retired clusters once instead of returning; the old return follows when the plateau
++persists plateau_fallback_s after the revive, when nothing is retired, at the extension cap, or at
++the clock reserve (which is evaluated first and is unchanged)."""
++import csv
++import os
++import sys
++import unittest
++
++import yaml
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++sys.path.insert(0, os.path.join(HERE, '..', 'src'))
++sys.path.insert(0, HERE)
++
++from nidar_mission_bt import params                                         # noqa: E402
++from nidar_mission_bt.behaviours import MissionContext, ReturnRequired      # noqa: E402
++from nidar_mission_bt.cache import StateCache                               # noqa: E402
++
++YAML = yaml.safe_load(open(os.path.join(HERE, '..', '..', 'nidar_config', 'config',
++                                        'mission_config.yaml')))['nidar']
++
++
++def get(key, default):
++    node = {'nidar': YAML}
++    for part in key.strip('/').split('/'):
++        if not isinstance(node, dict) or part not in node:
++            return default
++        node = node[part]
++    return node
++
++
++class H(object):
++    """The plateau path of MonitorExploration.update + ReturnRequired, fed one coverage sample
++    per call (mission clock = t - armed)."""
++
++    def __init__(self, armed=0.0, retired=3, **p):
++        self.p = params.load(get)
++        for k, v in p.items():
++            setattr(self.p, k, v)
++        self.c = StateCache(self.p)
++        self.c.armed_since = armed
++        self.ctx = MissionContext(self.p, self.c)
++        self.ctx.exploring = True
++        self.ctx.phase = 'EXPLORATION'
++        self.rr = ReturnRequired('ReturnRequired', self.ctx)
++        self.retired = retired
++        self.free = 100.0
++
++    def feed(self, t, free, pct):
++        c, ctx = self.c, self.ctx
++        c.now = t
++        c.on_coverage(t, [0, 0, 0, free, 0, 0, 0, pct, 0, 0, 1.0])
++        if self.retired is not None:
++            c.on_retired_count(t, self.retired)
++        ctx.plateau_would = ctx.plateau_gate(ctx.update_plateau()) or \
++            getattr(ctx, 'plateau_would', False)
++        self.rr.update()
++        return ctx.return_reason
++
++    def flat(self, t0, t1, pct, free=100.0, step=2.0):
++        """Flat coverage from t0 to t1; the first reason set (if any) and its time."""
++        t = t0
++        while t <= t1:
++            r = self.feed(t, free, pct)
++            if r is not None:
++                return t, r
++            t += step
++        return None, None
++
++    @property
++    def revives(self):
++        return self.ctx.out.would.count('revive_retired')
++
++
++class TestShipped(unittest.TestCase):
++    def test_shipped_values(self):
++        p = params.load(get)
++        self.assertEqual(p.min_coverage_pct, 90.0)
++        self.assertEqual(p.plateau_detect_pct, 85.0)
++        self.assertEqual((p.plateau_revive_max, p.plateau_fallback_s, p.plateau_extend_cap_s,
++                          p.plateau_extend_no_start_s), (1, 90.0, 240.0, 1200.0))
++        self.assertEqual((p.clock_limit_s, p.clock_return_margin_s), (1800.0, 300.0))
++        self.assertTrue(p.plateau_force)
++        self.assertEqual(p.dwell_revive_coverage_pct, 85.0)
++
++
++class TestPlateauRevive(unittest.TestCase):
++    def test_plateau_88_with_retired_revives_and_does_not_return(self):
++        h = H(retired=4)
++        t, r = h.flat(0.0, 60.0, 88.0)
++        self.assertIsNone(r, 'revived, not returned')
++        self.assertEqual(h.revives, 1)
++        self.assertEqual(h.ctx.plateau_revives, 1)
++        ev = [x for _, k, x in h.ctx.events if k == 'plateau']
++        self.assertEqual(len(ev), 1)
++        self.assertIn('4 retired cluster(s)', ev[0])
++        self.assertFalse(getattr(h.ctx, 'plateau_would', False))
++
++    def test_window_resets_after_the_revive(self):
++        h = H()
++        t, _ = h.flat(0.0, 31.0, 88.0)
++        self.assertEqual(h.revives, 1)
++        first = h.ctx.plateau_first_revive_t
++        h.flat(32.0, first + 29.0, 88.0)
++        self.assertEqual(h.revives, 1, 'a fresh window is needed before the next plateau')
++
++    def test_plateau_persisting_90s_after_revive_returns(self):
++        h = H()
++        h.flat(0.0, 40.0, 88.0)
++        t0 = h.ctx.plateau_last_revive_t
++        self.assertIsNotNone(t0)
++        t, r = h.flat(t0 + 2.0, t0 + 200.0, 88.0)
++        self.assertEqual(r, 'coverage plateau')
++        self.assertGreaterEqual(t - t0, h.p.plateau_fallback_s)
++        self.assertLess(t - t0, h.p.plateau_fallback_s + 4.0)
++        self.assertEqual(h.revives, 1, 'only one revive')
++        self.assertTrue(h.ctx.handover_needed)
++
++    def test_growth_after_revive_keeps_exploring_until_90(self):
++        h = H()
++        h.flat(0.0, 40.0, 88.0)
++        t0 = h.ctx.plateau_last_revive_t
++        free, t = 100.0, t0
++        for i in range(1, 60):                 # 2 m2 per 2 s: never a plateau
++            t, free = t + 2.0, free + 2.0
++            self.assertIsNone(h.feed(t, free, 88.0 + i * 0.02))
++        self.assertEqual(h.revives, 1)
++
++    def test_extension_cap_is_respected(self):
++        # Coverage keeps creeping (never a plateau for the monitor) under the floor: the cap ends it.
++        h = H()
++        h.flat(0.0, 40.0, 88.0)
++        t0 = h.ctx.plateau_first_revive_t
++        free, t, reason = 100.0, t0, None
++        while reason is None and t < t0 + 400.0:
++            t, free = t + 2.0, free + 1.0
++            reason = h.feed(t, free, 88.5)
++        self.assertEqual(reason, 'coverage plateau')
++        self.assertGreaterEqual(t - t0, h.p.plateau_extend_cap_s)
++        self.assertLess(t - t0, h.p.plateau_extend_cap_s + 3.0)
++        self.assertTrue([n for _, n in h.ctx.notes if 'extension cap reached' in n])
++
++    def test_cap_with_two_revives_is_total(self):
++        h = H(plateau_revive_max=2, plateau_fallback_s=60.0, plateau_extend_cap_s=100.0)
++        h.flat(0.0, 40.0, 88.0)
++        t0 = h.ctx.plateau_first_revive_t
++        t, r = h.flat(t0 + 2.0, t0 + 300.0, 88.0)
++        self.assertEqual(h.revives, 2, 'second plateau inside the fallback window revives again')
++        self.assertIsNotNone(r)
++        self.assertLess(t - t0, 100.0 + 3.0, 'the cap is on the total, not per revive')
++
++    def test_no_extension_starts_after_1200_s(self):
++        h = H(armed=0.0)
++        t, r = h.flat(1180.0, 1260.0, 88.0)
++        # the plateau window fills at t=1210 (>= 1200): no revive, returns at once
++        self.assertEqual(r, 'coverage plateau')
++        self.assertEqual(h.revives, 0)
++        self.assertAlmostEqual(t, 1210.0, delta=2.1)
++        self.assertTrue([n for _, n in h.ctx.notes if 'no extension starts' in n])
++
++    def test_extension_started_before_1200_is_still_capped_by_cap(self):
++        h = H()
++        h.flat(1100.0, 1135.0, 88.0)        # plateau at 1130: starts (< 1200)
++        self.assertEqual(h.revives, 1)
++
++    def test_clock_reserve_returns_at_any_coverage(self):
++        for pct in (50.0, 88.0, 95.0):
++            h = H()
++            h.flat(0.0, 40.0, 88.0)          # a revive is in progress
++            self.assertIsNone(h.ctx.return_reason)
++            h.feed(1500.0, 100.0 + pct, pct)
++            self.assertEqual(h.ctx.return_reason, 'mission clock reserve', pct)
++
++    def test_clock_reserve_wins_over_revive(self):
++        h = H(plateau_extend_no_start_s=2000.0)     # even with a (mis)configured no-start
++        t, r = h.flat(1470.0, 1520.0, 88.0)
++        self.assertEqual(r, 'mission clock reserve')
++        self.assertLessEqual(t, 1502.0)
++
++    def test_plateau_88_without_retired_returns_immediately(self):
++        for retired in (0, None):
++            h = H(retired=retired)
++            t, r = h.flat(0.0, 60.0, 88.0)
++            self.assertEqual(r, 'coverage plateau')
++            self.assertAlmostEqual(t, 30.0, delta=2.1)
++            self.assertEqual(h.revives, 0)
++
++    def test_stale_retired_count_returns(self):
++        h = H(retired=None)
++        h.c.on_retired_count(0.0, 5)           # once, then silent: older than dwell_revive_info_s
++        t, r = h.flat(0.0, 60.0, 88.0)
++        self.assertEqual(r, 'coverage plateau')
++        self.assertEqual(h.revives, 0)
++
++    def test_plateau_at_or_above_floor_returns_as_before(self):
++        for pct in (90.0, 95.0):
++            h = H(retired=5)
++            t, r = h.flat(0.0, 60.0, pct)
++            self.assertEqual(r, 'coverage plateau')
++            self.assertAlmostEqual(t, 30.0, delta=2.1)
++            self.assertEqual(h.revives, 0)
++
++    def test_below_detect_floor_never_plateaus(self):
++        h = H(retired=5)
++        t, r = h.flat(0.0, 300.0, 80.0)
++        self.assertIsNone(r)
++        self.assertEqual(h.revives, 0)
++
++    def test_revive_max_zero_is_the_old_behaviour(self):
++        h = H(retired=5, plateau_revive_max=0)
++        t, r = h.flat(0.0, 60.0, 88.0)
++        self.assertEqual(r, 'coverage plateau')
++        self.assertEqual(h.revives, 0)
++
++    def test_force_disabled_never_revives(self):
++        h = H(retired=5, plateau_force=False)
++        h.flat(0.0, 60.0, 88.0)
++        self.assertEqual(h.revives, 0)
++        self.assertIsNone(h.ctx.return_reason)       # shadow: the plateau only logs
++
++
++class TestRun4Replay(unittest.TestCase):
++    """Batch 12 run 4 (20261129_105941): the plateau ended the exploration at 88.2 % (log t 748.7,
++    mission 713.3 s) with 7 retired clusters and 786 s of budget left."""
++
++    @staticmethod
++    def rows():
++        path = os.path.join(HERE, 'data', 'run4_20261129_105941_coverage.csv')
++        with open(path) as f:
++            return [(float(a), float(b), float(c)) for a, b, c in
++                    csv.reader(l for l in f if not l.startswith(('#', 't,')))]
++
++    def replay(self, **p):
++        h = H(armed=35.364, retired=7, **p)
++        first = None
++        for t, free, pct in self.rows():
++            if t < 87.212:                  # exploration starts at t0
++                continue
++            h.feed(t, free, pct)
++            if first is None and (h.ctx.return_reason or h.ctx.plateau_revives):
++                first = (t, pct, h.ctx.return_reason, h.ctx.plateau_revives)
++        return h, first
++
++    def test_old_rule_returns_at_748_7(self):
++        h, first = self.replay(plateau_revive_max=0, min_coverage_pct=85.0)
++        t, pct, reason, revives = first
++        self.assertEqual(reason, 'coverage plateau')
++        self.assertAlmostEqual(t, 748.7, delta=2.1)
++        self.assertAlmostEqual(pct, 88.16, delta=0.05)
++
++    def test_new_rule_revives_at_748_7_instead_of_returning(self):
++        h, first = self.replay()
++        t, pct, reason, revives = first
++        self.assertIsNone(reason, 'no return at the plateau')
++        self.assertEqual(revives, 1)
++        self.assertAlmostEqual(t, 748.7, delta=2.1)
++        self.assertAlmostEqual(pct, 88.16, delta=0.05)
++        self.assertEqual(h.revives, 1)
++        # mission time at the revive: 713 s, well before the no-start limit and the reserve
++        self.assertAlmostEqual(h.ctx.plateau_first_revive_t - 35.364, 713.3, delta=2.1)
++
++
++if __name__ == '__main__':
++    unittest.main()

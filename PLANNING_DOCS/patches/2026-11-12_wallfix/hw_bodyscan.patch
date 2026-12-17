@@ -1,0 +1,8 @@
+--- a/catkin_ws/src/nidar_slam/config/fast_lio/nidar_hw_mid360.yaml
++++ b/catkin_ws/src/nidar_slam/config/fast_lio/nidar_hw_mid360.yaml
+@@ -9,4 +9,4 @@
+     # odometry) or /cloud_registered_body, so they cost serialisation for nothing. FAST-LIO is 24%
+     # of one Jetson core (2026-11-02 live). /cloud_registered feeds FUEL, the 2D map and the tree.
+     path_en: false
+-    scan_bodyframe_pub_en: false
++    scan_bodyframe_pub_en: true

@@ -1,0 +1,1360 @@
+diff -ruN -x __pycache__ orig/catkin_ws/src/nidar_config/config/hardware.yaml new/catkin_ws/src/nidar_config/config/hardware.yaml
+--- orig/catkin_ws/src/nidar_config/config/hardware.yaml	2026-11-27 18:06:37.332776509 +0000
++++ new/catkin_ws/src/nidar_config/config/hardware.yaml	2026-11-28 20:44:46.017543073 +0000
+@@ -154,8 +154,8 @@
+     calibration_file: ""          # camera_calibration's ost.yaml (guide 11.5); "" = from the FOV
+     horizontal_fov_deg: 81.0
+     # Optical centre and look direction, ROS roll/pitch/yaw in degrees. pitch POSITIVE = lens
+-    # DOWN (15 = 15 deg down, as in the simulation). Gimbal in a body-fixed mode (guide 11.3).
+-    mount: {x: 0.05, y: 0.0, z: -0.02, roll: 0.0, pitch: 15.0, yaw: 0.0}   # PLACEHOLDER: measure
++    # DOWN (25 = 25 deg down, as in the simulation; was 15 until 2026-11-28). Gimbal in a body-fixed mode (guide 11.3).
++    mount: {x: 0.05, y: 0.0, z: -0.02, roll: 0.0, pitch: 25.0, yaw: 0.0}   # PLACEHOLDER: measure (pitch 25 = mount setting)
+     rotate_180: false             # true if the camera is mounted upside down
+     gcs_stream: {fps: 5, width: 640, jpeg_quality: 60}   # /nidar/gcs/camera/compressed
+ 
+diff -ruN -x __pycache__ orig/catkin_ws/src/nidar_config/config/mission_config.yaml new/catkin_ws/src/nidar_config/config/mission_config.yaml
+--- orig/catkin_ws/src/nidar_config/config/mission_config.yaml	2026-11-28 20:38:02.650234386 +0000
++++ new/catkin_ws/src/nidar_config/config/mission_config.yaml	2026-11-28 20:44:46.015543031 +0000
+@@ -601,7 +601,7 @@
+       x: 0.05
+       y: 0.0
+       z: -0.02
+-      pitch_deg: -15.0           # fixed downward tilt; gimbal articulation is later
++      pitch_deg: -25.0           # fixed downward tilt (A8 mini mount set to 25 deg, user 2026-11-28; was -15)
+     mesh:
+       path: model://iris_vlp16_cam/meshes/siyi_a8_mini.stl
+       scale: 1.0                 # the STL is already in metres (52 x 61 x 84 mm)
+diff -ruN -x __pycache__ orig/catkin_ws/src/nidar_config/test/test_camera_mount.py new/catkin_ws/src/nidar_config/test/test_camera_mount.py
+--- orig/catkin_ws/src/nidar_config/test/test_camera_mount.py	1970-01-01 00:00:00.000000000 +0000
++++ new/catkin_ws/src/nidar_config/test/test_camera_mount.py	2026-11-28 21:07:39.051715774 +0000
+@@ -0,0 +1,92 @@
++#!/usr/bin/env python3
++"""The survivor camera's tilt must agree everywhere it is defined (25 deg down since 2026-11-28):
++
++  * mission_config.yaml nidar.camera.mount.pitch_deg      (negative = down)
++  * hardware.yaml hardware.camera.mount.pitch              (positive = down, hw_static_tf.py)
++  * every mid360 simulation SDF: camera_link pose x sensor pose -> optical axis elevation
++  * detector.launch's static camera_link TF chain (the simulation's ROS view of the SDF)
++
++Run: python3 -m unittest discover -s catkin_ws/src/nidar_config/test
++"""
++import math
++import os
++import re
++import unittest
++
++import numpy as np
++import yaml
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++REPO = os.path.abspath(os.path.join(HERE, '..', '..', '..', '..'))
++CFG = os.path.join(HERE, '..', 'config')
++MODELS = ['simulation/PX4-Autopilot-v1.16.2/Tools/simulation/gazebo-classic/sitl_gazebo-classic/models',
++          'simulation/px4_1162_overlay/Tools/simulation/gazebo-classic/sitl_gazebo-classic/models']
++VEHICLES = ['x500_mid360', 'airmouse_mid360', 'f450_mid360']
++DETECTOR_LAUNCH = os.path.join(REPO, 'catkin_ws', 'src', 'nidar_perception', 'launch', 'detector.launch')
++
++
++def rpy(r, p, y):
++    cr, sr, cp, sp, cy, sy = math.cos(r), math.sin(r), math.cos(p), math.sin(p), math.cos(y), math.sin(y)
++    Rz = np.array([[cy, -sy, 0], [sy, cy, 0], [0, 0, 1.0]])
++    Ry = np.array([[cp, 0, sp], [0, 1, 0], [-sp, 0, cp]])
++    Rx = np.array([[1, 0, 0], [0, cr, -sr], [0, sr, cr]])
++    return Rz.dot(Ry).dot(Rx)
++
++
++def elevation_azimuth(R):
++    a = R[:, 0]
++    return math.degrees(math.asin(a[2])), math.degrees(math.atan2(a[1], a[0]))
++
++
++def load(name):
++    with open(os.path.join(CFG, name)) as fh:
++        return yaml.safe_load(fh)
++
++
++def mission_pitch_down():
++    return -float(load('mission_config.yaml')['nidar']['camera']['mount']['pitch_deg'])
++
++
++class CameraMount(unittest.TestCase):
++    def test_mission_and_hardware_agree(self):
++        hw = float(load('hardware.yaml')['hardware']['camera']['mount']['pitch'])
++        self.assertAlmostEqual(mission_pitch_down(), hw, places=6)
++        self.assertAlmostEqual(hw, 25.0, places=6)
++
++    def test_sim_sdfs_aim_at_the_configured_tilt(self):
++        want = mission_pitch_down()
++        seen = 0
++        for base in MODELS:
++            for v in VEHICLES:
++                path = os.path.join(REPO, base, v, v + '.sdf')
++                if not os.path.exists(path):
++                    continue
++                with open(path) as fh:
++                    txt = fh.read()
++                link = re.search(r'<link name="camera_link">\s*<pose>([^<]+)</pose>', txt)
++                sensor = re.search(r'<sensor name="camera"[^>]*>.*?<pose>([^<]+)</pose>', txt, re.S)
++                self.assertTrue(link and sensor, path)
++                lp = [float(x) for x in link.group(1).split()]
++                sp = [float(x) for x in sensor.group(1).split()]
++                el, az = elevation_azimuth(rpy(*lp[3:]).dot(rpy(*sp[3:])))
++                self.assertAlmostEqual(el, -want, delta=0.05, msg=path)
++                self.assertAlmostEqual(az, 0.0, delta=0.05, msg=path)
++                seen += 1
++        if seen == 0:
++            self.skipTest('no simulation SDFs in this checkout')
++
++    def test_detector_launch_tf_matches(self):
++        with open(DETECTOR_LAUNCH) as fh:
++            txt = fh.read()
++        a = re.search(r'name="camera_mount_tf"\s+args="([^"]+)"', txt).group(1).split()
++        b = re.search(r'name="camera_link_tf"\s+args="([^"]+)"', txt).group(1).split()
++        # static_transform_publisher: x y z yaw pitch roll parent child
++        Ra = rpy(float(a[5]), float(a[4]), float(a[3]))
++        Rb = rpy(float(b[5]), float(b[4]), float(b[3]))
++        el, az = elevation_azimuth(Ra.dot(Rb))
++        self.assertAlmostEqual(el, -mission_pitch_down(), delta=0.05)
++        self.assertAlmostEqual(az, 0.0, delta=0.05)
++
++
++if __name__ == '__main__':
++    unittest.main()
+diff -ruN -x __pycache__ orig/catkin_ws/src/nidar_hardware/scripts/hw_static_tf.py new/catkin_ws/src/nidar_hardware/scripts/hw_static_tf.py
+--- orig/catkin_ws/src/nidar_hardware/scripts/hw_static_tf.py	2026-10-25 12:12:37.838930376 +0000
++++ new/catkin_ws/src/nidar_hardware/scripts/hw_static_tf.py	2026-11-28 20:44:46.019543116 +0000
+@@ -38,7 +38,7 @@
+     # The TFmini's height is the one the simulation shares (mission_config.yaml rangefinder).
+     rm['z'] = -float(rospy.get_param('/nidar/rangefinder/mount_offset', 0.0))
+     out = [
+-        # ROS RPY: +pitch turns +x towards -z, so pitch 15 = lens 15 deg down.
++        # ROS RPY: +pitch turns +x towards -z, so pitch 25 = lens 25 deg down.
+         tf('base_link', 'camera_link', (cm['x'], cm['y'], cm['z']), (cm['roll'], cm['pitch'], cm['yaw'])),
+         # Range convention: x along the beam. Pitch +90 deg turns +x to point down.
+         tf('base_link', 'tfmini_link', (rm['x'], rm['y'], rm['z']), (0.0, 90.0, 0.0)),
+diff -ruN -x __pycache__ orig/catkin_ws/src/nidar_perception/CMakeLists.txt new/catkin_ws/src/nidar_perception/CMakeLists.txt
+--- orig/catkin_ws/src/nidar_perception/CMakeLists.txt	2026-10-02 06:26:44.000000000 +0000
++++ new/catkin_ws/src/nidar_perception/CMakeLists.txt	2026-11-28 20:55:38.562423160 +0000
+@@ -7,6 +7,7 @@
+ 
+ catkin_install_python(PROGRAMS
+   scripts/survivor_detector.py
++  scripts/camera_coverage_tracker.py
+   DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
+ )
+ 
+diff -ruN -x __pycache__ orig/catkin_ws/src/nidar_perception/launch/detector.launch new/catkin_ws/src/nidar_perception/launch/detector.launch
+--- orig/catkin_ws/src/nidar_perception/launch/detector.launch	2026-11-28 20:02:36.728294962 +0000
++++ new/catkin_ws/src/nidar_perception/launch/detector.launch	2026-11-28 20:55:38.562423160 +0000
+@@ -20,16 +20,20 @@
+   <!-- per-tick detection log for the run bundle (pack.py raw/survivor_detector.jsonl.gz) -->
+   <arg name="detection_log" default="true"/>
+   <arg name="detection_log_path" default="/tmp/survivor_detector.jsonl"/>
++  <!-- camera coverage tracker (which mapped floor the camera has framed; JSON on
++       /camera_coverage/status and /camera_coverage/goals). Runs only with the camera. -->
++  <arg name="camera_coverage" default="true"/>
+ 
+   <rosparam command="load" file="$(arg config)"/>
+   <rosparam command="load" file="$(arg grid_config)"/>
+ 
+   <!-- TF: expose the camera sensor's look direction as `camera_link` in the ROS TF tree.
+ 
+-       The x500_vlp16 SDF defines two nested poses: the link's pose relative to base_link
++       The x500_mid360 SDF defines two nested poses: the link's pose relative to base_link
+        (0.0231 0.0043 -0.0518, RPY 3.1332 -0.0015 -3.0737) and the sensor's pose within
+-       that link (0 0 0, RPY 0 -0.259724 -3.0715). Gazebo composes both internally to aim
+-       the sensor at world (cos15, 0, -sin15) = -15 deg elevation, but nothing publishes
++       that link (0 0 0, RPY 0 -0.434251 -3.069862). Gazebo composes both internally to aim
++       the sensor at world (cos25, 0, -sin25) = -25 deg elevation (15 deg until 2026-11-28; the
++       real A8 mini mount is set to 25 deg, hardware.yaml camera.mount.pitch), but nothing publishes
+        the composition to ROS TF. So the image header claims frame_id="camera_link"
+        against a frame that never existed. The survivor detector's back-projection then
+        cannot resolve the ray at all.
+@@ -42,7 +46,7 @@
+   <node if="$(arg camera_tf)" pkg="tf2_ros" type="static_transform_publisher" name="camera_mount_tf"
+         args="0.0231 0.0043 -0.0518 -3.0737 -0.0015 3.1332 base_link camera_mount_link"/>
+   <node if="$(arg camera_tf)" pkg="tf2_ros" type="static_transform_publisher" name="camera_link_tf"
+-        args="0 0 0 -3.0715 -0.259724 0 camera_mount_link camera_link"/>
++        args="0 0 0 -3.069862 -0.434251 0 camera_mount_link camera_link"/>
+ 
+   <!-- Phase 4 survivor detector. Subscribes to /camera/image_raw at 15 Hz, runs YOLO26s
+        at 5 Hz (mission_config.yaml: nidar/detection/detect_hz), back-projects to the
+@@ -86,4 +90,24 @@
+     <param name="detection_log" value="$(arg detection_log)"/>
+     <param name="detection_log_path" value="$(arg detection_log_path)"/>
+   </node>
++
++  <!-- Camera coverage tracker (survivor_rca/report.md, 28 Nov 2026): counts which free floor
++       cells of /map_2d a seated survivor would have been fully framed in (same test as the
++       offline study), from the camera_link TF and camera_info, and proposes viewpoints that
++       would frame the most unframed reachable cells. Publishes only; nothing consumes it yet.
++       Same node in the simulation and on the real drone (the TF chain differs, not the node). -->
++  <node if="$(eval arg('camera_coverage') and arg('detection_enabled'))"
++        pkg="nidar_perception" type="camera_coverage_tracker.py" name="camera_coverage_tracker"
++        output="screen">
++    <param name="map_topic" value="/map_2d"/>
++    <param name="camera_frame" value="camera_link"/>
++    <param name="base_frame" value="base_link"/>
++    <param name="output_frame" value="camera_init"/>
++    <param name="camera_info_topic" value="/camera/camera_info"/>
++    <param name="tick_hz" value="5.0"/>
++    <param name="publish_hz" value="1.0"/>
++    <param name="goal_period_s" value="2.0"/>
++    <param name="max_range_m" value="8.0"/>
++    <param name="min_ticks" value="3"/>
++  </node>
+ </launch>
+diff -ruN -x __pycache__ orig/catkin_ws/src/nidar_perception/scripts/camera_coverage_tracker.py new/catkin_ws/src/nidar_perception/scripts/camera_coverage_tracker.py
+--- orig/catkin_ws/src/nidar_perception/scripts/camera_coverage_tracker.py	1970-01-01 00:00:00.000000000 +0000
++++ new/catkin_ws/src/nidar_perception/scripts/camera_coverage_tracker.py	2026-11-28 21:05:16.240080595 +0000
+@@ -0,0 +1,706 @@
++#!/usr/bin/env python3
++"""Camera coverage tracker: which mapped floor the survivor camera has actually framed.
++
++Why (nidar_analysis/survivor_rca/report.md, 28 Nov 2026): the LiDAR maps 87-98 % of the arena but
++the camera is never aimed at 21-36 % of it. FUEL plans for a 360 deg LiDAR, the nose follows the
++path, and nothing tracked what the camera had seen. This node tracks it, on the same 2-D map the
++mission uses, and proposes viewpoints that would frame what is still unseen.
++
++Model (ported from survivor_rca/camera_coverage.py, same test that separated confirmed from missed
++survivors there):
++  * candidate cells: a 0.25 m lattice over the map frame; a cell is a candidate when its centre is
++    known-free on the occupancy grid and no occupied cell lies within cell_clearance_m (the
++    survivor placement rule keeps people >= 0.49 m from walls; the study used 0.45 m from the TRUE
++    wall faces; mapped walls are thickened by 0.07 m median / 0.19 m p99 (run 20261127_213153),
++    so the default on the map is 0.30 m);
++  * reachable = in the same free-space component as the drone: lattice cells whose centre is
++    free with no occupied cell within reach_clearance_m, joined to their 8 neighbours when the
++    segment between the centres is free on the grid (a thin wall between two corridors does not
++    connect them);
++  * a cell is FRAMED on a tick when a person-sized target there -- a vertical segment
++    target_z_min_m..target_z_max_m above the floor plus its two edges +-target_half_width_m at
++    mid height, perpendicular to the view -- projects fully inside the image with margin_px,
++    spans >= min_box_px vertically, lies <= max_range_m away horizontally (min_range_m, default
++    0, is an optional extra gate; the framing itself rules out close cells), and the centre and
++    both edges are in 2-D line of sight on the occupancy grid (unknown = blocking);
++  * a cell counts as framed once it has been framed on >= min_ticks ticks (the detector needs
++    three detections to confirm a survivor).
++
++Inputs: the occupancy grid (default /map_2d, nav_msgs/OccupancyGrid, frame `world`), the camera
++pose from TF (map frame <- camera_link: x optical axis, y left, z up, the frame
++survivor_detector.py back-projects in), intrinsics from camera_info (fallback: the configured
++FOV). Ticks run at tick_hz (5 Hz = detector rate).
++
++Outputs, std_msgs/String JSON at publish_hz (no new message types):
++  /camera_coverage/status {"t", "frame", "free_cells", "framed_cells", "framed_pct",
++                           "reachable_unframed"}
++  /camera_coverage/goals  {"t", "frame", "goals": [{"x", "y", "yaw", "gain", "tx", "ty"}, ...]}
++Goal coordinates are in output_frame (default camera_init: x north, y west, the frame the mission
++tree's routes, pose cache and wall map use); "frame" says which frame was actually used (the map
++frame if the TF to output_frame is missing). yaw is the heading (rad, output frame) that faces
++the target (tx, ty); gain = unframed cells the framed test passes from that pose with the
++camera's mount pitch (from the base_link -> camera_link TF, so the simulation's 25 deg SDF chain
++and the real drone's hardware.yaml mount are used as they are; config fallback), level body, at
++the current camera height.
++
++Everything below the ROS section is ROS-free and unit-tested (test/test_camera_coverage.py).
++Cost is capped per tick (max_cells_per_tick = line-of-sight checks, nearest first) and per goal
++pass (max_gain_evals, goal_budget_s).
++"""
++import json
++import math
++import threading
++import time
++
++import numpy as np
++
++UNKNOWN, FREE, OCC = 2, 0, 1
++
++
++# ------------------------------------------------------------------------------------ core
++class Intrinsics(object):
++    def __init__(self, fx, fy, cx, cy, width, height):
++        self.fx, self.fy, self.cx, self.cy = float(fx), float(fy), float(cx), float(cy)
++        self.w, self.h = int(width), int(height)
++
++    @classmethod
++    def from_fov(cls, width, height, hfov_rad):
++        f = (width / 2.0) / math.tan(hfov_rad / 2.0)
++        return cls(f, f, width / 2.0, height / 2.0, width, height)
++
++    def __repr__(self):
++        return 'Intrinsics(fx %.1f fy %.1f cx %.1f cy %.1f %dx%d)' % (
++            self.fx, self.fy, self.cx, self.cy, self.w, self.h)
++
++
++def camera_rotation(yaw, pitch_down, roll=0.0):
++    """camera_link (x optical axis, y left, z up) -> map rotation for a level body:
++    Rz(yaw) Ry(pitch) Rx(roll); ROS convention, positive pitch turns +x towards -z (lens down)."""
++    cy_, sy = math.cos(yaw), math.sin(yaw)
++    cp, sp = math.cos(pitch_down), math.sin(pitch_down)
++    cr, sr = math.cos(roll), math.sin(roll)
++    Rz = np.array([[cy_, -sy, 0.0], [sy, cy_, 0.0], [0.0, 0.0, 1.0]])
++    Ry = np.array([[cp, 0.0, sp], [0.0, 1.0, 0.0], [-sp, 0.0, cp]])
++    Rx = np.array([[1.0, 0.0, 0.0], [0.0, cr, -sr], [0.0, sr, cr]])
++    return Rz.dot(Ry).dot(Rx)
++
++
++def quat_to_R(x, y, z, w):
++    return np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
++                     [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
++                     [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)]])
++
++
++def project(R, c, P, K):
++    """Map points P (N x 3) seen from a camera at c with camera_link->map rotation R ->
++    (u, v, depth). Upright image: u grows to the right (-y), v grows down (-z). The sim image is
++    rolled 180 deg; the framed test is symmetric about the image centre, so it does not care."""
++    d = (P - c).dot(R)                      # rows = R^T (p - c), camera_link coordinates
++    fwd = d[:, 0]
++    with np.errstate(divide='ignore', invalid='ignore'):
++        u = K.cx - K.fx * d[:, 1] / fwd
++        v = K.cy - K.fy * d[:, 2] / fwd
++    return u, v, fwd
++
++
++class OccGrid(object):
++    """2-D occupancy grid in its own frame. state: FREE / OCC / UNKNOWN (row = y, col = x)."""
++
++    def __init__(self, state, res, ox, oy):
++        self.state = np.asarray(state, dtype=np.uint8)
++        self.block = self.state != FREE        # unknown counts as blocking
++        self.res, self.ox, self.oy = float(res), float(ox), float(oy)
++        self.h, self.w = self.state.shape
++
++    @classmethod
++    def from_values(cls, values, width, height, res, ox, oy, occ_thresh=50, free_thresh=25):
++        v = np.asarray(values, dtype=np.int16).reshape(height, width)
++        st = np.full(v.shape, UNKNOWN, np.uint8)
++        st[(v >= 0) & (v <= free_thresh)] = FREE
++        st[v >= occ_thresh] = OCC
++        return cls(st, res, ox, oy)
++
++    def ij(self, x, y):
++        j = np.floor((np.asarray(x) - self.ox) / self.res).astype(np.int64)
++        i = np.floor((np.asarray(y) - self.oy) / self.res).astype(np.int64)
++        ok = (i >= 0) & (i < self.h) & (j >= 0) & (j < self.w)
++        return i, j, ok
++
++    def lookup(self, x, y, grid, outside):
++        i, j, ok = self.ij(x, y)
++        out = np.full(np.shape(i), outside, dtype=grid.dtype)
++        out[ok] = grid[i[ok], j[ok]]
++        return out
++
++    def is_free(self, x, y):
++        return self.lookup(x, y, self.state, UNKNOWN) == FREE
++
++    def blocked(self, x, y):
++        return self.lookup(x, y, self.block, True)
++
++    def disk(self, radius):
++        n = int(math.ceil(radius / self.res))
++        di, dj = np.mgrid[-n:n + 1, -n:n + 1]
++        keep = np.hypot(di, dj) * self.res <= radius + 1e-9
++        return di[keep], dj[keep]
++
++    def clear_of(self, x, y, radius, grid):
++        """True where no `grid` cell lies within radius of (x, y); outside the map counts as hit."""
++        x, y = np.asarray(x, float), np.asarray(y, float)
++        if x.size == 0:
++            return np.zeros(0, bool)
++        di, dj = self.disk(radius)
++        i, j, _ = self.ij(x, y)
++        I = i[:, None] + di[None, :]
++        J = j[:, None] + dj[None, :]
++        ok = (I >= 0) & (I < self.h) & (J >= 0) & (J < self.w)
++        hit = np.ones(I.shape, bool)
++        hit[ok] = grid[I[ok], J[ok]]
++        return ~hit.any(axis=1)
++
++
++def los_free(grid, ax, ay, bx, by, step=0.05, skip_start=0.15):
++    """2-D line of sight from (ax, ay) (scalars or arrays) to every (bx, by): no blocking cell
++    (occupied or unknown) on the segment. The first skip_start metres are ignored (the drone's
++    own cell is often unknown/inflated), the end point is included."""
++    bx, by = np.asarray(bx, float), np.asarray(by, float)
++    if bx.size == 0:
++        return np.zeros(0, bool)
++    ax = np.broadcast_to(np.asarray(ax, float), bx.shape)
++    ay = np.broadcast_to(np.asarray(ay, float), bx.shape)
++    L = np.hypot(bx - ax, by - ay)
++    step = min(float(step), 0.5 * grid.res)   # never step over a one-cell wall
++    n = int(math.ceil(float(L.max()) / step)) + 1
++    s = np.linspace(0.0, 1.0, max(n, 2))[None, :]
++    X = ax[:, None] + (bx - ax)[:, None] * s
++    Y = ay[:, None] + (by - ay)[:, None] * s
++    hit = grid.blocked(X, Y)
++    hit &= (s * L[:, None]) >= skip_start
++    return ~hit.any(axis=1)
++
++
++DEFAULTS = dict(
++    cell_size_m=0.25, cell_clearance_m=0.30, reach_clearance_m=0.20,
++    target_z_min_m=0.10, target_z_max_m=1.03, target_half_width_m=0.25,
++    margin_px=6, min_box_px=20, min_range_m=0.0, max_range_m=8.0, min_ticks=3,
++    floor_z=0.0, los_step_m=0.05, los_skip_m=0.15, max_cells_per_tick=400,
++    goal_max=10, goal_radius_min_m=1.9, goal_radius_max_m=3.0, goal_radii_count=3,
++    goal_angles=12, goal_clearance_m=0.50, cluster_radius_m=1.0, max_clusters=15,
++    max_vp_per_cluster=8, max_gain_evals=60,
++)
++
++
++def framed_cells(grid, R, c, X, Y, K, p, with_los=True, max_los=None):
++    """Framed test for one camera pose over cells (X, Y) (floor positions, map frame).
++    R: camera_link -> map rotation, c: camera position (map frame), K: Intrinsics,
++    p: dict with the DEFAULTS keys. max_los: at most this many cells (the nearest) that pass the
++    image test get the line-of-sight check; the rest count as not framed this time.
++    Returns a bool mask."""
++    X, Y = np.asarray(X, float), np.asarray(Y, float)
++    n = X.size
++    if n == 0:
++        return np.zeros(0, bool)
++    dx, dy = X - c[0], Y - c[1]
++    r = np.hypot(dx, dy)
++    ok = (r >= p['min_range_m']) & (r <= p['max_range_m'])
++    idx = np.flatnonzero(ok)
++    if idx.size == 0:
++        return np.zeros(n, bool)
++    x, y, rr = X[idx], Y[idx], np.maximum(r[idx], 1e-6)
++    ux, uy = -dy[idx] / rr, dx[idx] / rr          # horizontal, perpendicular to the view line
++    fz = p['floor_z']
++    zb, zt = fz + p['target_z_min_m'], fz + p['target_z_max_m']
++    zm = 0.5 * (zb + zt)
++    hw = p['target_half_width_m']
++    m = len(idx)
++    P = np.empty((4 * m, 3))
++    P[0:m, 0], P[0:m, 1], P[0:m, 2] = x, y, zb
++    P[m:2 * m, 0], P[m:2 * m, 1], P[m:2 * m, 2] = x, y, zt
++    P[2 * m:3 * m, 0], P[2 * m:3 * m, 1], P[2 * m:3 * m, 2] = x + ux * hw, y + uy * hw, zm
++    P[3 * m:, 0], P[3 * m:, 1], P[3 * m:, 2] = x - ux * hw, y - uy * hw, zm
++    u, v, f = project(R, np.asarray(c, float), P, K)
++    mg = p['margin_px']
++    with np.errstate(invalid='ignore'):
++        inm = (f > 0.05) & (u >= mg) & (u < K.w - mg) & (v >= mg) & (v < K.h - mg)
++    inm = inm.reshape(4, m).all(axis=0)
++    vb, vt = v[0:m], v[m:2 * m]
++    with np.errstate(invalid='ignore'):
++        inm &= np.abs(vb - vt) >= p['min_box_px']
++    sel = np.flatnonzero(inm)
++    out = np.zeros(n, bool)
++    if sel.size == 0:
++        return out
++    if max_los is not None and sel.size > int(max_los):
++        sel = sel[np.argsort(rr[sel], kind='stable')[:int(max_los)]]
++    if with_los:
++        st, sk = p['los_step_m'], p['los_skip_m']
++        xs, ys = x[sel], y[sel]
++        exs, eys = ux[sel] * hw, uy[sel] * hw
++        L = los_free(grid, c[0], c[1], xs, ys, st, sk)
++        if L.any():
++            s2 = np.flatnonzero(L)
++            L2 = los_free(grid, c[0], c[1], xs[s2] + exs[s2], ys[s2] + eys[s2], st, sk) & \
++                los_free(grid, c[0], c[1], xs[s2] - exs[s2], ys[s2] - eys[s2], st, sk)
++            L[s2] = L2
++        sel = sel[L]
++    out[idx[sel]] = True
++    return out
++
++
++def candidate_cells(grid, cell, clearance):
++    """Lattice cell centres ((k + 0.5) * cell in the map frame) that are known-free with no
++    occupied cell within `clearance`. Returns (X, Y, keys) with integer lattice keys (kx, ky)."""
++    x0 = math.floor(grid.ox / cell)
++    x1 = math.ceil((grid.ox + grid.w * grid.res) / cell)
++    y0 = math.floor(grid.oy / cell)
++    y1 = math.ceil((grid.oy + grid.h * grid.res) / cell)
++    KX, KY = np.meshgrid(np.arange(x0, x1), np.arange(y0, y1))
++    KX, KY = KX.ravel(), KY.ravel()
++    X, Y = (KX + 0.5) * cell, (KY + 0.5) * cell
++    f = grid.is_free(X, Y)
++    KX, KY, X, Y = KX[f], KY[f], X[f], Y[f]
++    if clearance > 0 and X.size:
++        c = grid.clear_of(X, Y, clearance, grid.state == OCC)
++        KX, KY, X, Y = KX[c], KY[c], X[c], Y[c]
++    return X, Y, np.stack([KX, KY], axis=1).astype(np.int64)
++
++
++def _key1(k):
++    return k[:, 0] * 1000003 + k[:, 1]
++
++
++def lattice_labels(grid, cell, clearance):
++    """Free-space components on the cell lattice. Nodes: lattice cells whose centre is free with
++    no occupied grid cell within `clearance`; edges: 8-neighbours whose centre-to-centre segment
++    crosses only free grid cells. Returns (sorted node keys as _key1, node X, node Y, labels)."""
++    X, Y, keys = candidate_cells(grid, cell, clearance)
++    k1 = _key1(keys)
++    order = np.argsort(k1)
++    k1, X, Y, keys = k1[order], X[order], Y[order], keys[order]
++    n = k1.size
++    parent = np.arange(n)
++
++    def find(i):
++        while parent[i] != i:
++            parent[i] = parent[parent[i]]
++            i = parent[i]
++        return i
++
++    if n:
++        for da, db in ((1, 0), (0, 1), (1, 1), (1, -1)):
++            nb = _key1(keys + np.array([da, db]))
++            pos = np.clip(np.searchsorted(k1, nb), 0, n - 1)
++            has = np.flatnonzero(k1[pos] == nb)
++            if has.size == 0:
++                continue
++            j = pos[has]
++            steps = int(math.ceil(math.hypot(da, db) * cell / (0.5 * grid.res))) + 1
++            s = np.linspace(0.0, 1.0, steps)[None, :]
++            SX = X[has, None] + (X[j] - X[has])[:, None] * s
++            SY = Y[has, None] + (Y[j] - Y[has])[:, None] * s
++            ok = ~grid.blocked(SX, SY).any(axis=1)
++            for a, b in zip(has[ok], j[ok]):
++                ra, rb = find(a), find(b)
++                if ra != rb:
++                    parent[ra] = rb
++    labels = np.array([find(i) for i in range(n)], dtype=np.int64)
++    return k1, X, Y, labels
++
++
++def cluster(X, Y, radius, max_clusters):
++    """Greedy leader clustering, one re-centring pass. Returns a list of index arrays,
++    largest first."""
++    rem = np.ones(X.size, bool)
++    out = []
++    while rem.any() and len(out) < 4 * max_clusters:
++        i = int(np.flatnonzero(rem)[0])
++        d = np.hypot(X - X[i], Y - Y[i])
++        mem = rem & (d <= radius)
++        mx, my = X[mem].mean(), Y[mem].mean()
++        mem = rem & (np.hypot(X - mx, Y - my) <= radius)
++        if not mem[i]:
++            mem[i] = True
++        out.append(np.flatnonzero(mem))
++        rem &= ~mem
++    out.sort(key=len, reverse=True)
++    return out[:max_clusters]
++
++
++class CoverageCore(object):
++    """Framed-cell bookkeeping. Counts survive map updates: they are keyed by lattice cell."""
++
++    def __init__(self, params=None):
++        self.p = dict(DEFAULTS)
++        if params:
++            self.p.update(params)
++        self.grid = None
++        self.X = self.Y = np.zeros(0)
++        self.keys = np.zeros((0, 2), np.int64)
++        self.count = np.zeros(0, np.int32)
++        self._mem_k = np.zeros(0, np.int64)    # every cell ever counted (sorted key) -> count
++        self._mem_c = np.zeros(0, np.int32)
++        self._nk = np.zeros(0, np.int64)          # free-space lattice nodes (reachability)
++        self._nx = self._ny = np.zeros(0)
++        self._nl = np.zeros(0, np.int64)
++        self._cand_label = np.zeros(0, np.int64)
++
++    # --- map
++    def set_grid(self, grid):
++        self._remember()
++        self.grid = grid
++        self.X, self.Y, self.keys = candidate_cells(grid, self.p['cell_size_m'], self.p['cell_clearance_m'])
++        self.count = np.zeros(self.X.size, np.int32)
++        self._nk, self._nx, self._ny, self._nl = lattice_labels(
++            grid, self.p['cell_size_m'], min(self.p['reach_clearance_m'], self.p['cell_clearance_m']))
++        pos = np.clip(np.searchsorted(self._nk, _key1(self.keys)), 0, max(self._nk.size - 1, 0))
++        self._cand_label = np.where(self._nk[pos] == _key1(self.keys), self._nl[pos], -1) \
++            if self._nk.size else np.full(self.X.size, -1, np.int64)
++        if self._mem_k.size and self.X.size:
++            k = _key1(self.keys)
++            pos = np.searchsorted(self._mem_k, k)
++            pos = np.clip(pos, 0, self._mem_k.size - 1)
++            hit = self._mem_k[pos] == k
++            self.count[hit] = self._mem_c[pos[hit]]
++
++    def _remember(self):
++        if self.X.size == 0:
++            return
++        k = _key1(self.keys)
++        nz = self.count > 0
++        allk = np.concatenate([self._mem_k, k[nz]])
++        allc = np.concatenate([self._mem_c, self.count[nz]])
++        if allk.size == 0:
++            return
++        order = np.lexsort((-allc, allk))          # per key, the highest count first
++        allk, allc = allk[order], allc[order]
++        first = np.ones(allk.size, bool)
++        first[1:] = allk[1:] != allk[:-1]
++        self._mem_k, self._mem_c = allk[first], allc[first]
++
++    # --- per tick
++    def tick(self, R, c, K):
++        """Count one camera pose. Only cells not yet framed are tested; the image test runs on
++        all of them in range, the line-of-sight check on at most max_cells_per_tick (nearest).
++        Returns the number of cells tested."""
++        if self.grid is None or self.X.size == 0:
++            return 0
++        need = self.count < self.p['min_ticks']
++        r = np.hypot(self.X - c[0], self.Y - c[1])
++        need &= (r >= self.p['min_range_m']) & (r <= self.p['max_range_m'])
++        idx = np.flatnonzero(need)
++        if idx.size == 0:
++            return 0
++        f = framed_cells(self.grid, R, c, self.X[idx], self.Y[idx], K, self.p,
++                         max_los=int(self.p['max_cells_per_tick']))
++        self.count[idx[f]] += 1
++        return int(idx.size)
++
++    # --- summaries
++    def framed_mask(self):
++        return self.count >= self.p['min_ticks']
++
++    def status(self, drone_xy=None):
++        n = int(self.X.size)
++        fm = self.framed_mask()
++        m = int(fm.sum())
++        reach = self.reachable(drone_xy) if drone_xy is not None else np.ones(n, bool)
++        return dict(free_cells=n, framed_cells=m,
++                    framed_pct=round(100.0 * m / n, 2) if n else 0.0,
++                    reachable_unframed=int((reach & ~fm).sum()))
++
++    def reachable(self, drone_xy):
++        if self.X.size == 0:
++            return np.zeros(0, bool)
++        # the drone's component = that of the free-space node nearest to it (its own lattice cell
++        # may be unknown under the body or too close to a wall)
++        if self._nk.size == 0:
++            return np.zeros(self.X.size, bool)
++        i = int(np.argmin(np.hypot(self._nx - drone_xy[0], self._ny - drone_xy[1])))
++        return self._cand_label == self._nl[i]
++
++    # --- viewpoints
++    def goals(self, drone_xy, cam_z, pitch_down, K, budget_s=None):
++        """Up to goal_max viewpoints (x, y, yaw, gain, tx, ty) in the map frame, sorted by gain."""
++        p, g = self.p, self.grid
++        if g is None or self.X.size == 0:
++            return []
++        t0 = time.time()
++        reach = self.reachable(drone_xy)
++        un = np.flatnonzero(reach & ~self.framed_mask())
++        if un.size == 0:
++            return []
++        UX, UY = self.X[un], self.Y[un]
++        cl = cluster(UX, UY, p['cluster_radius_m'], p['max_clusters'])
++        nr = max(int(p['goal_radii_count']), 1)
++        radii = np.linspace(p['goal_radius_min_m'], p['goal_radius_max_m'], nr)
++        ang = np.linspace(0.0, 2 * math.pi, int(p['goal_angles']), endpoint=False)
++        RA, AA = np.meshgrid(radii, ang)
++        RA, AA = RA.ravel(), AA.ravel()
++        blockgrid = g.block
++        evals, out = 0, []
++        for members in cl:
++            if evals >= p['max_gain_evals'] or (budget_s and time.time() - t0 > budget_s):
++                break
++            mx, my = UX[members].mean(), UY[members].mean()
++            k = members[np.argmin(np.hypot(UX[members] - mx, UY[members] - my))]
++            tx, ty = float(UX[k]), float(UY[k])
++            vx, vy = tx + RA * np.cos(AA), ty + RA * np.sin(AA)
++            okv = g.is_free(vx, vy)
++            if okv.any():
++                okv[okv] = g.clear_of(vx[okv], vy[okv], p['goal_clearance_m'], blockgrid)
++            if okv.any():
++                okv[okv] = los_free(g, vx[okv], vy[okv], np.full(okv.sum(), tx), np.full(okv.sum(), ty),
++                                    p['los_step_m'], p['los_skip_m'])
++            cand = np.flatnonzero(okv)
++            if cand.size == 0:
++                continue
++            if cand.size > p['max_vp_per_cluster']:
++                cand = cand[np.linspace(0, cand.size - 1, int(p['max_vp_per_cluster'])).astype(int)]
++            best = None
++            for i in cand:
++                if evals >= p['max_gain_evals'] or (budget_s and time.time() - t0 > budget_s):
++                    break
++                yaw = math.atan2(ty - vy[i], tx - vx[i])
++                R = camera_rotation(yaw, pitch_down)
++                c = (float(vx[i]), float(vy[i]), float(cam_z))
++                near = np.flatnonzero(np.hypot(UX - c[0], UY - c[1]) <= p['max_range_m'])
++                gain = int(framed_cells(g, R, c, UX[near], UY[near], K, p).sum()) if near.size else 0
++                evals += 1
++                if best is None or gain > best[3]:
++                    best = (float(vx[i]), float(vy[i]), yaw, gain, tx, ty)
++            if best is not None and best[3] > 0:
++                out.append(best)
++        out.sort(key=lambda b: -b[3])
++        return out[:int(p['goal_max'])]
++
++
++def transform_goals(goals, tx, ty, yaw):
++    """2-D rigid transform (map frame -> output frame) of goal tuples."""
++    c, s = math.cos(yaw), math.sin(yaw)
++    res = []
++    for (x, y, h, gain, gx, gy) in goals:
++        res.append(dict(x=round(c * x - s * y + tx, 3), y=round(s * x + c * y + ty, 3),
++                        yaw=round(math.atan2(math.sin(h + yaw), math.cos(h + yaw)), 4),
++                        gain=int(gain),
++                        tx=round(c * gx - s * gy + tx, 3), ty=round(s * gx + c * gy + ty, 3)))
++    return res
++
++
++# ------------------------------------------------------------------------------------ ROS
++class TrackerNode(object):
++    def __init__(self):
++        import rospy
++        import tf2_ros
++        from nav_msgs.msg import OccupancyGrid
++        from sensor_msgs.msg import CameraInfo
++        from std_msgs.msg import String
++        self.rospy = rospy
++
++        def P(name, default):
++            return rospy.get_param('~' + name, rospy.get_param('/nidar/camera_coverage/' + name, default))
++
++        self.enabled = bool(P('enabled', True))
++        params = {k: P(k, v) for k, v in DEFAULTS.items()}
++        self.core = CoverageCore(params)
++        self.map_topic = P('map_topic', '/map_2d')
++        self.camera_frame = P('camera_frame', 'camera_link')
++        self.output_frame = P('output_frame', 'camera_init')
++        self.tick_hz = float(P('tick_hz', 5.0))
++        self.publish_hz = float(P('publish_hz', 1.0))
++        self.goal_period = float(P('goal_period_s', 2.0))
++        self.goal_budget = float(P('goal_budget_s', 0.06))
++        self.map_period = float(P('map_update_period_s', 5.0))
++        self.log_period = float(P('log_period_s', 20.0))
++        self.max_tf_age = float(P('max_tf_age_s', 0.5))
++        self.min_cam_h = float(P('min_camera_height_m', 0.5))
++        self.occ_thresh = int(P('occupied_threshold', 50))
++        self.free_thresh = int(P('free_threshold', 25))
++        self.cam_h_default = float(P('camera_height_m', 1.2))
++        self.base_frame = P('base_frame', 'base_link')
++        # Goal-pass camera pitch (deg, + = lens down). 'auto' (default): measured once from the
++        # base_link -> camera_link TF (detector.launch's SDF chain in the simulation,
++        # hw_static_tf.py from hardware.yaml on the real drone); until then the config value.
++        pitch = P('goal_camera_pitch_deg', 'auto')
++        self.pitch_from_tf = pitch in (None, '', 'auto')
++        if self.pitch_from_tf:
++            if rospy.has_param('/hardware/camera/mount/pitch'):
++                pitch = float(rospy.get_param('/hardware/camera/mount/pitch'))   # + = down
++            else:
++                pitch = -float(rospy.get_param('/nidar/camera/mount/pitch_deg', -25.0))  # - = down
++        self.pitch_down = math.radians(float(pitch))
++        self.K = self._fallback_K()
++        self._have_info = False
++        self.lock = threading.Lock()
++        self._map_msg, self._map_used_t = None, -1e9
++        self._goals, self._goals_frame, self._goal_t = [], None, -1e9
++        self._last_pub, self._last_log = -1e9, -1e9
++        self._cam, self._cam_t = None, None
++        self.stats = dict(ticks=0, tick_ms=[], goal_ms=0.0, map_ms=0.0)
++        self.tfbuf = tf2_ros.Buffer(rospy.Duration(10.0))
++        self.tfl = tf2_ros.TransformListener(self.tfbuf)
++        self.pub_status = rospy.Publisher('/camera_coverage/status', String, queue_size=2, latch=True)
++        self.pub_goals = rospy.Publisher('/camera_coverage/goals', String, queue_size=2, latch=True)
++        self.String = String
++        if not self.enabled:
++            rospy.loginfo('[camera_coverage] disabled (~enabled false)')
++            return
++        # raw bytes; decoded only when used (every map_update_period_s), as mission_bt_node does
++        self.OccupancyGrid = OccupancyGrid
++        rospy.Subscriber(self.map_topic, rospy.AnyMsg, self._map_cb, queue_size=1, buff_size=2 ** 24)
++        rospy.Subscriber(P('camera_info_topic', '/camera/camera_info'), CameraInfo, self._info_cb,
++                         queue_size=1)
++        rospy.Timer(rospy.Duration(1.0 / self.tick_hz), self._tick)
++        rospy.loginfo('[camera_coverage] map %s, camera %s, output frame %s, pitch %.1f deg down, %r',
++                      self.map_topic, self.camera_frame, self.output_frame,
++                      math.degrees(self.pitch_down), self.K)
++
++    def _fallback_K(self):
++        rp = self.rospy
++        if rp.has_param('/hardware/camera/width'):
++            return Intrinsics.from_fov(int(rp.get_param('/hardware/camera/width')),
++                                       int(rp.get_param('/hardware/camera/height')),
++                                       math.radians(float(rp.get_param('/hardware/camera/horizontal_fov_deg', 81.0))))
++        return Intrinsics.from_fov(int(rp.get_param('/nidar/camera/width', 640)),
++                                   int(rp.get_param('/nidar/camera/height', 480)),
++                                   float(rp.get_param('/nidar/camera/horizontal_fov_rad', 1.4137)))
++
++    def _info_cb(self, m):
++        if m.K[0] > 0 and m.width > 0:
++            K = Intrinsics(m.K[0], m.K[4], m.K[2], m.K[5], m.width, m.height)
++            with self.lock:
++                if not self._have_info:
++                    self.rospy.loginfo('[camera_coverage] intrinsics from camera_info: %r', K)
++                self.K, self._have_info = K, True
++
++    def _map_cb(self, m):
++        with self.lock:
++            self._map_msg = m
++
++    def _update_map(self, now):
++        raw = self._map_msg
++        if raw is None or now - self._map_used_t < self.map_period:
++            return
++        self._map_used_t = now
++        m = self.OccupancyGrid()
++        m.deserialize_numpy(raw._buff, np)      # data -> numpy int8 array, no per-cell tuple
++        q = m.info.origin.orientation
++        if abs(q.z) > 1e-3 or abs(q.x) > 1e-3 or abs(q.y) > 1e-3:
++            self.rospy.logwarn_throttle(60.0, '[camera_coverage] rotated map origin not supported')
++            return
++        t0 = time.time()
++        data = np.frombuffer(m.data, np.int8) if isinstance(m.data, (bytes, bytearray)) \
++            else np.asarray(m.data, dtype=np.int8)
++        g = OccGrid.from_values(data, m.info.width, m.info.height, m.info.resolution,
++                                m.info.origin.position.x, m.info.origin.position.y,
++                                self.occ_thresh, self.free_thresh)
++        self.map_frame = m.header.frame_id or 'world'
++        self.core.set_grid(g)
++        self.stats['map_ms'] = 1e3 * (time.time() - t0)
++
++    def _pitch_from_tf(self):
++        """Once: the camera's mount pitch from base_link -> camera_link (+ = lens down)."""
++        try:
++            tr = self.tfbuf.lookup_transform(self.base_frame, self.camera_frame, self.rospy.Time(0))
++        except Exception:
++            return
++        q = tr.transform.rotation
++        R = quat_to_R(q.x, q.y, q.z, q.w)
++        self.pitch_down = math.asin(max(-1.0, min(1.0, -R[2, 0])))   # optical axis z = -sin(pitch)
++        self.pitch_from_tf = False
++        self.rospy.loginfo('[camera_coverage] camera pitch from TF %s -> %s: %.1f deg down',
++                           self.base_frame, self.camera_frame, math.degrees(self.pitch_down))
++
++    def _camera_pose(self):
++        rp = self.rospy
++        try:
++            tr = self.tfbuf.lookup_transform(self.map_frame, self.camera_frame, rp.Time(0))
++        except Exception as e:
++            rp.logwarn_throttle(30.0, '[camera_coverage] no TF %s -> %s: %s', self.camera_frame,
++                                self.map_frame, e)
++            return None
++        st = tr.header.stamp.to_sec()
++        if st > 0 and rp.Time.now().to_sec() - st > self.max_tf_age:
++            return None
++        q, t = tr.transform.rotation, tr.transform.translation
++        return quat_to_R(q.x, q.y, q.z, q.w), np.array([t.x, t.y, t.z])
++
++    def _tick(self, _evt):
++        rp = self.rospy
++        now = rp.Time.now().to_sec()
++        with self.lock:
++            K = self.K
++        self._update_map(now)
++        if self.core.grid is None:
++            return
++        if self.pitch_from_tf:
++            self._pitch_from_tf()
++        pose = self._camera_pose()
++        if pose is not None:
++            R, c = pose
++            self._cam = c
++            if c[2] - self.core.p['floor_z'] >= self.min_cam_h:
++                t0 = time.time()
++                self.core.tick(R, c, K)
++                ms = 1e3 * (time.time() - t0)
++                self.stats['ticks'] += 1
++                self.stats['tick_ms'].append(ms)
++        if now - self._goal_t >= self.goal_period and self._cam is not None:
++            self._goal_t = now
++            t0 = time.time()
++            cz = self._cam[2] if self._cam[2] - self.core.p['floor_z'] >= self.min_cam_h \
++                else self.core.p['floor_z'] + self.cam_h_default
++            self._goals = self.core.goals(self._cam[:2], cz, self.pitch_down, K, self.goal_budget)
++            self.stats['goal_ms'] = 1e3 * (time.time() - t0)
++        if now - self._last_pub >= 1.0 / self.publish_hz:
++            self._last_pub = now
++            self._publish(now)
++        if now - self._last_log >= self.log_period:
++            self._last_log = now
++            self._log()
++
++    def _out_tf(self):
++        if self.output_frame in ('', self.map_frame):
++            return self.map_frame, (0.0, 0.0, 0.0)
++        try:
++            tr = self.tfbuf.lookup_transform(self.output_frame, self.map_frame, self.rospy.Time(0))
++        except Exception as e:
++            self.rospy.logwarn_throttle(30.0, '[camera_coverage] no TF %s -> %s (%s); goals stay in %s',
++                                        self.map_frame, self.output_frame, e, self.map_frame)
++            return self.map_frame, (0.0, 0.0, 0.0)
++        q, t = tr.transform.rotation, tr.transform.translation
++        yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
++        return self.output_frame, (t.x, t.y, yaw)
++
++    def _publish(self, now):
++        frame, (tx, ty, yaw) = self._out_tf()
++        st = self.core.status(self._cam[:2] if self._cam is not None else None)
++        self._last_status = st
++        st = dict(t=round(now, 3), frame=frame, **st)
++        self.pub_status.publish(self.String(data=json.dumps(st)))
++        g = dict(t=round(now, 3), frame=frame, goals=transform_goals(self._goals, tx, ty, yaw))
++        self.pub_goals.publish(self.String(data=json.dumps(g)))
++
++    def _log(self):
++        st = getattr(self, '_last_status', None)
++        if st is None:
++            return
++        tm = self.stats['tick_ms'][-200:]
++        self.rospy.loginfo(
++            '[camera_coverage] framed %.1f %% of %d free cells (%d framed), reachable unframed %d, '
++            'goals %d (best gain %d) | tick %.1f ms avg %.1f max, goals %.0f ms, map %.0f ms',
++            st['framed_pct'], st['free_cells'], st['framed_cells'], st['reachable_unframed'],
++            len(self._goals), self._goals[0][3] if self._goals else 0,
++            float(np.mean(tm)) if tm else 0.0, float(np.max(tm)) if tm else 0.0,
++            self.stats['goal_ms'], self.stats['map_ms'])
++        self.stats['tick_ms'] = tm[-50:]
++
++
++def main():
++    import rospy
++    rospy.init_node('camera_coverage_tracker')
++    TrackerNode()
++    rospy.spin()
++
++
++if __name__ == '__main__':
++    main()
+diff -ruN -x __pycache__ orig/catkin_ws/src/nidar_perception/test/test_camera_coverage.py new/catkin_ws/src/nidar_perception/test/test_camera_coverage.py
+--- orig/catkin_ws/src/nidar_perception/test/test_camera_coverage.py	1970-01-01 00:00:00.000000000 +0000
++++ new/catkin_ws/src/nidar_perception/test/test_camera_coverage.py	2026-11-28 21:02:57.799787858 +0000
+@@ -0,0 +1,262 @@
++#!/usr/bin/env python3
++"""Unit tests for the camera coverage tracker's ROS-free core (scripts/camera_coverage_tracker.py).
++
++Run (no simulator; numpy only, the survivor_detector cross-check needs a sourced ROS environment):
++    python3 -m unittest discover -s catkin_ws/src/nidar_perception/test -v
++"""
++import math
++import os
++import sys
++import unittest
++
++import numpy as np
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++sys.path.insert(0, os.path.join(HERE, '..', 'scripts'))
++
++import camera_coverage_tracker as cc  # noqa: E402
++
++K = cc.Intrinsics.from_fov(640, 480, 1.4137)          # the sim A8 mini: f = 374.7 px
++P = dict(cc.DEFAULTS)
++PITCH25 = math.radians(25.0)
++
++
++def open_grid(size=20.0, res=0.05, origin=-10.0):
++    n = int(round(size / res))
++    return cc.OccGrid(np.full((n, n), cc.FREE, np.uint8), res, origin, origin)
++
++
++def put(grid, x0, x1, y0, y1, value):
++    """Set a world-aligned rectangle of the grid to `value`."""
++    j0, j1 = int((x0 - grid.ox) / grid.res), int(math.ceil((x1 - grid.ox) / grid.res))
++    i0, i1 = int((y0 - grid.oy) / grid.res), int(math.ceil((y1 - grid.oy) / grid.res))
++    st = grid.state.copy()
++    st[i0:i1, j0:j1] = value
++    return cc.OccGrid(st, grid.res, grid.ox, grid.oy)
++
++
++def study_framed(cam, yaw, pitch, X, Y, p=P, k=K):
++    """Independent re-implementation of survivor_rca/survivor_vis.project + camera_coverage's image
++    test (body FRD / NED frames, level body, no line of sight)."""
++    out = []
++    for x, y in zip(X, Y):
++        dx, dy = x - cam[0], y - cam[1]
++        r = math.hypot(dx, dy)
++        if r > p['max_range_m'] or r < p['min_range_m']:
++            out.append(False)
++            continue
++        ux, uy = -dy / r, dx / r
++        pts = [(x, y, p['target_z_min_m']), (x, y, p['target_z_max_m']),
++               (x + ux * p['target_half_width_m'], y + uy * p['target_half_width_m'], 0.5 * (p['target_z_min_m'] + p['target_z_max_m'])),
++               (x - ux * p['target_half_width_m'], y - uy * p['target_half_width_m'], 0.5 * (p['target_z_min_m'] + p['target_z_max_m']))]
++        uv = []
++        ok = True
++        for px, py, pz in pts:
++            # ENU -> body FRD for a level body with ENU heading yaw
++            e, n, u = px - cam[0], py - cam[1], pz - cam[2]
++            fwd_b = e * math.cos(yaw) + n * math.sin(yaw)
++            rgt_b = e * math.sin(yaw) - n * math.cos(yaw)
++            dwn_b = -u
++            c, s = math.cos(pitch), math.sin(pitch)
++            fwd = fwd_b * c + dwn_b * s
++            dwn = -fwd_b * s + dwn_b * c
++            if fwd <= 0.05:
++                ok = False
++                break
++            uu, vv = k.cx + k.fx * rgt_b / fwd, k.cy + k.fy * dwn / fwd
++            m = p['margin_px']
++            ok &= (m <= uu < k.w - m) and (m <= vv < k.h - m)
++            uv.append((uu, vv))
++        if ok:
++            ok = abs(uv[0][1] - uv[1][1]) >= p['min_box_px']
++        out.append(bool(ok))
++    return np.array(out)
++
++
++class Geometry(unittest.TestCase):
++    def test_pitch_25_look_direction(self):
++        R = cc.camera_rotation(0.0, PITCH25)
++        np.testing.assert_allclose(R[:, 0], [math.cos(PITCH25), 0.0, -math.sin(PITCH25)], atol=1e-12)
++
++    def test_project_signs(self):
++        R = np.eye(3)
++        u, v, f = cc.project(R, np.zeros(3), np.array([[2.0, 0, 0], [2.0, -0.5, 0], [2.0, 0, -0.5]]), K)
++        np.testing.assert_allclose([u[0], v[0], f[0]], [K.cx, K.cy, 2.0])
++        self.assertGreater(u[1], K.cx)     # camera -y = image right
++        self.assertGreater(v[2], K.cy)     # camera -z = image down
++
++    def test_matches_survivor_detector_ray_model(self):
++        try:
++            import survivor_detector as sd
++        except Exception as e:  # pragma: no cover - needs a sourced ROS env
++            self.skipTest('survivor_detector not importable: %s' % e)
++        Km = np.array([[K.fx, 0, K.cx], [0, K.fy, K.cy], [0, 0, 1.0]])
++        for (uu, vv) in ((100.0, 50.0), (500.0, 400.0), (320.0, 240.0)):
++            ray = np.asarray(sd.pixel_ray_camera_link(uu, vv, Km), float)
++            u, v, _ = cc.project(np.eye(3), np.zeros(3), (3.0 * ray / ray[0])[None, :], K)
++            np.testing.assert_allclose([u[0], v[0]], [uu, vv], atol=1e-6)
++
++    def test_quat_identity_and_yaw(self):
++        np.testing.assert_allclose(cc.quat_to_R(0, 0, 0, 1), np.eye(3))
++        s = math.sin(math.pi / 4)
++        np.testing.assert_allclose(cc.quat_to_R(0, 0, s, s).dot([1, 0, 0]), [0, 1, 0], atol=1e-12)
++
++
++class FramedTest(unittest.TestCase):
++    def setUp(self):
++        self.g = open_grid()
++        self.cam = (0.0, 0.0, 1.5)
++
++    def framed(self, X, Y, yaw=0.0, pitch=PITCH25, g=None):
++        R = cc.camera_rotation(yaw, pitch)
++        return cc.framed_cells(g or self.g, R, self.cam, np.asarray(X, float), np.asarray(Y, float), K, P)
++
++    def test_ahead_framed_behind_and_close_not(self):
++        f = self.framed([3.0, -3.0, 0.5, 9.0], [0.0, 0.0, 0.0, 0.0])
++        self.assertEqual(list(f), [True, False, False, False])
++
++    def test_matches_study_projection_open_field(self):
++        rng = np.random.RandomState(1)
++        X, Y = rng.uniform(-8, 8, 600), rng.uniform(-8, 8, 600)
++        for yaw, pitch in ((0.3, math.radians(15.0)), (-2.0, PITCH25), (1.2, math.radians(35.0))):
++            mine = self.framed(X, Y, yaw=yaw, pitch=pitch)
++            ref = study_framed(self.cam, yaw, pitch, X, Y)
++            self.assertGreater(ref.sum(), 10)
++            np.testing.assert_array_equal(mine, ref)
++
++    def test_steeper_pitch_frames_closer(self):
++        # 25 deg down frames a seated person closer to the drone than 15 deg did
++        xs = np.arange(0.5, 4.0, 0.05)
++        f15 = self.framed(xs, np.zeros_like(xs), pitch=math.radians(15.0))
++        f25 = self.framed(xs, np.zeros_like(xs), pitch=PITCH25)
++        self.assertLess(xs[f25.argmax()], xs[f15.argmax()])
++
++    def test_wall_blocks(self):
++        g = put(self.g, 1.5, 1.55, -2.0, 2.0, cc.OCC)
++        self.assertEqual(list(self.framed([3.0], [0.0], g=g)), [False])
++
++    def test_unknown_blocks(self):
++        g = put(self.g, 1.5, 1.8, -2.0, 2.0, cc.UNKNOWN)
++        self.assertEqual(list(self.framed([3.0], [0.0], g=g)), [False])
++
++    def test_edge_occlusion_blocks(self):
++        # a thin post hides the left body edge only -> not fully framed
++        g = put(self.g, 1.5, 1.55, 0.10, 0.2, cc.OCC)
++        self.assertEqual(list(self.framed([3.0], [0.0], g=g)), [False])
++
++    def test_one_cell_wall_is_not_stepped_over(self):
++        # los_step_m 0.05 on a 0.05 m grid could hop a one-cell wall at an oblique angle;
++        # the step is capped at half a cell
++        st = np.full((200, 200), cc.FREE, np.uint8)
++        st[:, 100] = cc.OCC                      # one cell thick, x in [5.00, 5.05)
++        g = cc.OccGrid(st, 0.05, 0.0, 0.0)
++        bx = np.array([9.0, 9.0, 4.9])
++        by = np.array([3.3, 1.7, 7.0])
++        self.assertEqual(list(cc.los_free(g, 1.0, 1.0, bx, by, 0.05, 0.0)), [False, False, True])
++
++    def test_max_los_keeps_nearest(self):
++        X = np.array([5.0, 2.5, 3.5])
++        R = cc.camera_rotation(0.0, PITCH25)
++        f = cc.framed_cells(self.g, R, self.cam, X, np.zeros(3), K, P, max_los=1)
++        self.assertEqual(list(f), [False, True, False])
++
++
++class Core(unittest.TestCase):
++    def test_from_values_thresholds(self):
++        g = cc.OccGrid.from_values([-1, 0, 25, 26, 50, 100], 6, 1, 0.1, 0, 0)
++        self.assertEqual(list(g.state[0]), [cc.UNKNOWN, cc.FREE, cc.FREE, cc.UNKNOWN, cc.OCC, cc.OCC])
++
++    def test_candidates_respect_clearance_and_unknown(self):
++        g = put(open_grid(), 0.0, 0.05, -10, 10, cc.OCC)
++        g = put(g, -10, -5, -10, 10, cc.UNKNOWN)
++        X, Y, keys = cc.candidate_cells(g, 0.25, 0.45)
++        self.assertTrue(X.size > 0)
++        self.assertFalse(((X > -0.45) & (X < 0.5)).any())
++        self.assertFalse((X < -5).any())
++        np.testing.assert_allclose((X / 0.25 - 0.5), keys[:, 0])
++
++    def test_min_ticks_and_status(self):
++        core = cc.CoverageCore()
++        core.set_grid(open_grid(10.0, 0.05, -5.0))
++        R = cc.camera_rotation(0.0, PITCH25)
++        c = (0.0, 0.0, 1.5)
++        for k in range(3):
++            self.assertEqual(core.status()['framed_cells'], 0)
++            core.tick(R, c, K)
++        st = core.status((0.0, 0.0))
++        self.assertGreater(st['framed_cells'], 20)
++        self.assertEqual(st['free_cells'], core.X.size)
++        self.assertAlmostEqual(st['framed_pct'], round(100.0 * st['framed_cells'] / st['free_cells'], 2))
++        self.assertEqual(st['reachable_unframed'], st['free_cells'] - st['framed_cells'])
++
++    def test_counts_survive_map_update(self):
++        core = cc.CoverageCore()
++        g = open_grid(10.0, 0.05, -5.0)
++        core.set_grid(g)
++        R = cc.camera_rotation(0.0, PITCH25)
++        for _ in range(3):
++            core.tick(R, (0.0, 0.0, 1.5), K)
++        before = core.status()['framed_cells']
++        core.set_grid(put(g, -5, -4, -5, 5, cc.UNKNOWN))     # map changes behind the drone
++        self.assertEqual(core.status()['framed_cells'], before)
++
++    def test_reachable_stops_at_walls(self):
++        g = put(open_grid(10.0, 0.05, -5.0), 1.0, 1.05, -5, 5, cc.OCC)
++        core = cc.CoverageCore()
++        core.set_grid(g)
++        reach = core.reachable((-2.0, 0.0))
++        self.assertTrue(reach[core.X < 0.5].all())
++        self.assertFalse(reach[core.X > 1.5].any())
++        self.assertEqual(core.status((-2.0, 0.0))['reachable_unframed'], int(reach.sum()))
++
++    def test_reachable_through_a_door(self):
++        g = put(open_grid(10.0, 0.05, -5.0), 1.0, 1.05, -5, 5, cc.OCC)
++        g = put(g, 1.0, 1.05, -0.5, 0.5, cc.FREE)          # 1.0 m door
++        core = cc.CoverageCore()
++        core.set_grid(g)
++        reach = core.reachable((-2.0, 0.0))
++        self.assertTrue(reach[core.X > 1.5].all())
++
++    def test_thin_wall_separates_even_without_clearance(self):
++        # with reach_clearance_m 0 lattice nodes sit right next to the wall on both sides and are
++        # 8-neighbours; the centre-to-centre segment check must keep them apart
++        g = put(open_grid(10.0, 0.05, -5.0), 1.0, 1.05, -5, 5, cc.OCC)
++        core = cc.CoverageCore(dict(reach_clearance_m=0.0, cell_clearance_m=0.0))
++        core.set_grid(g)
++        self.assertTrue((np.abs(core.X - 0.875) < 1e-9).any() and (np.abs(core.X - 1.125) < 1e-9).any())
++        reach = core.reachable((-2.0, 0.0))
++        self.assertTrue(reach[core.X < 0.9].all())
++        self.assertFalse(reach[core.X > 1.1].any())
++
++    def test_goals_face_target_and_vanish_when_framed(self):
++        g = open_grid(10.0, 0.05, -5.0)
++        core = cc.CoverageCore(dict(max_gain_evals=400))
++        core.set_grid(g)
++        goals = core.goals((0.0, 0.0), 1.5, PITCH25, K)
++        self.assertTrue(goals)
++        gains = [b[3] for b in goals]
++        self.assertEqual(gains, sorted(gains, reverse=True))
++        for (x, y, yaw, gain, tx, ty) in goals:
++            self.assertGreater(gain, 0)
++            self.assertAlmostEqual(yaw, math.atan2(ty - y, tx - x), places=9)
++            self.assertTrue(g.is_free(np.array([x]), np.array([y]))[0])
++            d = math.hypot(tx - x, ty - y)
++            self.assertTrue(P['goal_radius_min_m'] - 1e-6 <= d <= P['goal_radius_max_m'] + 1e-6)
++            # the target cell itself is framed from the proposed viewpoint
++            R = cc.camera_rotation(yaw, PITCH25)
++            self.assertTrue(cc.framed_cells(g, R, (x, y, 1.5), np.array([tx]), np.array([ty]), K, P)[0])
++        core.count[:] = P['min_ticks']
++        self.assertEqual(core.goals((0.0, 0.0), 1.5, PITCH25, K), [])
++
++    def test_transform_goals(self):
++        out = cc.transform_goals([(1.0, 0.0, 0.0, 5, 2.0, 0.0)], 10.0, 0.0, math.pi / 2)
++        self.assertEqual(set(out[0]), {'x', 'y', 'yaw', 'gain', 'tx', 'ty'})
++        self.assertAlmostEqual(out[0]['x'], 10.0)
++        self.assertAlmostEqual(out[0]['y'], 1.0)
++        self.assertAlmostEqual(out[0]['yaw'], round(math.pi / 2, 4))
++        self.assertAlmostEqual(out[0]['ty'], 2.0)
++        self.assertEqual(out[0]['gain'], 5)
++
++
++if __name__ == '__main__':
++    unittest.main()
+diff -ruN -x __pycache__ orig/scripts/verify_camera_link_axes.py new/scripts/verify_camera_link_axes.py
+--- orig/scripts/verify_camera_link_axes.py	2026-10-03 09:56:01.521768248 +0000
++++ new/scripts/verify_camera_link_axes.py	2026-11-28 20:55:24.454158562 +0000
+@@ -6,7 +6,7 @@
+ camera_link axes as they appear in base_link from the two SDF poses, and prints:
+ 
+     * where each camera_link axis points (in base_link)
+-    * whether the look direction (+X) is the expected -15 deg tilt        (ASSERTED)
++    * whether the look direction (+X) is the expected -25 deg tilt        (ASSERTED)
+     * which way the raw image is oriented                                  (REPORTED)
+ 
+ camera_link is Gazebo's SENSOR frame. Gazebo renders pixels against it with its standard camera
+@@ -40,11 +40,12 @@
+ 
+ # From x500_vlp16.sdf's <sensor name="camera"><pose>...</pose></sensor>,
+ # same RPY format, relative to the camera_link
+-SENSOR_POSE_RPY = (0.0, -0.259724, -3.0715)
++# (-0.259724, -3.0715) = 15 deg down until 2026-11-28; re-solved for the 25 deg A8 mini mount.
++SENSOR_POSE_RPY = (0.0, -0.434251, -3.069862)
+ 
+ # What survivor_detector.py assumes camera_link's +X points at, in base_link.
+-# For a camera tilted -15 deg down and pointing along drone forward:
+-EXPECTED_LOOK = (math.cos(math.radians(15.0)), 0.0, -math.sin(math.radians(15.0)))
++# For a camera tilted 25 deg down and pointing along drone forward:
++EXPECTED_LOOK = (math.cos(math.radians(25.0)), 0.0, -math.sin(math.radians(25.0)))
+ EXPECTED_TOLERANCE = 1e-3
+ 
+ 
+@@ -75,7 +76,7 @@
+     look = R @ np.array([1.0, 0.0, 0.0])
+     err = math.sqrt(sum((look[i] - EXPECTED_LOOK[i]) ** 2 for i in range(3)))
+     print()
+-    print('Expected look direction (from -15 deg tilt): (%.4f, %.4f, %.4f)'
++    print('Expected look direction (from -25 deg tilt): (%.4f, %.4f, %.4f)'
+           % EXPECTED_LOOK)
+     print('Deviation from expected: %.6f' % err)
+ 
+diff -ruN -x __pycache__ orig/simulation/PX4-Autopilot-v1.16.2/Tools/simulation/gazebo-classic/sitl_gazebo-classic/models/airmouse_mid360/airmouse_mid360.sdf new/simulation/PX4-Autopilot-v1.16.2/Tools/simulation/gazebo-classic/sitl_gazebo-classic/models/airmouse_mid360/airmouse_mid360.sdf
+--- orig/simulation/PX4-Autopilot-v1.16.2/Tools/simulation/gazebo-classic/sitl_gazebo-classic/models/airmouse_mid360/airmouse_mid360.sdf	2026-11-25 20:02:57.038721548 +0000
++++ new/simulation/PX4-Autopilot-v1.16.2/Tools/simulation/gazebo-classic/sitl_gazebo-classic/models/airmouse_mid360/airmouse_mid360.sdf	2026-11-28 20:44:37.333358223 +0000
+@@ -151,7 +151,7 @@
+ 
+ 
+     <!-- SIYI A8 mini (survivor detection), same part, orientation and optical axis as on the x500
+-         (forward, 15 deg down; only the translation differs). NOT in the AirMouse CAD: PLACEMENT
++         (forward, 25 deg down; only the translation differs). NOT in the AirMouse CAD: PLACEMENT
+          ASSUMED. Hung under the frame plate (underside STL y 112 = z +0.0127, plate face of the part
+          +0.0113 above the link) on the centre line at x 0.090: its collision box (x 0.064..0.116)
+          stays clear of the range ray and the 14 deg flow cone at x 0.0456. The two front guards meet
+@@ -206,13 +206,13 @@
+                   which together are a 180 deg flip about Y, so the camera also faced
+                   BACKWARDS (azimuth -176 deg).
+              Solved against the link pose actually in use, by requiring the world optical axis
+-             to be (cos15, 0, -sin15):
+-                 R_sensor . x_hat = R_link^-1 . (0.9659, 0, -0.2588)
++             to be (cos25, 0, -sin25)  [was 15 deg until 2026-11-28; 25 deg = the real A8 mini mount]:
++                 R_sensor . x_hat = R_link^-1 . (0.9063, 0, -0.4226)
+              Verified with the real SDF composition Rz(yaw).Ry(pitch).Rx(roll):
+-                 world axis (+0.9659, +0.0000, -0.2588) = elevation -15.0 deg, azimuth 0.0 deg.
++                 world axis (+0.9063, +0.0000, -0.4226) = elevation -25.0 deg, azimuth 0.0 deg.
+              RE-SOLVE THIS IF THE LINK POSE CHANGES: the two are coupled, and a link rotation
+              that looks harmless in the GUI silently re-aims the camera. -->
+-        <pose>0 0 0 0 -0.259724 -3.071500</pose>
++        <pose>0 0 0 0 -0.434251 -3.069862</pose>
+         <always_on>1</always_on>
+         <update_rate>15</update_rate>
+         <visualize>false</visualize>
+diff -ruN -x __pycache__ orig/simulation/PX4-Autopilot-v1.16.2/Tools/simulation/gazebo-classic/sitl_gazebo-classic/models/f450_mid360/f450_mid360.sdf new/simulation/PX4-Autopilot-v1.16.2/Tools/simulation/gazebo-classic/sitl_gazebo-classic/models/f450_mid360/f450_mid360.sdf
+--- orig/simulation/PX4-Autopilot-v1.16.2/Tools/simulation/gazebo-classic/sitl_gazebo-classic/models/f450_mid360/f450_mid360.sdf	2026-11-21 10:34:41.957935681 +0000
++++ new/simulation/PX4-Autopilot-v1.16.2/Tools/simulation/gazebo-classic/sitl_gazebo-classic/models/f450_mid360/f450_mid360.sdf	2026-11-28 20:44:37.335358266 +0000
+@@ -159,7 +159,7 @@
+ 
+ 
+     <!-- SIYI A8 mini (survivor detection), same part, orientation and optical axis as on the x500
+-         (forward, 15 deg down; the sensor pose below is solved for this link rotation, so only the
++         (forward, 25 deg down; the sensor pose below is solved for this link rotation, so only the
+          translation changed). NOT in the F450 CAD: PLACEMENT ASSUMED. Hung under the main frame
+          plate (underside STL y 134 = z -0.0206, plate face of the part +0.0113 above the link) at
+          x 0.125, forward of the battery (x <= 0.065) and of the MTF-01P (x <= 0.089), so its
+@@ -214,13 +214,13 @@
+                   which together are a 180 deg flip about Y, so the camera also faced
+                   BACKWARDS (azimuth -176 deg).
+              Solved against the link pose actually in use, by requiring the world optical axis
+-             to be (cos15, 0, -sin15):
+-                 R_sensor . x_hat = R_link^-1 . (0.9659, 0, -0.2588)
++             to be (cos25, 0, -sin25)  [was 15 deg until 2026-11-28; 25 deg = the real A8 mini mount]:
++                 R_sensor . x_hat = R_link^-1 . (0.9063, 0, -0.4226)
+              Verified with the real SDF composition Rz(yaw).Ry(pitch).Rx(roll):
+-                 world axis (+0.9659, +0.0000, -0.2588) = elevation -15.0 deg, azimuth 0.0 deg.
++                 world axis (+0.9063, +0.0000, -0.4226) = elevation -25.0 deg, azimuth 0.0 deg.
+              RE-SOLVE THIS IF THE LINK POSE CHANGES: the two are coupled, and a link rotation
+              that looks harmless in the GUI silently re-aims the camera. -->
+-        <pose>0 0 0 0 -0.259724 -3.071500</pose>
++        <pose>0 0 0 0 -0.434251 -3.069862</pose>
+         <always_on>1</always_on>
+         <update_rate>15</update_rate>
+         <visualize>false</visualize>
+diff -ruN -x __pycache__ orig/simulation/PX4-Autopilot-v1.16.2/Tools/simulation/gazebo-classic/sitl_gazebo-classic/models/x500_mid360/x500_mid360.sdf new/simulation/PX4-Autopilot-v1.16.2/Tools/simulation/gazebo-classic/sitl_gazebo-classic/models/x500_mid360/x500_mid360.sdf
+--- orig/simulation/PX4-Autopilot-v1.16.2/Tools/simulation/gazebo-classic/sitl_gazebo-classic/models/x500_mid360/x500_mid360.sdf	2026-11-06 17:53:18.022676759 +0000
++++ new/simulation/PX4-Autopilot-v1.16.2/Tools/simulation/gazebo-classic/sitl_gazebo-classic/models/x500_mid360/x500_mid360.sdf	2026-11-28 20:44:37.330358159 +0000
+@@ -262,13 +262,13 @@
+                   which together are a 180 deg flip about Y, so the camera also faced
+                   BACKWARDS (azimuth -176 deg).
+              Solved against the link pose actually in use, by requiring the world optical axis
+-             to be (cos15, 0, -sin15):
+-                 R_sensor . x_hat = R_link^-1 . (0.9659, 0, -0.2588)
++             to be (cos25, 0, -sin25)  [was 15 deg until 2026-11-28; 25 deg = the real A8 mini mount]:
++                 R_sensor . x_hat = R_link^-1 . (0.9063, 0, -0.4226)
+              Verified with the real SDF composition Rz(yaw).Ry(pitch).Rx(roll):
+-                 world axis (+0.9659, +0.0000, -0.2588) = elevation -15.0 deg, azimuth 0.0 deg.
++                 world axis (+0.9063, +0.0000, -0.4226) = elevation -25.0 deg, azimuth 0.0 deg.
+              RE-SOLVE THIS IF THE LINK POSE CHANGES: the two are coupled, and a link rotation
+              that looks harmless in the GUI silently re-aims the camera. -->
+-        <pose>0 0 0 0 -0.259724 -3.071500</pose>
++        <pose>0 0 0 0 -0.434251 -3.069862</pose>
+         <always_on>1</always_on>
+         <update_rate>15</update_rate>
+         <visualize>false</visualize>
+diff -ruN -x __pycache__ orig/simulation/px4_1162_overlay/Tools/simulation/gazebo-classic/sitl_gazebo-classic/models/airmouse_mid360/airmouse_mid360.sdf new/simulation/px4_1162_overlay/Tools/simulation/gazebo-classic/sitl_gazebo-classic/models/airmouse_mid360/airmouse_mid360.sdf
+--- orig/simulation/px4_1162_overlay/Tools/simulation/gazebo-classic/sitl_gazebo-classic/models/airmouse_mid360/airmouse_mid360.sdf	2026-11-25 20:02:57.038721548 +0000
++++ new/simulation/px4_1162_overlay/Tools/simulation/gazebo-classic/sitl_gazebo-classic/models/airmouse_mid360/airmouse_mid360.sdf	2026-11-28 20:44:37.324358031 +0000
+@@ -151,7 +151,7 @@
+ 
+ 
+     <!-- SIYI A8 mini (survivor detection), same part, orientation and optical axis as on the x500
+-         (forward, 15 deg down; only the translation differs). NOT in the AirMouse CAD: PLACEMENT
++         (forward, 25 deg down; only the translation differs). NOT in the AirMouse CAD: PLACEMENT
+          ASSUMED. Hung under the frame plate (underside STL y 112 = z +0.0127, plate face of the part
+          +0.0113 above the link) on the centre line at x 0.090: its collision box (x 0.064..0.116)
+          stays clear of the range ray and the 14 deg flow cone at x 0.0456. The two front guards meet
+@@ -206,13 +206,13 @@
+                   which together are a 180 deg flip about Y, so the camera also faced
+                   BACKWARDS (azimuth -176 deg).
+              Solved against the link pose actually in use, by requiring the world optical axis
+-             to be (cos15, 0, -sin15):
+-                 R_sensor . x_hat = R_link^-1 . (0.9659, 0, -0.2588)
++             to be (cos25, 0, -sin25)  [was 15 deg until 2026-11-28; 25 deg = the real A8 mini mount]:
++                 R_sensor . x_hat = R_link^-1 . (0.9063, 0, -0.4226)
+              Verified with the real SDF composition Rz(yaw).Ry(pitch).Rx(roll):
+-                 world axis (+0.9659, +0.0000, -0.2588) = elevation -15.0 deg, azimuth 0.0 deg.
++                 world axis (+0.9063, +0.0000, -0.4226) = elevation -25.0 deg, azimuth 0.0 deg.
+              RE-SOLVE THIS IF THE LINK POSE CHANGES: the two are coupled, and a link rotation
+              that looks harmless in the GUI silently re-aims the camera. -->
+-        <pose>0 0 0 0 -0.259724 -3.071500</pose>
++        <pose>0 0 0 0 -0.434251 -3.069862</pose>
+         <always_on>1</always_on>
+         <update_rate>15</update_rate>
+         <visualize>false</visualize>
+diff -ruN -x __pycache__ orig/simulation/px4_1162_overlay/Tools/simulation/gazebo-classic/sitl_gazebo-classic/models/f450_mid360/f450_mid360.sdf new/simulation/px4_1162_overlay/Tools/simulation/gazebo-classic/sitl_gazebo-classic/models/f450_mid360/f450_mid360.sdf
+--- orig/simulation/px4_1162_overlay/Tools/simulation/gazebo-classic/sitl_gazebo-classic/models/f450_mid360/f450_mid360.sdf	2026-11-21 10:34:41.957935681 +0000
++++ new/simulation/px4_1162_overlay/Tools/simulation/gazebo-classic/sitl_gazebo-classic/models/f450_mid360/f450_mid360.sdf	2026-11-28 20:44:37.327358095 +0000
+@@ -159,7 +159,7 @@
+ 
+ 
+     <!-- SIYI A8 mini (survivor detection), same part, orientation and optical axis as on the x500
+-         (forward, 15 deg down; the sensor pose below is solved for this link rotation, so only the
++         (forward, 25 deg down; the sensor pose below is solved for this link rotation, so only the
+          translation changed). NOT in the F450 CAD: PLACEMENT ASSUMED. Hung under the main frame
+          plate (underside STL y 134 = z -0.0206, plate face of the part +0.0113 above the link) at
+          x 0.125, forward of the battery (x <= 0.065) and of the MTF-01P (x <= 0.089), so its
+@@ -214,13 +214,13 @@
+                   which together are a 180 deg flip about Y, so the camera also faced
+                   BACKWARDS (azimuth -176 deg).
+              Solved against the link pose actually in use, by requiring the world optical axis
+-             to be (cos15, 0, -sin15):
+-                 R_sensor . x_hat = R_link^-1 . (0.9659, 0, -0.2588)
++             to be (cos25, 0, -sin25)  [was 15 deg until 2026-11-28; 25 deg = the real A8 mini mount]:
++                 R_sensor . x_hat = R_link^-1 . (0.9063, 0, -0.4226)
+              Verified with the real SDF composition Rz(yaw).Ry(pitch).Rx(roll):
+-                 world axis (+0.9659, +0.0000, -0.2588) = elevation -15.0 deg, azimuth 0.0 deg.
++                 world axis (+0.9063, +0.0000, -0.4226) = elevation -25.0 deg, azimuth 0.0 deg.
+              RE-SOLVE THIS IF THE LINK POSE CHANGES: the two are coupled, and a link rotation
+              that looks harmless in the GUI silently re-aims the camera. -->
+-        <pose>0 0 0 0 -0.259724 -3.071500</pose>
++        <pose>0 0 0 0 -0.434251 -3.069862</pose>
+         <always_on>1</always_on>
+         <update_rate>15</update_rate>
+         <visualize>false</visualize>

@@ -1,0 +1,267 @@
+<?xml version="1.0" ?>
+<!--
+  F450 prototype + Livox Mid-360 (2026-11-20). Structure copied from x500_mid360.sdf (frame include,
+  Mid-360 link + plugins, flow, rangefinder, camera); geometry from the F450 CAD
+  ("F450  main assembly.STL"), measured in PLANNING_DOCS/patches/2026-11-20_f450/f450_notes.md.
+  base_link (in model://f450) is the estimated CoM, 0.1546 m above STL y = 0.
+
+  GENERATED VALUES: the mid360_link <pose>, the standoff, the px4flow and tfmini_lidar include poses
+  are written by apply_mission_config.py from nidar.vehicle_profiles.f450_mid360 merged over
+  mission_config.yaml (lidar_mid360, flow_sensor, rangefinder). Change them there, not here.
+-->
+<sdf version="1.6">
+  <model name="f450_mid360">
+    <include>
+      <uri>model://f450</uri>
+    </include>
+
+    <link name="mid360_link">
+      <!-- Link origin = the LiDAR's optical origin, measured from the CAD: housing axis pitched
+           20 deg nose-down (axis offset constant along the dome = exactly 20 deg), bottom face on
+           the bracket at 284.5 mm along the axis, top 344.3 (60 mm housing), optical origin 47 mm
+           above the bottom face: STL (x 33.0 mm fwd, y 340.8 mm) = base_link (0.033, 0, 0.186).
+           The lowest ray (-7 deg in the housing, ~-27 deg forward) clears the 7 in prop discs by
+           59 mm (ray-to-disc check in apply_mission_config.py). -->
+      <pose>0.033 0 0.186 0 0.349066 0</pose>
+      <inertial>
+        <!-- Mid-360S datasheet: 265 g, 65 x 65 x 60 mm; solid box inertia. -->
+        <mass>0.265</mass>
+        <inertia>
+          <ixx>0.0001728</ixx><iyy>0.0001728</iyy><izz>0.0001866</izz>
+          <ixy>0</ixy><ixz>0</ixz><iyz>0</iyz>
+        </inertia>
+      </inertial>
+      <visual name="mid360_visual">
+        <!-- body centre: bottom face at origin - 0.047, height 0.060 -->
+        <pose>0 0 -0.017 0 0 0</pose>
+        <geometry><box><size>0.065 0.065 0.060</size></box></geometry>
+        <material><script><name>Gazebo/DarkGrey</name><uri>file://media/materials/scripts/gazebo.material</uri></script></material>
+      </visual>
+      <visual name="mid360_standoff_visual">
+        <!-- visual only: from the upper deck top (0.080) to the bottom face; inside the blind zone -->
+        <pose>0.026165 0 -0.071886 0 -0.349066 0</pose>
+        <geometry><cylinder><radius>0.012</radius><length>0.059</length></cylinder></geometry>
+        <material><script><name>Gazebo/Grey</name><uri>file://media/materials/scripts/gazebo.material</uri></script></material>
+      </visual>
+
+      <sensor type="ray" name="mid360">
+        <!-- Pose must stay identity: the plugin casts from the link origin. -->
+        <pose>0 0 0 0 0 0</pose>
+        <!-- Without always_on Gazebo only updates a ray sensor while something subscribes to it
+             on Gazebo's own transport, i.e. never: /livox/lidar stayed silent. -->
+        <always_on>1</always_on>
+        <visualize>false</visualize>
+        <!-- 250 batches/s x 800 rays = 200,000 pts/s, grouped into 10 Hz frames (25 batches). Each
+             batch is cast at its own sim time, so frames carry real motion distortion. 250 Hz, not
+             100: a sensor can only fire on a physics step (4 ms here), so 100 Hz really fired every
+             3rd step (83.3 Hz) and frames came out 120 ms long at 83% of the point rate
+             (lidar_calib_check.py, 2026-10-13). 250 Hz fires every step: exactly 100 ms frames. -->
+        <update_rate>250</update_rate>
+        <!-- Gazebo casts this sensor's own <ray> too; one ray keeps that cost nil. The Mid-360
+             rays come from the plugin. -->
+        <ray>
+          <scan><horizontal><samples>1</samples><resolution>1</resolution><min_angle>0</min_angle><max_angle>0</max_angle></horizontal></scan>
+          <range><min>0.1</min><max>100</max><resolution>0.002</resolution></range>
+        </ray>
+        <plugin name="mid360_points" filename="libnidar_mid360_points.so">
+          <!-- read by the ray-casting shape: must match min_range / max_range below -->
+          <ray>
+            <scan><horizontal><samples>1</samples><resolution>1</resolution><min_angle>0</min_angle><max_angle>0</max_angle></horizontal></scan>
+            <range><min>0.1</min><max>100</max><resolution>0.002</resolution></range>
+          </ray>
+          <topic>/livox/lidar</topic>
+          <frame_id>livox_frame</frame_id>
+          <pattern>scan_mode/mid360.bin</pattern>
+          <points_per_second>200000</points_per_second>
+          <frame_rate>10</frame_rate>
+          <!-- Mid-360S datasheet: blind 0.1 m, cut-off 100 m, range precision <=2 cm @10 m and
+               <=4 cm @0.2 m (1 sigma), angular precision <0.15 deg (1 sigma). -->
+          <min_range>0.1</min_range>
+          <max_range>100</max_range>
+          <range_noise_far>0.02</range_noise_far>
+          <range_noise_near>0.04</range_noise_near>
+          <angular_noise_deg>0.15</angular_noise_deg>
+          <seed>2</seed>
+        </plugin>
+      </sensor>
+    </link>
+
+    <joint name="mid360_joint" type="fixed">
+      <parent>f450::base_link</parent>
+      <child>mid360_link</child>
+    </joint>
+
+    <!-- Mid-360S built-in IMU (ICM-40609), /livox/imu. Noise from the ICM-40609-D datasheet
+         (defaults in the plugin). Vibration: the Mid-360 is bolted to a standoff with no
+         isolation, so it sees roughly 2.5x the flight controller's (x500.sdf). Starting values;
+         REPLACE with a fit to the props-on tethered test (transition plan section 6).
+         cutoffHz 80: the IMU streams at 200 Hz (Nyquist 100 Hz). -->
+    <plugin name="mid360_imu" filename="libnidar_mid360_imu.so">
+      <linkName>mid360_link</linkName>
+      <topic>/livox/imu</topic>
+      <frame_id>livox_frame</frame_id>
+      <rate>200</rate>
+      <accelInG>1</accelInG>
+      <!-- IMU position in the LiDAR frame = -(FAST-LIO Mid-360 extrinsic_T) -->
+      <imuOffset>0.011 0.02329 -0.04412</imuOffset>
+      <seed>3</seed>
+      <vibration>
+        <rotorJoints>rotor_0_joint rotor_1_joint rotor_2_joint rotor_3_joint</rotorJoints>
+        <rotorVelocitySlowdownSim>10</rotorVelocitySlowdownSim>
+        <!-- F450: F90 KV1500, 7 in, 2.8 kg. Datasheet hover 10,978 rpm = 1150 rad/s against
+             this model's ~578 rad/s, so freqScale 1.99. Amplitudes copied from the x500: ESTIMATES. -->
+        <refRotorSpeed>578</refRotorSpeed>
+        <freqScale>1.99</freqScale>
+        <accelImbalance>1.5</accelImbalance>
+        <accelBladePass>2.0</accelBladePass>
+        <gyroImbalance>0.04</gyroImbalance>
+        <accelBroadband>0.8</accelBroadband>
+        <gyroBroadband>0.02</gyroBroadband>
+        <cutoffHz>80</cutoffHz>
+        <bladeCount>3</bladeCount>
+        <seed>4</seed>
+      </vibration>
+    </plugin>
+
+    <!-- MTF-01P range channel (model mtf01p_range), downward, at the MTF-01P under the battery plate.
+         Measured from the CAD: unit body x 72-89 mm, y -15..+14 mm, from 14 mm below the plate
+         (STL y 110) down to the lens face at STL y 96 = base_link z -0.0586; the two apertures sit
+         side by side at y ~ -6 / +5 mm (which is ToF and which is flow is ASSUMED: range at +y).
+         Parked, the face is 0.094 m above the ground, hence a 0.02 m minimum range (see the model).
+         NAMING IS LOAD-BEARING: <name>tfmini_lidar</name> + joint tfmini_lidar_joint, as on the x500
+         (gazebo_mavlink_interface subscribes by the joint name, gazebo_lidar_plugin publishes by
+         the scoped link name). Pose GENERATED from rangefinder.mount_x/mount_y/mount_offset. -->
+    <include>
+      <name>tfmini_lidar</name>
+      <uri>model://mtf01p_range</uri>
+      <pose>0.083 0.006 -0.0586 0 0 0</pose>
+    </include>
+
+    <joint name="tfmini_lidar_joint" type="fixed">
+      <parent>f450::base_link</parent>
+      <child>tfmini_lidar::link</child>
+    </joint>
+
+    <!-- MTF-01P flow channel (px4flow simulation, nidar_sim/models/nidar_flow), lens at the MTF-01P
+         face beside the range aperture. GENERATED from flow_sensor.mount (vehicle profile); yaw -90
+         deg as on the x500 (SENS_FLOW_ROT 0). The include name "px4flow" is load-bearing. -->
+    <include>
+      <name>px4flow</name>
+      <uri>model://nidar_flow</uri>
+      <pose>0.083 -0.006 -0.0586 0 0 -1.5707963</pose>
+    </include>
+
+    <joint name="px4flow_joint" type="fixed">
+      <parent>f450::base_link</parent>
+      <child>px4flow::link</child>
+    </joint>
+
+
+
+    <!-- SIYI A8 mini (survivor detection), same part, orientation and optical axis as on the x500
+         (forward, 15 deg down; the sensor pose below is solved for this link rotation, so only the
+         translation changed). NOT in the F450 CAD: PLACEMENT ASSUMED. Hung under the main frame
+         plate (underside STL y 134 = z -0.0206, plate face of the part +0.0113 above the link) at
+         x 0.125, forward of the battery (x <= 0.065) and of the MTF-01P (x <= 0.089), so its
+         collision box (x 0.099..0.151) stays clear of the downward range ray at x 0.083. Body
+         bottom at z -0.105, 0.047 m above the ground when parked. -->
+    <link name="camera_link">
+      <pose>0.125 0.0043 -0.032 3.1332 -0.0015 -3.0737</pose>
+      <inertial>
+        <mass>0.095</mass>
+        <inertia>
+          <ixx>6.5e-05</ixx>
+          <ixy>0</ixy>
+          <ixz>0</ixz>
+          <iyy>6.5e-05</iyy>
+          <iyz>0</iyz>
+          <izz>4.8e-05</izz>
+        </inertia>
+      </inertial>
+
+      <collision name="camera_collision">
+        <geometry>
+          <box>
+            <size>0.052 0.061 0.084</size>
+          </box>
+        </geometry>
+      </collision>
+
+      <visual name="camera_visual">
+        <geometry>
+          <mesh>
+            <uri>model://iris_vlp16_cam/meshes/siyi_a8_mini.stl</uri>
+            <scale>1 1 1</scale>
+          </mesh>
+        </geometry>
+        <material>
+          <script>
+            <name>Gazebo/DarkGrey</name>
+            <uri>file://media/materials/scripts/gazebo.material</uri>
+          </script>
+        </material>
+      </visual>
+
+      <sensor name="camera" type="camera">
+        <!-- WHERE THE CAMERA ACTUALLY LOOKS. The mesh orientation is cosmetic; this pose
+             decides the optical axis, and the Gazebo GUI cannot show it, so it has to be
+             solved rather than eyeballed.
+             Two bugs were fixed here on 2026-09-06:
+               1. the old value carried roll=pi on TOP of the link's own roll=pi. The two
+                  cancel, and conjugating Ry by Rx(pi) flips the pitch sign, so the camera
+                  looked 15 deg UP instead of down.
+               2. the link pose set in the rig carries yaw = -3.0737 as well as roll = pi,
+                  which together are a 180 deg flip about Y, so the camera also faced
+                  BACKWARDS (azimuth -176 deg).
+             Solved against the link pose actually in use, by requiring the world optical axis
+             to be (cos15, 0, -sin15):
+                 R_sensor . x_hat = R_link^-1 . (0.9659, 0, -0.2588)
+             Verified with the real SDF composition Rz(yaw).Ry(pitch).Rx(roll):
+                 world axis (+0.9659, +0.0000, -0.2588) = elevation -15.0 deg, azimuth 0.0 deg.
+             RE-SOLVE THIS IF THE LINK POSE CHANGES: the two are coupled, and a link rotation
+             that looks harmless in the GUI silently re-aims the camera. -->
+        <pose>0 0 0 0 -0.259724 -3.071500</pose>
+        <always_on>1</always_on>
+        <update_rate>15</update_rate>
+        <visualize>false</visualize>
+        <camera name="a8_mini">
+          <horizontal_fov>1.4137</horizontal_fov>
+          <image>
+            <width>640</width>
+            <height>480</height>
+            <format>R8G8B8</format>
+          </image>
+          <clip>
+            <near>0.05</near>
+            <far>100</far>
+          </clip>
+          <noise>
+            <type>gaussian</type>
+            <mean>0.0</mean>
+            <stddev>0.007</stddev>
+          </noise>
+        </camera>
+        <plugin name="camera_controller" filename="libgazebo_ros_camera.so">
+          <alwaysOn>true</alwaysOn>
+          <updateRate>15</updateRate>
+          <cameraName>camera</cameraName>
+          <imageTopicName>image_raw</imageTopicName>
+          <cameraInfoTopicName>camera_info</cameraInfoTopicName>
+          <frameName>camera_link</frameName>
+          <hackBaseline>0.0</hackBaseline>
+          <distortionK1>0.0</distortionK1>
+          <distortionK2>0.0</distortionK2>
+          <distortionK3>0.0</distortionK3>
+          <distortionT1>0.0</distortionT1>
+          <distortionT2>0.0</distortionT2>
+        </plugin>
+      </sensor>
+    </link>
+
+    <joint name="camera_joint" type="fixed">
+      <parent>f450::base_link</parent>
+      <child>camera_link</child>
+    </joint>
+  
+  </model>
+</sdf>

@@ -1,0 +1,1384 @@
+diff -ruN -x __pycache__ orig/catkin_ws/src/fuel/fuel_planner/exploration_manager/include/exploration_manager/fast_exploration_manager.h new/catkin_ws/src/fuel/fuel_planner/exploration_manager/include/exploration_manager/fast_exploration_manager.h
+--- orig/catkin_ws/src/fuel/fuel_planner/exploration_manager/include/exploration_manager/fast_exploration_manager.h	2026-10-22 12:50:57.756083725 +0000
++++ new/catkin_ws/src/fuel/fuel_planner/exploration_manager/include/exploration_manager/fast_exploration_manager.h	2026-11-28 20:43:01.807288297 +0000
+@@ -63,6 +63,12 @@
+   bool vehicleMobile(const Vector3d& pos);
+   void setStuck(bool stuck, const Vector3d& pos, const char* why);
+   ros::Publisher stuck_pub_;
++  // /exploration/stuck_clear (latched Bool): true while /exploration/stuck is only held for
++  // stuck_min_hold_ although planning already says the vehicle is free (route found / start
++  // clear); false otherwise. The mission tree does not back off on a held flag (2026-11-28).
++  void publishStuckClear(bool clear);
++  ros::Publisher stuck_clear_pub_;
++  bool stuck_clear_ = false;
+ 
+ public:
+   typedef shared_ptr<FastExplorationManager> Ptr;
+diff -ruN -x __pycache__ orig/catkin_ws/src/fuel/fuel_planner/exploration_manager/src/fast_exploration_manager.cpp new/catkin_ws/src/fuel/fuel_planner/exploration_manager/src/fast_exploration_manager.cpp
+--- orig/catkin_ws/src/fuel/fuel_planner/exploration_manager/src/fast_exploration_manager.cpp	2026-11-22 11:31:17.021852885 +0000
++++ new/catkin_ws/src/fuel/fuel_planner/exploration_manager/src/fast_exploration_manager.cpp	2026-11-28 20:43:01.807288297 +0000
+@@ -72,6 +72,8 @@
+   std_msgs::Bool not_stuck;
+   not_stuck.data = false;
+   stuck_pub_.publish(not_stuck);
++  stuck_clear_pub_ = nh.advertise<std_msgs::Bool>("/exploration/stuck_clear", 1, true);
++  stuck_clear_pub_.publish(not_stuck);
+ 
+   nh.param("exploration/vm", ViewNode::vm_, -1.0);
+   nh.param("exploration/am", ViewNode::am_, -1.0);
+@@ -607,10 +609,12 @@
+ 
+ void FastExplorationManager::setStuck(bool stuck, const Vector3d& pos, const char* why) {
+   if (stuck == ed_->stuck_) {
+-    if (stuck)
++    if (stuck) {
++      publishStuckClear(false);  // fresh evidence: really stuck
+       ROS_WARN_THROTTLE(5.0, "[FSM] still stuck at (%.2f %.2f %.2f) for %.1f s (%s); holding "
+                         "all frontiers.", pos(0), pos(1), pos(2),
+                         (ros::Time::now() - ed_->stuck_since_).toSec(), why);
++    }
+     return;
+   }
+   // Held for stuck_min_hold_: in trial run 20261022_174732 stuck was set and cleared in the same
+@@ -618,11 +622,13 @@
+   // the tree's back-off, which waits 3 s, never started.
+   const double held_s = (ros::Time::now() - ed_->stuck_since_).toSec();
+   if (!stuck && held_s < ep_->stuck_min_hold_) {
++    publishStuckClear(true);  // held for hysteresis only: the vehicle can plan out
+     ROS_INFO_THROTTLE(1.0, "[FSM] %s, but stuck is held %.1f s more.", why,
+                       ep_->stuck_min_hold_ - held_s);
+     return;
+   }
+   ed_->stuck_ = stuck;
++  publishStuckClear(false);
+   if (stuck) {
+     ed_->stuck_since_ = ros::Time::now();
+     ROS_WARN("[FSM] vehicle STUCK at (%.2f %.2f %.2f): %s. No frontier is retired while stuck.",
+@@ -644,6 +650,14 @@
+   stuck_pub_.publish(m);
+ }
+ 
++void FastExplorationManager::publishStuckClear(bool clear) {
++  if (clear == stuck_clear_) return;
++  stuck_clear_ = clear;
++  std_msgs::Bool m;
++  m.data = clear;
++  stuck_clear_pub_.publish(m);
++}
++
+ void FastExplorationManager::shortenPath(vector<Vector3d>& path) {
+   if (path.empty()) {
+     ROS_ERROR("Empty path to shorten");
+diff -ruN -x __pycache__ orig/catkin_ws/src/nidar_config/config/mission_config.yaml new/catkin_ws/src/nidar_config/config/mission_config.yaml
+--- orig/catkin_ws/src/nidar_config/config/mission_config.yaml	2026-11-28 20:22:32.257327990 +0000
++++ new/catkin_ws/src/nidar_config/config/mission_config.yaml	2026-11-28 21:04:26.941562604 +0000
+@@ -1514,6 +1514,44 @@
+     complete_rearm_max: 2
+     complete_rearm_cooldown_s: 5.0 # a "completed" sooner than this after a re-arm is ignored
+ 
++  # ---------------------------------------------------------------------------
++  # CAMERA SWEEP (mission_bt, active mode)
++  # ---------------------------------------------------------------------------
++  # 2026-11-28. After the exploration ends ("FUEL completed" / "coverage plateau") and before
++  # the RETURN, the tree flies to the viewpoints the camera_coverage_tracker node publishes
++  # (/camera_coverage/goals, JSON String), turns to each goal yaw and dwells, while
++  # mission elapsed + the estimated return stays under max_mission_s. Each goal is planned with
++  # /planning/plan_home (return.planner.enabled must be true) and flown with the RouteFollower
++  # at return.speed_ff speeds, yaw held while translating. Ends on: budget, max_sweep_s, no goal
++  # left, framed_pct >= target_pct, nothing reachable unframed, max_plan_failures consecutive
++  # failed plans / legs, a FAST-LIO drift shift, a stale tracker (stale_s), an RC pilot.
++  # enabled: false = exactly the old RETURN hand-off (the topics are not even subscribed).
++  camera_search:
++    enabled: false
++    status_topic: /camera_coverage/status   # {t, frame, free_cells, framed_cells, framed_pct, reachable_unframed}
++    goals_topic: /camera_coverage/goals     # {t, frame, goals: [{x, y, yaw, gain, tx, ty}]}
++    frame: camera_init           # messages in another frame are ignored
++    stale_s: 3.0                 # tracker older than this: sweep skipped / ended
++    after: [FUEL completed, coverage plateau]   # return reasons that sweep first
++    max_mission_s: 1500.0        # elapsed + estimated return (+ turn/dwell) must stay under this
++    max_sweep_s: 600.0           # hard cap on the sweep itself
++    dwell_s: 2.0
++    min_gain: 1.0                # goals under this gain (tracker units) are not flown
++    target_pct: 95.0             # framed_pct at which the sweep ends
++    max_plan_failures: 3         # consecutive failed plans / legs end the sweep
++    plan_timeout_s: 4.0          # wait for a plan_home answer (service budget 2.6 s)
++    len_bias_m: 1.0              # goal score = gain / (straight distance + len_bias_m)
++    visited_radius_m: 0.5        # goals this close to a visited / failed one are skipped
++    goal_tol_m: 0.4              # plan_home tolerance (snaps to a clear cell; the service caps it at 0.6)
++    accept_m: 0.25               # leg end acceptance radius
++    yaw_rate: 0.5                # rad/s while turning in place
++    yaw_tol_deg: 10.0
++    turn_timeout_s: 10.0
++    return_speed_mps: 0.18       # return speed for the budget estimate (measured 0.13-0.17)
++    return_margin_s: 60.0
++    land_allow_s: 60.0           # descend + align + land allowance
++    leg_timeout_min_s: 20.0      # leg deadline = max(this, 3 x length / speed + 20)
++
+   mission:
+     phases: [IDLE, ARM, TAKEOFF, TRANSIT_IN, EXPLORE, TRANSIT_OUT, DESCEND, LAND, DISARM]
+     # ENFORCED since 2026-09-09 by mission_manager.py (BUG-3): before that this key
+diff -ruN -x __pycache__ orig/catkin_ws/src/nidar_mission_bt/scripts/mission_bt_node.py new/catkin_ws/src/nidar_mission_bt/scripts/mission_bt_node.py
+--- orig/catkin_ws/src/nidar_mission_bt/scripts/mission_bt_node.py	2026-11-27 15:23:14.414085890 +0000
++++ new/catkin_ws/src/nidar_mission_bt/scripts/mission_bt_node.py	2026-11-28 21:04:32.119180756 +0000
+@@ -319,6 +319,15 @@
+           queue_size=1)
+         S('/exploration/stuck', Bool, lambda m: self.c.on_fuel_stuck(self.t(), m.data),
+           queue_size=1)
++        S('/exploration/stuck_clear', Bool,
++          lambda m: self.c.on_fuel_stuck_clear(self.t(), m.data), queue_size=1)
++        cs = self.p.camera_search
++        if cs['enabled'] and self.active:
++            # Camera sweep (CameraSweep leaf): the tracker's JSON Strings, parsed in the cache.
++            S(cs['status_topic'], String,
++              lambda m: self.c.on_cam_status(self.t(), m.data, cs['frame']), queue_size=1)
++            S(cs['goals_topic'], String,
++              lambda m: self.c.on_cam_goals(self.t(), m.data, cs['frame']), queue_size=1)
+         S('/Fast_LIO/match_frac', Float32, lambda m: self.c.on_match_frac(self.t(), m.data),
+           queue_size=5)
+         S('/waypoint_generator/waypoints', Path, lambda m: self.c.on_fuel_trigger(self.t()),
+@@ -526,7 +535,7 @@
+ 
+         if self.active:
+             owner = command_owner(ph, self.ctx.fuel_recovering, self.ctx.relocalising,
+-                                  self.ctx.unsticking)
++                                  self.ctx.unsticking, self.ctx.sweeping)
+             if owner != self.owner:
+                 self.owner = owner
+                 self.pub_owner.publish(String(data=owner))
+@@ -592,7 +601,9 @@
+             'drift_thr': round(c.drift_threshold(), 2), 'dwell_trips': self.ctx.dwell_trips,
+             'pad_xy': self.ctx.pad_xy, 'pad_lio': self.ctx.pad_lio,
+             'unsticking': self.ctx.unsticking, 'unsticks': self.ctx.unsticks,
+-            'fuel_stuck': self.c.fuel_stuck,
++            'fuel_stuck': self.c.fuel_stuck, 'fuel_stuck_clear': self.c.fuel_stuck_clear,
++            'sweeping': self.ctx.sweeping, 'sweep_goals': self.ctx.sweep_goals,
++            'sweep_end': self.ctx.sweep_end_reason,
+             'stuck_backoffs': self.ctx.stuck_backoffs,
+             'tick_ms': {'mean': round(mean, 3), 'p95': round(p95, 3), 'max': round(mx, 3)},
+             'commands': self.ctx.out.would[-5:],
+diff -ruN -x __pycache__ orig/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/behaviours.py new/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/behaviours.py
+--- orig/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/behaviours.py	2026-11-28 18:43:18.714832911 +0000
++++ new/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/behaviours.py	2026-11-28 21:04:07.231052546 +0000
+@@ -131,6 +131,10 @@
+         self.unsticking = False         # the tree holds the vehicle (lease: mission)
+         self.unstick = Unsticker(self)
+         self.unsticks = 0
++        # Camera sweep (CameraSweep leaf, camera_search): the tree holds the vehicle (lease: mission)
++        self.sweeping = False
++        self.sweep_goals = 0
++        self.sweep_end_reason = None
+         self.complete = False           # touchdown confirmed: terminal, nothing re-runs
+         self.notes = []                 # (t, text) for the node to log
+         cache.note_cb = self.note
+@@ -520,16 +524,18 @@
+         self.stage = None
+ 
+     def _target(self):
+-        """The first crumb at least unstick_backoff_m back along the trail from the vehicle."""
++        """2026-11-28 fix (c): the crumbs to fly back through, unstick_backoff_m of PATH length
++        back along the flown trail (Breadcrumbs.backoff_route), never a crumb ahead of the
++        vehicle along its recent motion. Was: the newest crumb >= unstick_backoff_m away in a
++        straight line on the loop-cut trail, which in wall strike 20261128_191917 lay ahead."""
+         ctx, c, p = self.ctx, self.ctx.c, self.ctx.p
+-        x, y = c.pose[0], c.pose[1]
+-        for cx, cy in reversed(ctx.crumbs.crumbs):
+-            if math.hypot(cx - x, cy - y) >= p.unstick_backoff_m:
+-                return (cx, cy)
+-        return None
++        return ctx.crumbs.backoff_route(c.pose[0], c.pose[1], p.unstick_backoff_m,
++                                        tag=c.drift_shift())
+ 
+     def check(self):
+-        """Start a back-off when FUEL has been stuck unstick_after_s. True while one runs."""
++        """Start a back-off when FUEL has been stuck unstick_after_s. True while one runs.
++        Fix (b): fuel_stuck_for() is 0 while FUEL says its flag is only held for hysteresis
++        (/exploration/stuck_clear), so a held flag never starts a back-off."""
+         ctx, c, p = self.ctx, self.ctx.c, self.ctx.p
+         if self.stage is None and ctx.active and p.unstick_check and c.pose is not None and \
+                 c.fuel_stuck_for() >= p.unstick_after_s:
+@@ -539,21 +545,27 @@
+                     ctx.note('FUEL stuck %.0f s, un-stick budget spent (%d); leaving it to FUEL'
+                              % (c.fuel_stuck_for(), p.unstick_max))
+                 return False
+-            target = self._target()
+-            if target is None:
++            route = self._target()
++            if not route:
+                 if not getattr(self, '_noted_none', False):
+                     self._noted_none = True
+-                    ctx.note('FUEL stuck, but no breadcrumb %.1f m back to retreat to'
+-                             % p.unstick_backoff_m)
++                    ctx.note('FUEL stuck, but no breadcrumb %.1f m back along the trail to retreat '
++                             'to' % p.unstick_backoff_m)
+                 return False
+             ctx.unsticks += 1
++            target = route[-1]
++            self.route, self.i = route, 0
+             self.target, self.z = target, c.pose[2]
++            # Fix (a): hold the yaw the vehicle has now for the whole back-off (no entry-yaw turn
++            # in a narrow corridor: 108 deg in 20261128_191917, the EKF drifted, wall strike).
++            self.yaw = c.yaw if c.yaw is not None else 0.0
+             self.stage, self.stage_t, self.hold_t = 'back', c.now, None
+             ctx.unsticking = True
+             ctx.note('FUEL stuck %.1f s at (%.2f, %.2f): backing off %.1f m along the breadcrumbs '
+-                     'to (%.2f, %.2f) (%d/%d)' % (
++                     '(%d crumbs, path) to (%.2f, %.2f), yaw held %.0f deg (%d/%d)' % (
+                          c.fuel_stuck_for(), c.pose[0], c.pose[1], p.unstick_backoff_m,
+-                         target[0], target[1], ctx.unsticks, p.unstick_max))
++                         len(route), target[0], target[1], math.degrees(self.yaw),
++                         ctx.unsticks, p.unstick_max))
+         if self.stage is None:
+             return False
+         self._step()
+@@ -561,16 +573,21 @@
+ 
+     def _step(self):
+         ctx, c, p = self.ctx, self.ctx.c, self.ctx.p
+-        yaw = c.yaw if c.yaw is not None else 0.0
++        yaw = self.yaw
+         if c.now - self.stage_t > p.unstick_timeout_s:
+             ctx.note('un-stick back-off timed out after %.0f s; handing back to FUEL'
+                      % p.unstick_timeout_s)
+             self.cancel()
+             return
+         if self.stage == 'back':
+-            cmd, d = ctx.motion.toward(c.pose, yaw, self.target, p.unstick_lead, traj=7)
++            # through the crumbs in order (the flown path), the last one is the target
++            while self.i < len(self.route) - 1 and math.hypot(
++                    self.route[self.i][0] - c.pose[0], self.route[self.i][1] - c.pose[1]) < 0.25:
++                self.i += 1
++            cmd, d = ctx.motion.toward(c.pose, yaw, self.route[self.i], p.unstick_lead, traj=7,
++                                       keep_yaw=True)
+             ctx.cmd(cmd)
+-            if d < 0.15:
++            if self.i == len(self.route) - 1 and d < 0.15:
+                 self.stage, self.hold_t = 'hold', c.now
+         elif self.stage == 'hold':
+             ctx.cmd(ctx.motion.hold_at((self.target[0], self.target[1], self.z), yaw, traj=7))
+@@ -1086,6 +1103,271 @@
+         return Status.RUNNING
+ 
+ 
++class CameraSweep(Leaf):
++    """2026-11-28 camera sweep: between the end of the exploration and the RETURN, fly to the
++    camera-coverage tracker's best viewpoints (/camera_coverage/goals), turn to each goal yaw,
++    dwell, and go on while the mission budget allows. BT-only (no EDM original), active mode only.
++
++    Each goal: /planning/plan_home (FUEL's map A*, any goal, snapped within goal_tol_m to a clear
++    cell) -> RouteFollower along the route holding the yaw the leg started with (no turning while
++    translating) -> turn in place to the goal yaw -> dwell dwell_s. The sweep ends (SUCCESS, and
++    FollowBreadcrumbs plans the return from wherever the vehicle is) on: mission_s + estimated
++    return >= max_mission_s, max_sweep_s, no goal left, framed_pct >= target_pct, nothing
++    reachable unframed, max_plan_failures consecutive failed plans / legs, a FAST-LIO drift
++    shift, a stale or missing tracker, an RC pilot. camera_search.enabled false (the default) or
++    shadow mode: SUCCESS on the first tick with nothing done, nothing noted, no phase change =
++    the RETURN exactly as before."""
++    PHASE = 'EXPLORATION'       # FUEL is stopped; the phase name stays (the GCS contract)
++
++    def initialise(self):
++        super(CameraSweep, self).initialise()
++        self.started = False
++        self.stage = None           # select | plan | go | turn | dwell
++        self.visited, self.failed = [], []
++        self.fails = 0              # consecutive failed plans / legs
++        self.pending = None         # (request, sent t)
++        self.goal = None
++        self.route = None
++        self.fol = None
++        self.sweep_t0 = None
++        self.yaw = None
++        self.stage_t = None
++        self.hold_xy = None
++
++    # -- helpers --------------------------------------------------------------------------------
++    @staticmethod
++    def _wrap(a):
++        return math.atan2(math.sin(a), math.cos(a))
++
++    def _return_s(self, x, y):
++        """Estimated seconds to fly home from (x, y) and land: the loop-cut trail length from the
++        nearest crumb (never less than 1.3 x the straight line to the pad) at return_speed_mps,
++        plus return_margin_s and land_allow_s."""
++        cs = self.ctx.p.camera_search
++        m = max(self.ctx.crumbs.return_length(x, y), 1.3 * math.hypot(x, y))
++        return m / max(cs['return_speed_mps'], 0.05) + cs['return_margin_s'] + cs['land_allow_s']
++
++    def _stale(self):
++        age = self.ctx.c.cam_age()
++        return age is None or age > self.ctx.p.camera_search['stale_s']
++
++    def _skip_reason(self):
++        ctx, c, cs = self.ctx, self.ctx.c, self.ctx.p.camera_search
++        if ctx.return_reason not in cs['after']:
++            return 'return reason %r' % ctx.return_reason
++        if not ctx.p.return_planner.get('enabled', False):
++            return 'return_planner is off (no map route back from an off-trail spot)'
++        if ctx.fuel_stop_unacked:
++            return 'FUEL did not acknowledge the stop'
++        if c.pose is None:
++            return 'no pose'
++        return self._stop_reason()
++
++    def _stop_reason(self):
++        """Why the sweep must not start / go on, or None."""
++        ctx, c, cs = self.ctx, self.ctx.c, self.ctx.p.camera_search
++        sh = c.drift_shift()
++        if math.hypot(sh[0], sh[1]) > 1e-3:
++            return 'a drift shift is applied'
++        if c.pilot_latched:
++            return 'the pilot took over'
++        if self._stale():
++            return 'camera tracker stale or silent'
++        if self.sweep_t0 is not None and c.now - self.sweep_t0 >= cs['max_sweep_s']:
++            return 'max_sweep_s %.0f s reached' % cs['max_sweep_s']
++        pct = c.cam_framed_pct()
++        if pct is not None and pct >= cs['target_pct']:
++            return 'framed %.1f %% >= target %.1f %%' % (pct, cs['target_pct'])
++        ru = (c.cam_status or {}).get('reachable_unframed')
++        if isinstance(ru, (int, float)) and not isinstance(ru, bool) and ru <= 0:
++            return 'no reachable unframed cell left'
++        if self.fails >= cs['max_plan_failures']:
++            return '%d consecutive plan / leg failures' % self.fails
++        ms = c.mission_s()
++        if ms is None or c.pose is None:
++            return 'no mission clock'
++        need = self._return_s(c.pose[0], c.pose[1])
++        if ms + need >= cs['max_mission_s']:
++            return 'budget: %.0f s flown + %.0f s to return >= %.0f s' % (ms, need,
++                                                                         cs['max_mission_s'])
++        return None
++
++    def _finish(self, why):
++        ctx = self.ctx
++        ctx.sweeping = False
++        ctx.sweep_end_reason = why
++        self.stage = None
++        ctx.note('CAMERA SWEEP ended after %.0f s, %d goal(s) done: %s' % (
++            ctx.c.now - self.sweep_t0, ctx.sweep_goals, why))
++        return Status.SUCCESS
++
++    def _hold(self, yaw=None):
++        ctx, c = self.ctx, self.ctx.c
++        if self.hold_xy is None:
++            self.hold_xy = (c.pose[0], c.pose[1])
++        ctx.cmd(ctx.motion.hold_at((self.hold_xy[0], self.hold_xy[1], ctx.p.cruise_z_camera_init),
++                                   self.yaw if yaw is None else yaw, traj=3))
++
++    def _fail(self, why):
++        ctx = self.ctx
++        self.fails += 1
++        self.failed.append((self.goal['x'], self.goal['y']))
++        ctx.note('CAMERA SWEEP goal (%.2f, %.2f) failed (%s); %d/%d' % (
++            self.goal['x'], self.goal['y'], why, self.fails,
++            ctx.p.camera_search['max_plan_failures']))
++        self.stage, self.goal = 'select', None
++
++    def _pick(self):
++        c, cs = self.ctx.c, self.ctx.p.camera_search
++        x, y = c.pose[0], c.pose[1]
++        best, best_s = None, None
++        for g in c.cam_goals or ():
++            if g['gain'] < cs['min_gain']:
++                continue
++            if any(math.hypot(g['x'] - vx, g['y'] - vy) < cs['visited_radius_m']
++                   for vx, vy in self.visited + self.failed):
++                continue
++            sc = g['gain'] / (math.hypot(g['x'] - x, g['y'] - y) + cs['len_bias_m'])
++            if best_s is None or sc > best_s:
++                best, best_s = g, sc
++        return best
++
++    # -- the tick -------------------------------------------------------------------------------
++    def update(self):
++        ctx, c, p = self.ctx, self.ctx.c, self.ctx.p
++        cs = p.camera_search
++        if not self.started:
++            if not (cs['enabled'] and ctx.active):
++                return Status.SUCCESS               # silent: exactly the old hand-off
++            self.sweep_t0 = c.now
++            why = self._skip_reason()
++            if why is not None:
++                ctx.note('CAMERA SWEEP skipped: %s' % why)
++                ctx.sweep_end_reason = 'skipped: ' + why
++                return Status.SUCCESS
++            self.started = True
++            self.stage, self.stage_t = 'select', c.now
++            self.yaw = c.yaw if c.yaw is not None else 0.0
++            ctx.sweeping = True
++            ctx.note('CAMERA SWEEP start: framed %s %%, %d goal(s), budget %.0f s (return est. '
++                     '%.0f s)' % (c.cam_framed_pct(), len(c.cam_goals or ()), cs['max_mission_s'],
++                                  self._return_s(c.pose[0], c.pose[1])))
++        self.enter_phase()
++        if c.pose is None:
++            return Status.RUNNING
++        ctx.reloc.check(returning=True)
++        why = self._stop_reason()
++        if why is not None:
++            return self._finish(why)
++        stage = self.stage
++        if stage == 'select':
++            g = self._pick()
++            if g is None:
++                return self._finish('no goal left')
++            ask = getattr(ctx.out, 'plan_home', None)
++            self.goal, self.hold_xy = g, (c.pose[0], c.pose[1])
++            self.yaw = c.yaw if c.yaw is not None else self.yaw
++            rp = p.return_planner
++            req = ask((c.pose[0], c.pose[1]), (g['x'], g['y']), rp['service'], rp['service_wait_s'],
++                      p.cruise_z_camera_init, cs['goal_tol_m']) if ask is not None else None
++            if req is None:
++                self._fail('planner service unavailable')
++                return Status.RUNNING
++            self.pending, self.stage, self.stage_t = (req, c.now), 'plan', c.now
++            self._hold()
++        elif stage == 'plan':
++            req, t0 = self.pending
++            if getattr(req, 'done', False):
++                pts, why = getattr(req, 'result', None), getattr(req, 'error', None) or 'empty plan'
++            elif c.now - t0 > cs['plan_timeout_s']:
++                pts, why = None, 'no answer in %.1f s' % cs['plan_timeout_s']
++            else:
++                self._hold()
++                return Status.RUNNING
++            self.pending = None
++            g = self.goal
++            if pts:
++                miss = math.hypot(pts[-1][0] - g['x'], pts[-1][1] - g['y'])
++                if miss > cs['goal_tol_m'] + 1e-6:
++                    pts, why = None, 'plan ends %.2f m from the goal' % miss
++            if not pts:
++                self._fail(why)
++                return Status.RUNNING
++            route = logic.resample([tuple(q) for q in pts], 0.3)
++            length = logic.path_length(route)
++            sf = p.return_speed_ff
++            leg_s = length / max(sf['speed_mps'], 0.05)
++            ms = c.mission_s()
++            need = self._return_s(route[-1][0], route[-1][1])
++            if ms is None or ms + leg_s + cs['dwell_s'] + cs['turn_timeout_s'] + need >= \
++                    cs['max_mission_s']:
++                return self._finish('budget: goal (%.2f, %.2f) is %.1f m away, %.0f s flown + '
++                                    '%.0f s leg + %.0f s to return >= %.0f s' % (
++                                        g['x'], g['y'], length, ms or -1.0, leg_s, need,
++                                        cs['max_mission_s']))
++            self.fol = RouteFollower(sf['speed_mps'], sf['accel_mps2'], sf['corner_speed_mps'],
++                                     sf['max_lead_m'])
++            pose = (c.pose[0], c.pose[1])
++            s_of = self.fol.build([pose] + route)
++            self.corners_s = [s_of[1 + k] for k in logic.corner_indices(route, 15.0)]
++            self.route, self.leg_t, self.fol_t = route, c.now, c.now
++            self.leg_deadline = max(cs['leg_timeout_min_s'],
++                                    3.0 * length / max(sf['speed_mps'], 0.05) + 20.0)
++            self.stage, self.stage_t = 'go', c.now
++            ctx.note('CAMERA SWEEP -> goal (%.2f, %.2f) yaw %.0f deg gain %.1f: %d pts %.1f m' % (
++                g['x'], g['y'], math.degrees(g['yaw']), g['gain'], len(route), length))
++        elif stage == 'go':
++            end = self.route[-1]
++            pose = (c.pose[0], c.pose[1])
++            if math.hypot(end[0] - pose[0], end[1] - pose[1]) <= cs['accept_m']:
++                self.hold_xy = (pose[0], pose[1])
++                self.turn_yaw = self.yaw
++                self.stage, self.stage_t = 'turn', c.now
++                return Status.RUNNING
++            if c.now - self.leg_t > self.leg_deadline:
++                self.hold_xy = (pose[0], pose[1])
++                self._fail('leg timeout %.0f s' % self.leg_deadline)
++                return Status.RUNNING
++            dt = max(0.0, min(0.5, c.now - self.fol_t))
++            self.fol_t = c.now
++            q, v = self.fol.step(pose, dt, self.corners_s, None, cs['accept_m'])
++            if q is None:
++                self._hold()
++            else:
++                ctx.cmd(ctx.motion.along(q, v, self.yaw, 3, keep_yaw=True))
++        elif stage == 'turn':
++            err = self._wrap(self.goal['yaw'] - self.turn_yaw)
++            step = cs['yaw_rate'] * ctx.dt
++            self.turn_yaw = self._wrap(self.turn_yaw + max(-step, min(step, err)))
++            self._hold(self.turn_yaw)
++            meas = c.yaw if c.yaw is not None else self.turn_yaw
++            done = abs(self._wrap(self.goal['yaw'] - meas)) <= math.radians(cs['yaw_tol_deg']) \
++                and abs(err) <= step
++            if done or c.now - self.stage_t > cs['turn_timeout_s']:
++                if not done:
++                    ctx.note('CAMERA SWEEP turn to %.0f deg timed out (yaw %.0f deg); dwelling '
++                             'anyway' % (math.degrees(self.goal['yaw']), math.degrees(meas)))
++                self.stage, self.stage_t = 'dwell', c.now
++        elif stage == 'dwell':
++            self._hold(self.goal['yaw'])
++            if c.now - self.stage_t >= cs['dwell_s']:
++                g = self.goal
++                self.visited.append((g['x'], g['y']))
++                ctx.sweep_goals += 1
++                self.fails = 0
++                ctx.note('CAMERA SWEEP goal %d (%.2f, %.2f) framed from (%.2f, %.2f), framed %s %%'
++                         % (ctx.sweep_goals, g['x'], g['y'], c.pose[0], c.pose[1],
++                            c.cam_framed_pct()))
++                self.stage, self.goal = 'select', None
++        return Status.RUNNING
++
++    def terminate(self, new_status):
++        if new_status == Status.INVALID and getattr(self, 'stage', None) is not None:
++            self.ctx.sweeping = False
++            self.ctx.sweep_end_reason = 'preempted'
++            self.stage = None
++
++
+ class FollowBreadcrumbs(Leaf):
+     PHASE = 'RETURN'
+ 
+diff -ruN -x __pycache__ orig/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/cache.py new/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/cache.py
+--- orig/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/cache.py	2026-11-22 16:18:54.904308577 +0000
++++ new/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/cache.py	2026-11-28 20:43:46.707269901 +0000
+@@ -107,6 +107,17 @@
+         self.exploration_completed = False
+         self.fuel_stuck = False
+         self.fuel_stuck_since = None
++        # 2026-11-28 (wall strike 20261128_191917): /exploration/stuck_clear, true while FUEL only
++        # HOLDS the stuck flag for its stuck_min_hold (route found / start clear). None = never
++        # heard (a FUEL without the topic: the stuck flag alone counts, as before).
++        self.fuel_stuck_clear = None
++        # Camera sweep (camera_search): /camera_coverage/status and /goals (JSON Strings, 1 Hz)
++        self.cam_status = None        # parsed dict, frame already checked
++        self.cam_status_t = None
++        self.cam_goals = None         # list of goal dicts, frame already checked
++        self.cam_goals_t = None
++        self.cam_bad = 0              # unparseable / wrong-frame messages, counted and ignored
++        self.cam_bad_why = None
+         self.fuel_trigger_t = None    # last /waypoint_generator/waypoints seen (EDM or BT)
+         self.coverage = None          # latest /sdf_map/coverage data list
+         self.coverage_t = None
+@@ -530,9 +541,69 @@
+             self.fuel_stuck_since = t
+         self.fuel_stuck = bool(stuck)
+ 
++    def on_fuel_stuck_clear(self, t, clear):
++        """FUEL's /exploration/stuck_clear (latched): the stuck flag is only held for hysteresis
++        (planning already found a route / a clear start). Clear -> stuck again restarts the
++        stuck clock: the tree needs unstick_after_s of continuous stuck evidence."""
++        clear = bool(clear)
++        if self.fuel_stuck_clear and not clear and self.fuel_stuck:
++            self.fuel_stuck_since = t
++        self.fuel_stuck_clear = clear
++
+     def fuel_stuck_for(self):
+-        """Seconds FUEL has reported stuck, or 0."""
+-        return self.now - self.fuel_stuck_since if self.fuel_stuck else 0.0
++        """Seconds FUEL has reported stuck, or 0 (also 0 while FUEL says the flag is only held)."""
++        if not self.fuel_stuck or self.fuel_stuck_clear:
++            return 0.0
++        return self.now - self.fuel_stuck_since
++
++    # -- camera coverage tracker (camera_search) ------------------------------------------------
++    def _cam_parse(self, text, frame):
++        try:
++            d = json.loads(text)
++        except (TypeError, ValueError):
++            d = None
++        if not isinstance(d, dict):
++            why = 'unparseable'
++        elif d.get('frame') != frame:
++            why = 'frame %r, not %r' % (d.get('frame'), frame)
++        else:
++            return d
++        self.cam_bad += 1
++        self.cam_bad_why = why
++        return None
++
++    def on_cam_status(self, t, text, frame='camera_init'):
++        d = self._cam_parse(text, frame)
++        if d is not None:
++            self.cam_status, self.cam_status_t = d, t
++
++    def on_cam_goals(self, t, text, frame='camera_init'):
++        d = self._cam_parse(text, frame)
++        if d is None:
++            return
++        goals = []
++        for g in d.get('goals') or ():
++            try:
++                q = {k: float(g[k]) for k in ('x', 'y', 'yaw', 'gain')}
++            except (KeyError, TypeError, ValueError):
++                continue
++            if all(math.isfinite(v) for v in q.values()):
++                goals.append(q)
++        self.cam_goals, self.cam_goals_t = goals, t
++
++    def cam_age(self):
++        """Seconds since the older of the last good status / goals message, None if either is
++        missing."""
++        if self.cam_status_t is None or self.cam_goals_t is None:
++            return None
++        return self.now - min(self.cam_status_t, self.cam_goals_t)
++
++    def cam_framed_pct(self):
++        st = self.cam_status
++        try:
++            return None if st is None else float(st.get('framed_pct'))
++        except (TypeError, ValueError):
++            return None
+ 
+     def on_completed(self, t, done):
+         if done:
+diff -ruN -x __pycache__ orig/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/logic.py new/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/logic.py
+--- orig/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/logic.py	2026-11-27 15:25:02.831589179 +0000
++++ new/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/logic.py	2026-11-28 21:04:07.232052469 +0000
+@@ -39,6 +39,57 @@
+                     del self.tags[i + 1:-1]
+                 break
+ 
++    def backoff_route(self, x, y, min_path_m, max_path_m=None, tag=None, ahead_tol_m=0.3,
++                      motion_m=0.5):
++        """2026-11-28 un-stick fix (c), wall strike 20261128_191917: the crumbs to fly back
++        through, walking the FLOWN trail (history, never loop-cut) backwards from (x, y) until
++        min_path_m of PATH length is covered. The old straight-line test on the loop-cut trail
++        picked a crumb laid 280 s earlier that lay AHEAD of the vehicle. Only crumbs laid under
++        `tag` (the drift shift applied now; None = any) are walked. The end point must not lie
++        ahead of the vehicle along its recent motion (the last motion_m of the trail) by more
++        than ahead_tol_m; if it does, the walk goes on, up to max_path_m (default 3 x min).
++        Returns the list of (x, y) to fly through, last = the target, or None."""
++        hist, tags = self.history, self.history_tags
++        if max_path_m is None:
++            max_path_m = 3.0 * min_path_m
++        # recent motion direction: from the trail point motion_m back (path) to the vehicle
++        mdir, acc, px, py = None, 0.0, x, y
++        for k in range(len(hist) - 1, -1, -1):
++            acc += math.hypot(hist[k][0] - px, hist[k][1] - py)
++            px, py = hist[k]
++            if acc >= motion_m:
++                n = math.hypot(x - px, y - py)
++                if n > 1e-6:
++                    mdir = ((x - px) / n, (y - py) / n)
++                break
++        route, acc, px, py = [], 0.0, x, y
++        for k in range(len(hist) - 1, -1, -1):
++            if tag is not None and math.hypot(tags[k][0] - tag[0], tags[k][1] - tag[1]) > 1e-3:
++                break
++            cx, cy = hist[k]
++            acc += math.hypot(cx - px, cy - py)
++            px, py = cx, cy
++            route.append((cx, cy))
++            if acc > max_path_m + 1e-9:
++                break
++            if acc >= min_path_m:
++                ahead = 0.0 if mdir is None else (cx - x) * mdir[0] + (cy - y) * mdir[1]
++                if ahead <= ahead_tol_m and math.hypot(cx - x, cy - y) > 0.2:
++                    return route
++        return None
++
++    def return_length(self, x, y):
++        """Length of the loop-cut trail back to the first crumb from (x, y): the distance to the
++        nearest crumb plus the trail from it (an estimate of the RETURN, for the camera sweep
++        budget). 0.0 without crumbs."""
++        pts = self.crumbs
++        if not pts:
++            return 0.0
++        k = min(range(len(pts)), key=lambda i: math.hypot(pts[i][0] - x, pts[i][1] - y))
++        return math.hypot(pts[k][0] - x, pts[k][1] - y) + sum(
++            math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1])
++            for i in range(1, k + 1))
++
+     def home_tags(self):
+         """Tags matching home_waypoints: the reversed trail's, then zeros for the door and pad."""
+         return list(reversed(self.tags)) + [(0.0, 0.0)] * 4
+@@ -173,11 +224,13 @@
+         return pct >= self.min_pct and growth < self.growth_m2
+ 
+ 
+-def command_owner(phase, fuel_recovering=False, relocalising=False, unsticking=False):
++def command_owner(phase, fuel_recovering=False, relocalising=False, unsticking=False,
++                  sweeping=False):
+     """Who may drive /planning/pos_cmd (BT doc §7.3): FUEL while it explores, the mission
+-    otherwise, including while it holds the vehicle during a FUEL restart, a re-localisation or
+-    an un-stick back-off. The guard enforces it once the tree announces it on /mission/cmd_owner."""
+-    held = fuel_recovering or relocalising or unsticking
++    otherwise, including while it holds the vehicle during a FUEL restart, a re-localisation, an
++    un-stick back-off or the camera sweep (2026-11-28: FUEL stopped, phase still EXPLORATION for
++    the GCS). The guard enforces it once the tree announces it on /mission/cmd_owner."""
++    held = fuel_recovering or relocalising or unsticking or sweeping
+     return 'planner' if phase == 'EXPLORATION' and not held else 'mission'
+ 
+ 
+diff -ruN -x __pycache__ orig/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/motion.py new/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/motion.py
+--- orig/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/motion.py	2026-11-28 18:43:18.714832911 +0000
++++ new/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/motion.py	2026-11-28 20:44:10.412781833 +0000
+@@ -128,19 +128,21 @@
+         return {'x': point[0], 'y': point[1], 'z': point[2], 'vx': 0.0, 'vy': 0.0, 'yaw': yaw,
+                 'traj': traj}
+ 
+-    def toward(self, pose, yaw_now, target, lead_limit, traj):
+-        """EDM run_return (lead 1.0, traj 3) / run_descend (lead 0.6, traj 4) setpoint."""
++    def toward(self, pose, yaw_now, target, lead_limit, traj, keep_yaw=False):
++        """EDM run_return (lead 1.0, traj 3) / run_descend (lead 0.6, traj 4) setpoint.
++        keep_yaw (2026-11-28): command yaw_now as given instead of the entry yaw (un-stick
++        back-off, camera sweep: no turn while translating in a narrow corridor)."""
+         ex, ey = target[0] - pose[0], target[1] - pose[1]
+         d = math.hypot(ex, ey)
+         if d > lead_limit:
+             ex, ey = ex * lead_limit / d, ey * lead_limit / d
+         self.setpoint_xy = [pose[0] + ex, pose[1] + ey]
+-        yaw = self.entry_yaw if self.entry_yaw is not None else yaw_now
++        yaw = self.entry_yaw if self.entry_yaw is not None and not keep_yaw else yaw_now
+         return self._cmd(self.setpoint_xy[0], self.setpoint_xy[1], yaw, traj), d
+ 
+-    def along(self, point, vel, yaw_now, traj=3):
++    def along(self, point, vel, yaw_now, traj=3, keep_yaw=False):
+         """2026-11-27 RETURN speed fix: a reference point on the route with velocity feed-forward
+-        (follow.RouteFollower), same yaw rule and trajectory id as toward()."""
++        (follow.RouteFollower), same yaw rule (and keep_yaw) and trajectory id as toward()."""
+         self.setpoint_xy = [point[0], point[1]]
+-        yaw = self.entry_yaw if self.entry_yaw is not None else yaw_now
++        yaw = self.entry_yaw if self.entry_yaw is not None and not keep_yaw else yaw_now
+         return self._cmd(point[0], point[1], yaw, traj, vel[0], vel[1])
+diff -ruN -x __pycache__ orig/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/params.py new/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/params.py
+--- orig/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/params.py	2026-11-28 18:43:18.714832911 +0000
++++ new/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/params.py	2026-11-28 21:04:07.235052238 +0000
+@@ -78,6 +78,36 @@
+         'max_lead_m': 0.35,
+         'sources': ['map'],
+     })
++    # 2026-11-28 camera sweep (BT-only, no EDM original): after FUEL's exploration ends (reasons in
++    # `after`) and before RETURN, fly to the camera-coverage tracker's best viewpoints
++    # (/camera_coverage/goals), turn to each goal yaw and dwell, while the mission time budget
++    # allows. /nidar/camera_search/<key>; absent = disabled = exactly the old RETURN hand-off.
++    camera_search: dict = field(default_factory=lambda: {
++        'enabled': False,
++        'status_topic': '/camera_coverage/status',
++        'goals_topic': '/camera_coverage/goals',
++        'frame': 'camera_init',       # messages in any other frame are ignored
++        'stale_s': 3.0,               # tracker older than this: phase skipped / ended
++        'after': ['FUEL completed', 'coverage plateau'],   # return reasons that sweep first
++        'max_mission_s': 1500.0,      # mission elapsed + estimated return must stay under this
++        'max_sweep_s': 600.0,         # hard cap on the sweep itself
++        'dwell_s': 2.0,               # hold at the goal yaw
++        'min_gain': 1.0,              # goals under this gain (tracker units) are not flown
++        'target_pct': 95.0,           # framed_pct at which the sweep ends
++        'max_plan_failures': 3,       # consecutive failed plans / legs end the sweep
++        'plan_timeout_s': 4.0,        # plan_home answer wait (the service's own budget is 2.6 s)
++        'len_bias_m': 1.0,            # score = gain / (straight distance + len_bias_m)
++        'visited_radius_m': 0.5,      # goals this close to a visited / failed one are skipped
++        'goal_tol_m': 0.4,            # plan_home tolerance (snaps to a clear cell), <= 0.6
++        'accept_m': 0.25,             # leg end acceptance radius
++        'yaw_rate': 0.5,              # rad/s commanded while turning in place (guard caps more)
++        'yaw_tol_deg': 10.0,
++        'turn_timeout_s': 10.0,
++        'return_speed_mps': 0.18,     # return speed estimate (lower measured leg speed wins)
++        'return_margin_s': 60.0,
++        'land_allow_s': 60.0,         # descend + align + land allowance
++        'leg_timeout_min_s': 20.0,    # leg deadline = max(this, 3 x length / speed + 20)
++    })
+     # BT-only (nidar.mission_bt)
+     tick_hz: float = 10.0
+     status_hz: float = 2.0
+@@ -344,6 +374,15 @@
+             val = [val] if isinstance(val, str) else list(val or [])
+         p.return_speed_ff[k] = type(v)(val)
+     p.return_speed_ff['speed_mps'] = min(p.return_speed_ff['speed_mps'], 0.5)   # FUEL max_vel
++    for k, v in list(p.camera_search.items()):
++        val = get('/nidar/camera_search/' + k, v)
++        if isinstance(v, bool):
++            val = val.strip().lower() in ('1', 'true', 'yes', 'on') if isinstance(val, str) \
++                else bool(val)
++        elif isinstance(v, list):
++            val = [val] if isinstance(val, str) else list(val or [])
++        p.camera_search[k] = type(v)(val)
++    p.camera_search['goal_tol_m'] = min(max(p.camera_search['goal_tol_m'], 0.05), 0.6)
+     p.descend_accept = float(get('/nidar/descend/accept_radius', p.descend_accept))
+     p.descend_timeout = float(get('/nidar/descend/timeout', p.descend_timeout))
+ 
+diff -ruN -x __pycache__ orig/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/tree.py new/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/tree.py
+--- orig/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/tree.py	2026-11-09 16:54:08.027677008 +0000
++++ new/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/tree.py	2026-11-28 21:04:07.238052007 +0000
+@@ -19,6 +19,7 @@
+     return_home = Sequence('ReturnHome', memory=True, children=[
+         b.ReturnRequired('ReturnRequired', ctx),
+         b.StopFuelAndWaitHandover('StopFuelAndWaitHandover', ctx),
++        b.CameraSweep('CameraSweep', ctx),      # camera_search.enabled false: SUCCESS at once
+         b.FollowBreadcrumbs('FollowBreadcrumbs', ctx),
+         b.AlignOverPad('AlignOverPad', ctx),
+         b.LandAndConfirm('LandAndConfirm', ctx),
+diff -ruN -x __pycache__ orig/catkin_ws/src/nidar_mission_bt/test/test_camerasweep.py new/catkin_ws/src/nidar_mission_bt/test/test_camerasweep.py
+--- orig/catkin_ws/src/nidar_mission_bt/test/test_camerasweep.py	1970-01-01 00:00:00.000000000 +0000
++++ new/catkin_ws/src/nidar_mission_bt/test/test_camerasweep.py	2026-11-28 21:06:26.536667624 +0000
+@@ -0,0 +1,427 @@
++#!/usr/bin/env python3
++"""2026-11-28 camera sweep (CameraSweep leaf, camera_search): goal sequencing through
++/planning/plan_home + RouteFollower + turn + dwell, every stop condition, and enabled: false =
++the RETURN exactly as before (same commands, same phases, no notes)."""
++import json
++import math
++import os
++import sys
++import unittest
++
++sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'src'))
++sys.path.insert(0, os.path.dirname(__file__))
++
++from py_trees.common import Status                                          # noqa: E402
++
++from nidar_mission_bt import logic                                          # noqa: E402
++from nidar_mission_bt.behaviours import CameraSweep                         # noqa: E402
++import test_padreturn as tp                                                 # noqa: E402
++import test_planhome as th                                                  # noqa: E402
++
++FR = 'camera_init'
++
++
++def goal(x, y, yaw=0.0, gain=10.0):
++    return {'x': x, 'y': y, 'yaw': yaw, 'gain': gain, 'tx': x + 1.0, 'ty': y}
++
++
++class SweepSim(object):
++    """A return_sim with a trail, the sweep leaf, a P-controlled vehicle (position and yaw) and a
++    tracker that publishes at 1 Hz."""
++
++    def __init__(self, goals=(), pct=40.0, ru=50, start=(6.0, 0.0), mission_s=300.0,
++                 replies=None, **cfg):
++        self.s = s = tp.return_sim([], door=(2.0, 0.0))
++        s.ctx.crumbs = logic.Breadcrumbs(s.p.crumb_spacing, s.p.crumb_loop_radius)
++        th.lay(s.ctx.crumbs, th.line((2.5, 0.0), (6.0, 0.0)))
++        s.p.return_planner['enabled'] = True
++        c = dict(enabled=True)
++        c.update(cfg)
++        s.p.camera_search.update(c)
++        s.ctx.return_reason = 'FUEL completed'
++        s.c.armed_since = s.t - mission_s
++        self.goals, self.pct, self.ru = list(goals), pct, ru
++        self.pos, self.yaw = list(start), 0.0
++        self.pub = True
++        self.fake = th.FakePlanner(*(replies or [self.straight]))
++        s.out.plan_home = self.fake
++        self.leaf = CameraSweep('sweep', s.ctx)
++        s.c.now = s.t
++        s.c.on_pose(s.t, self.pos[0], self.pos[1], 1.2, self.yaw)
++        self.last_pub = None
++        self.publish()
++        self.leaf.initialise()
++        self.cmds = s.out.cmds
++
++    def straight(self):
++        """The plan: a straight line from the request's start to its goal."""
++        a, b = self.fake.calls[-1][0], self.fake.calls[-1][1]
++        return th.Req(th.line(a, b, 0.5))
++
++    def publish(self):
++        s = self.s
++        if self.pub:
++            s.c.on_cam_status(s.t, json.dumps({'t': s.t, 'frame': FR, 'free_cells': 1000,
++                                               'framed_cells': 400, 'framed_pct': self.pct,
++                                               'reachable_unframed': self.ru}), FR)
++            s.c.on_cam_goals(s.t, json.dumps({'t': s.t, 'frame': FR, 'goals': self.goals}), FR)
++        self.last_pub = s.t
++
++    def tick(self, n=1, kp=1.2, vmax=0.6, move=True):
++        s, r = self.s, None
++        for _ in range(n):
++            s.t += s.ctx.dt
++            s.c.now = s.t
++            s.c.on_odom(s.t)
++            s.c.on_pose(s.t, self.pos[0], self.pos[1], 1.2, self.yaw)
++            s.c.speed = 0.3
++            if s.t - self.last_pub >= 1.0:
++                self.publish()
++            n0 = len(self.cmds)
++            r = self.leaf.update()
++            if r != Status.RUNNING:
++                return r
++            if move and len(self.cmds) > n0:
++                c = self.cmds[-1][1]
++                vx, vy = kp * (c['x'] - self.pos[0]), kp * (c['y'] - self.pos[1])
++                v = math.hypot(vx, vy)
++                if v > vmax:
++                    vx, vy = vx * vmax / v, vy * vmax / v
++                self.pos[0] += vx * s.ctx.dt
++                self.pos[1] += vy * s.ctx.dt
++                dy = math.atan2(math.sin(c['yaw'] - self.yaw), math.cos(c['yaw'] - self.yaw))
++                self.yaw += max(-0.8 * s.ctx.dt, min(0.8 * s.ctx.dt, 2.0 * dy * s.ctx.dt))
++        return r
++
++    def run(self, seconds):
++        for _ in range(int(seconds / self.s.ctx.dt)):
++            r = self.tick()
++            if r != Status.RUNNING:
++                return r
++        return Status.RUNNING
++
++    def notes(self, text):
++        return [n for _, n in self.s.ctx.notes if text in n]
++
++
++class TestSequencing(unittest.TestCase):
++    def test_two_goals_in_order_each_planned_flown_turned_and_dwelt(self):
++        sim = SweepSim([goal(8.0, 1.0, 1.0, 10.0), goal(8.0, -2.0, -1.5, 6.0)],
++                       dwell_s=2.0, max_sweep_s=600.0)
++        s = sim.s
++        r = sim.run(200)
++        self.assertEqual(r, Status.SUCCESS)
++        self.assertEqual(s.ctx.sweep_goals, 2)
++        self.assertEqual(s.ctx.sweep_end_reason, 'no goal left')
++        self.assertFalse(s.ctx.sweeping)
++        goals_planned = [c[1] for c in sim.fake.calls]
++        self.assertEqual(goals_planned, [(8.0, 1.0), (8.0, -2.0)], 'best gain/(dist+bias) first')
++        svc = sim.fake.calls[0]
++        self.assertEqual(svc[2], '/planning/plan_home')
++        self.assertAlmostEqual(svc[5], s.p.camera_search['goal_tol_m'])
++        self.assertEqual(s.ctx.phase, 'EXPLORATION')
++        self.assertEqual(len(sim.notes('framed from')), 2)
++
++    def test_dwell_faces_the_goal_yaw_for_dwell_s(self):
++        sim = SweepSim([goal(8.0, 1.0, 1.0)], dwell_s=2.0)
++        s = sim.s
++        while s.ctx.sweep_goals == 0 and s.t < 200:
++            sim.tick()
++            if sim.leaf.stage == 'dwell':
++                break
++        self.assertEqual(sim.leaf.stage, 'dwell')
++        t0 = s.t
++        self.assertAlmostEqual(self.last_yaw(sim), 1.0, places=6)
++        self.assertLess(abs(math.atan2(math.sin(1.0 - sim.yaw), math.cos(1.0 - sim.yaw))),
++                        math.radians(s.p.camera_search['yaw_tol_deg']) + 1e-6)
++        while sim.leaf.stage == 'dwell':
++            sim.tick()
++        self.assertGreaterEqual(s.t - t0, 2.0 - 1e-6)
++        self.assertLess(s.t - t0, 2.0 + 0.2)
++
++    @staticmethod
++    def last_yaw(sim):
++        return sim.cmds[-1][1]['yaw']
++
++    def test_yaw_is_held_while_translating(self):
++        sim = SweepSim([goal(10.0, 0.0, 2.0)])
++        s = sim.s
++        sim.yaw = 0.3
++        s.c.on_pose(s.t, sim.pos[0], sim.pos[1], 1.2, 0.3)
++        n0 = len(sim.cmds)
++        while sim.leaf.stage != 'turn' and s.t < 100:
++            sim.tick()
++        legs = [c['yaw'] for _, c in sim.cmds[n0:]]
++        self.assertTrue(legs)
++        self.assertTrue(all(abs(y - 0.3) < 1e-6 for y in legs), 'no turn on the leg')
++
++    def test_commands_come_from_the_mission_lease(self):
++        sim = SweepSim([goal(8.0, 1.0)])
++        sim.tick(5)
++        self.assertTrue(sim.s.ctx.sweeping)
++        self.assertEqual(logic.command_owner('EXPLORATION', False, False, False, True), 'mission')
++        self.assertEqual(logic.command_owner('EXPLORATION', False, False, False, False), 'planner')
++
++    def test_visited_and_min_gain_goals_are_not_repeated(self):
++        sim = SweepSim([goal(8.0, 1.0), goal(8.2, 1.1, gain=9.0), goal(9.0, 2.0, gain=0.5)])
++        r = sim.run(200)
++        self.assertEqual(r, Status.SUCCESS)
++        self.assertEqual(len(sim.fake.calls), 1, 'the 2nd is within visited_radius_m, the 3rd '
++                         'under min_gain')
++        self.assertEqual(sim.s.ctx.sweep_end_reason, 'no goal left')
++
++    def test_plan_that_misses_the_goal_is_a_failure(self):
++        far = th.Req([(6.0, 0.0), (7.0, 0.0)])          # ends 2 m from the goal
++        sim = SweepSim([goal(9.0, 0.0)], replies=[far], max_plan_failures=3)
++        sim.run(30)
++        self.assertEqual(sim.s.ctx.sweep_goals, 0)
++        self.assertTrue(sim.notes('plan ends'))
++
++
++class TestStops(unittest.TestCase):
++    def ends(self, sim, why, seconds=60):
++        self.assertEqual(sim.run(seconds), Status.SUCCESS)
++        self.assertIn(why, sim.s.ctx.sweep_end_reason)
++        self.assertFalse(sim.s.ctx.sweeping)
++
++    def test_budget_at_start(self):
++        sim = SweepSim([goal(8.0, 1.0)], mission_s=1500.0)
++        self.assertEqual(sim.tick(), Status.SUCCESS)
++        self.assertIn('budget', sim.s.ctx.sweep_end_reason)
++        self.assertEqual(sim.fake.calls, [])
++
++    def test_budget_counts_the_estimated_return(self):
++        # 6 m of trail at 0.18 m/s = 33 s + 120 s margins: 1400 s + 153 s >= 1500 s
++        sim = SweepSim([goal(8.0, 1.0)], mission_s=1400.0)
++        self.assertEqual(sim.tick(), Status.SUCCESS)
++        self.assertIn('budget', sim.s.ctx.sweep_end_reason)
++        ok = SweepSim([goal(8.0, 1.0)], mission_s=1000.0)
++        ok.tick()
++        self.assertTrue(ok.s.ctx.sweeping)
++
++    def test_budget_stops_a_goal_whose_leg_does_not_fit(self):
++        sim = SweepSim([goal(26.0, 0.0)], start=(6.0, 0.0), mission_s=1150.0)
++        self.ends(sim, 'budget: goal', 30)
++        self.assertEqual(sim.s.ctx.sweep_goals, 0)
++
++    def test_budget_mid_sweep(self):
++        sim = SweepSim([goal(9.0, 0.0)], mission_s=1000.0)
++        sim.tick(10)
++        sim.s.c.armed_since -= 500.0                      # the clock jumps past the budget
++        self.ends(sim, 'budget', 5)
++
++    def test_max_sweep_s(self):
++        sim = SweepSim([goal(9.0, 0.0), goal(9.0, 3.0)], max_sweep_s=5.0)
++        self.ends(sim, 'max_sweep_s', 30)
++
++    def test_no_goals(self):
++        sim = SweepSim([])
++        self.ends(sim, 'no goal left', 5)
++        self.assertEqual(sim.s.ctx.sweep_goals, 0)
++
++    def test_framed_target_reached(self):
++        sim = SweepSim([goal(9.0, 0.0)], pct=96.0, target_pct=95.0)
++        self.ends(sim, 'framed', 5)
++        self.assertEqual(sim.fake.calls, [])
++        sim2 = SweepSim([goal(9.0, 0.0), goal(9.0, 3.0)], target_pct=95.0)
++        sim2.run(3)
++        sim2.pct = 97.0
++        self.ends(sim2, 'framed', 60)
++
++    def test_nothing_reachable_unframed(self):
++        self.ends(SweepSim([goal(9.0, 0.0)], ru=0), 'no reachable unframed', 5)
++
++    def test_three_plan_failures(self):
++        sim = SweepSim([goal(9.0, 0.0), goal(9.0, 3.0), goal(9.0, -3.0), goal(9.0, 6.0)],
++                       replies=[th.Req(None, error='empty plan')], max_plan_failures=3)
++        self.ends(sim, '3 consecutive', 30)
++        self.assertEqual(len(sim.fake.calls), 3)
++        self.assertEqual(sim.s.ctx.sweep_goals, 0)
++
++    def test_a_success_resets_the_failure_count(self):
++        bad = th.Req(None, error='empty plan')
++        sim = SweepSim([goal(8.0, 1.0, gain=10), goal(9.0, 3.0, gain=5), goal(9.0, -3.0, gain=4),
++                        goal(9.0, 6.0, gain=3)], max_plan_failures=2)
++        calls = []
++
++        def planner():
++            calls.append(1)
++            return bad if len(calls) in (2, 4) else sim.straight()
++        sim.fake.replies = [planner]
++        sim.run(400)
++        self.assertGreaterEqual(len(sim.fake.calls), 4, 'failures 1, 1 separated by successes')
++
++    def test_service_unavailable_counts_as_failure(self):
++        sim = SweepSim([goal(9.0, 0.0), goal(9.0, 3.0)], max_plan_failures=2)
++        sim.s.out.plan_home = lambda *a, **k: None
++        self.ends(sim, '2 consecutive', 10)
++
++    def test_plan_timeout(self):
++        pending = th.Req(None, done=False)
++        sim = SweepSim([goal(9.0, 0.0)], replies=[pending], plan_timeout_s=1.0,
++                       max_plan_failures=1)
++        self.ends(sim, '1 consecutive', 10)
++        self.assertTrue(sim.notes('no answer'))
++
++    def test_leg_timeout_is_a_failure(self):
++        sim = SweepSim([goal(9.0, 0.0)], max_plan_failures=1, leg_timeout_min_s=3.0)
++        sim.s.p.return_speed_ff['speed_mps'] = 3.0       # deadline = max(3, 3 x 3 / 3 + 20) -> 23 s
++        for _ in range(700):
++            if sim.tick(move=False) != Status.RUNNING:
++                break
++        self.assertIn('1 consecutive', sim.s.ctx.sweep_end_reason)
++        self.assertTrue(sim.notes('leg timeout'))
++
++    def test_drift_shift_ends_it(self):
++        sim = SweepSim([goal(10.0, 0.0), goal(10.0, 3.0)])
++        sim.tick(10)
++        self.assertTrue(sim.s.ctx.sweeping)
++        sim.s.c.drift_shift = lambda: (0.4, 0.1)
++        self.ends(sim, 'drift shift', 5)
++
++    def test_stale_tracker_ends_it(self):
++        sim = SweepSim([goal(10.0, 0.0), goal(10.0, 3.0)], stale_s=3.0)
++        sim.tick(10)
++        sim.pub = False                                   # the tracker goes silent
++        self.ends(sim, 'stale', 10)
++
++    def test_no_tracker_at_all_skips_the_sweep(self):
++        sim = SweepSim([goal(10.0, 0.0)])
++        sim.pub = False
++        sim.s.c.cam_status = sim.s.c.cam_status_t = None
++        sim.s.c.cam_goals = sim.s.c.cam_goals_t = None
++        self.assertEqual(sim.tick(), Status.SUCCESS)
++        self.assertTrue(sim.notes('skipped'))
++        self.assertFalse(sim.s.ctx.sweeping)
++
++    def test_other_return_reasons_do_not_sweep(self):
++        for why in ('mission clock reserve', 'FUEL map frozen', 'FUEL lost again (restarts used: 1)'):
++            sim = SweepSim([goal(9.0, 0.0)])
++            sim.s.ctx.return_reason = why
++            self.assertEqual(sim.tick(), Status.SUCCESS)
++            self.assertEqual(sim.fake.calls, [])
++            self.assertFalse(sim.s.ctx.sweeping)
++
++    def test_needs_the_return_planner(self):
++        sim = SweepSim([goal(9.0, 0.0)])
++        sim.s.p.return_planner['enabled'] = False
++        self.assertEqual(sim.tick(), Status.SUCCESS)
++        self.assertIn('return_planner', sim.s.ctx.sweep_end_reason)
++
++    def test_wrong_frame_and_garbage_are_ignored(self):
++        sim = SweepSim([goal(9.0, 0.0)])
++        c = sim.s.c
++        n = c.cam_bad
++        c.on_cam_status(1.0, json.dumps({'frame': 'map', 'framed_pct': 99.0}), FR)
++        c.on_cam_goals(1.0, 'not json', FR)
++        c.on_cam_goals(1.0, json.dumps({'frame': FR, 'goals': [{'x': 1}, {'x': 1, 'y': 2,
++                       'yaw': float('nan'), 'gain': 1}]}), FR)
++        self.assertEqual(c.cam_bad, n + 2)
++        self.assertEqual(c.cam_goals, [], 'malformed / non-finite goals dropped')
++        self.assertLess(c.cam_framed_pct(), 99.0)
++
++
++class TestDisabledIsUnchanged(unittest.TestCase):
++    def test_disabled_is_a_silent_instant_success(self):
++        sim = SweepSim([goal(9.0, 0.0)], enabled=False)
++        ph = sim.s.ctx.phase
++        self.assertEqual(sim.tick(), Status.SUCCESS)
++        self.assertEqual(sim.s.ctx.phase, ph)
++        self.assertEqual(sim.cmds[len(sim.cmds):], [])
++        self.assertEqual(sim.fake.calls, [])
++        self.assertEqual(sim.notes('CAMERA'), [])
++        self.assertFalse(sim.s.ctx.sweeping)
++
++    def test_default_params_are_disabled(self):
++        from nidar_mission_bt import params
++        import test_active as ta
++        p = params.load(ta.get)
++        self.assertFalse(p.camera_search['enabled'])
++
++    def _return_trace(self, enabled, tree=True):
++        s = tp.return_sim([], door=(2.0, 0.0))
++        s.ctx.crumbs = logic.Breadcrumbs(s.p.crumb_spacing, s.p.crumb_loop_radius)
++        th.lay(s.ctx.crumbs, th.line((2.5, 0.0), (8.0, 0.0)))
++        s.p.camera_search['enabled'] = enabled
++        s.p.return_planner['enabled'] = True
++        s.out.plan_home = th.FakePlanner(lambda: th.Req(th.line((8.0, 0.0), (2.6, 0.0), 0.5)))
++        if not tree:                     # the tree without the CameraSweep leaf = the old tree
++            seq = s.tree.root.children[1]
++            seq.children = [ch for ch in seq.children if ch.name != 'CameraSweep']
++        s.c.armed_since = s.t - 300.0
++        s.c.on_state(s.t, True, 'OFFBOARD')
++        s.c.exploration_completed = True
++        pos = [8.0, 0.0]
++        trace = []
++        for _ in range(900):
++            s.t += s.ctx.dt
++            s.c.now = s.t
++            s.c.on_odom(s.t)
++            s.c.on_pose(s.t, pos[0], pos[1], 1.2, 0.0)
++            s.c.speed = 0.3
++            n0 = len(s.out.cmds)
++            s.tree.tick()
++            if len(s.out.cmds) > n0:
++                c = s.out.cmds[-1][1]
++                trace.append((s.ctx.phase, tuple(sorted(c.items()))))
++                pos[0] += max(-0.03, min(0.03, 1.2 * (c['x'] - pos[0]) * s.ctx.dt))
++                pos[1] += max(-0.03, min(0.03, 1.2 * (c['y'] - pos[1]) * s.ctx.dt))
++        return trace, s.ctx.phase_events, [n for _, n in s.ctx.notes if 'CAMERA' in n]
++
++    def test_tree_with_the_leaf_disabled_equals_the_tree_without_it(self):
++        a, pa, na = self._return_trace(False, tree=True)
++        b, pb, nb = self._return_trace(False, tree=False)
++        self.assertTrue(a, 'the return flew')
++        self.assertEqual(a, b)
++        self.assertEqual(pa, pb)
++        self.assertEqual(na, [])
++
++
++class TestInTheTree(unittest.TestCase):
++    def test_sweep_sits_between_the_handover_and_the_return(self):
++        from nidar_mission_bt.tree import build
++        s = tp.return_sim([], door=(2.0, 0.0))
++        names = [ch.name for ch in s.tree.root.children[1].children]
++        self.assertEqual(names, ['ReturnRequired', 'StopFuelAndWaitHandover', 'CameraSweep',
++                                 'FollowBreadcrumbs', 'AlignOverPad', 'LandAndConfirm'])
++        del build
++
++    def test_enabled_sweep_then_return_through_the_tree(self):
++        sim = SweepSim([goal(8.0, 1.0)], start=(6.0, 0.0))
++        s = sim.s
++        s.c.on_state(s.t, True, 'OFFBOARD')
++        s.ctx.return_reason = None
++        s.c.exploration_completed = True
++        s.ctx.exploring = True
++        s.ctx.phase = 'EXPLORATION'
++        seen = []
++        for _ in range(4000):
++            s.t += s.ctx.dt
++            s.c.now = s.t
++            s.c.on_odom(s.t)
++            s.c.on_pose(s.t, sim.pos[0], sim.pos[1], 1.2, sim.yaw)
++            s.c.speed = 0.3
++            if s.t - sim.last_pub >= 1.0:
++                sim.publish()
++            if s.t - getattr(sim, 'cov_t', -9.0) >= 2.0:
++                sim.cov_t, sim.cov_age = s.t, getattr(sim, 'cov_age', 100.0) + 2.0
++                data = [0.0] * 11
++                data[7], data[10] = 90.0, sim.cov_age
++                s.c.on_coverage(s.t, data)
++            n0 = len(sim.cmds)
++            s.tree.tick()
++            seen.append(s.ctx.sweeping)
++            if len(sim.cmds) > n0:
++                c = sim.cmds[-1][1]
++                sim.pos[0] += max(-0.03, min(0.03, 1.2 * (c['x'] - sim.pos[0]) * s.ctx.dt))
++                sim.pos[1] += max(-0.03, min(0.03, 1.2 * (c['y'] - sim.pos[1]) * s.ctx.dt))
++                sim.yaw = c['yaw'] if abs(c['yaw'] - sim.yaw) < 0.02 else \
++                    sim.yaw + math.copysign(0.02, c['yaw'] - sim.yaw)
++        self.assertEqual(s.ctx.return_reason, 'FUEL completed')
++        self.assertTrue(any(seen) and not seen[-1])
++        self.assertEqual(s.ctx.sweep_goals, 1)
++        self.assertIn(s.ctx.phase, ('RETURN', 'DESCEND', 'LAND'))
++
++
++if __name__ == '__main__':
++    unittest.main()
+diff -ruN -x __pycache__ orig/catkin_ws/src/nidar_mission_bt/test/test_unstick_fix.py new/catkin_ws/src/nidar_mission_bt/test/test_unstick_fix.py
+--- orig/catkin_ws/src/nidar_mission_bt/test/test_unstick_fix.py	1970-01-01 00:00:00.000000000 +0000
++++ new/catkin_ws/src/nidar_mission_bt/test/test_unstick_fix.py	2026-11-28 21:05:23.615588235 +0000
+@@ -0,0 +1,150 @@
++#!/usr/bin/env python3
++"""2026-11-28 un-stick fix (wall strike 20261128_191917): (a) the back-off keeps the current yaw,
++(b) a stuck flag FUEL only holds for hysteresis (/exploration/stuck_clear) starts no back-off and
++a fresh stuck report restarts the clock, (c) the target is chosen by PATH length backwards along
++the flown trail."""
++import math
++import os
++import sys
++import unittest
++
++sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'src'))
++sys.path.insert(0, os.path.dirname(__file__))
++
++from nidar_mission_bt import logic                                          # noqa: E402
++import test_active as ta                                                    # noqa: E402
++
++
++def line(a, b, step=0.5):
++    n = max(1, int(round(math.hypot(b[0] - a[0], b[1] - a[1]) / step)))
++    return [(a[0] + (b[0] - a[0]) * k / n, a[1] + (b[1] - a[1]) * k / n) for k in range(n + 1)]
++
++
++def trail(pts):
++    cr = logic.Breadcrumbs(0.4, 0.05)
++    for x, y in pts:
++        cr.record(x, y)
++    return cr
++
++
++class TestBackoffRoute(unittest.TestCase):
++    def test_path_length_back_along_a_straight_trail(self):
++        cr = trail(line((0, 0), (5, 0)))
++        route = cr.backoff_route(5.0, 0.0, 1.2)
++        self.assertTrue(route)
++        self.assertGreaterEqual(logic.path_length([(5.0, 0.0)] + route), 1.2)
++        self.assertLess(logic.path_length([(5.0, 0.0)] + route), 1.2 + 0.5 + 1e-9)
++        self.assertTrue(all(x <= 5.0 for x, _ in route))
++        self.assertLess(route[-1][0], 4.0)
++
++    def test_u_turn_picks_the_flown_path_not_a_straight_line_crumb(self):
++        # out along y=0 to x=2, up 0.4, back along y=0.4: the crumb (1.0, 0) is only 0.6 m
++        # (straight) from the vehicle at (1.5, 0.4) but 1.9 m back along the flown path.
++        cr = trail(line((0, 0), (2, 0)) + line((2, 0.4), (1.5, 0.4)))
++        route = cr.backoff_route(1.5, 0.4, 1.2)
++        self.assertTrue(route)
++        self.assertIn((2.0, 0.4), route, 'the corner of the flown path is flown through')
++        self.assertEqual(route[-1], (1.5, 0.0))
++        self.assertLess(route.index((2.0, 0.4)), route.index((2.0, 0.0)))
++        self.assertGreaterEqual(logic.path_length([(1.5, 0.4)] + route), 1.2)
++
++    def test_never_ends_ahead_of_the_vehicle(self):
++        cr = trail(line((0, 0), (2, 0)) + line((2, 0.4), (1.5, 0.4)))
++        # 1.9 m of path ends at (1.0, 0), 0.5 m ahead (west) of the vehicle moving west: rejected,
++        # and so is every crumb further on (all ahead): no route rather than a route into the wall.
++        self.assertIsNone(cr.backoff_route(1.5, 0.4, 1.9))
++
++    def test_too_little_trail_and_foreign_tags(self):
++        self.assertIsNone(trail(line((0, 0), (0.6, 0))).backoff_route(0.6, 0.0, 1.2))
++        self.assertIsNone(logic.Breadcrumbs(0.4, 0.05).backoff_route(0.0, 0.0, 1.2))
++        cr = logic.Breadcrumbs(0.4, 0.05)
++        for x, y in line((0, 0), (3, 0)):
++            cr.record(x, y, tag=(0.5, 0.0))      # laid under another drift shift
++        self.assertIsNone(cr.backoff_route(3.0, 0.0, 1.2, tag=(0.0, 0.0)))
++        self.assertTrue(cr.backoff_route(3.0, 0.0, 1.2, tag=(0.5, 0.0)))
++
++
++class TestUnstickFix(unittest.TestCase):
++    def setUp(self):
++        self.h = ta.TestActive('test_active_mode_and_rate')
++
++    def test_held_flag_never_starts_a_backoff(self):
++        s = ta.Sim()
++        self.h.lay_trail(s)
++        s.c.on_fuel_stuck(s.t, True)
++        s.c.on_fuel_stuck_clear(s.t, True)           # FUEL: route found, flag only held
++        self.assertEqual(s.c.fuel_stuck_for(), 0.0)
++        self.h.track(s, s.p.unstick_after_s + 10.0)
++        self.assertEqual(s.ctx.unsticks, 0)
++        self.assertFalse(s.ctx.unsticking)
++
++    def test_fresh_stuck_evidence_restarts_the_clock(self):
++        s = ta.Sim()
++        self.h.lay_trail(s)
++        s.c.on_fuel_stuck(s.t, True)
++        self.h.track(s, s.p.unstick_after_s - 1.0)
++        s.c.on_fuel_stuck_clear(s.t, True)           # held ...
++        self.h.track(s, 5.0)
++        s.c.on_fuel_stuck_clear(s.t, False)          # ... then stuck again (fresh reason)
++        self.assertAlmostEqual(s.c.fuel_stuck_for(), 0.0, places=6)
++        self.h.track(s, s.p.unstick_after_s - 0.5)
++        self.assertEqual(s.ctx.unsticks, 0, 'a full unstick_after_s of fresh evidence is needed')
++        self.h.track(s, 1.0)
++        self.assertEqual(s.ctx.unsticks, 1)
++
++    def test_without_stuck_clear_topic_the_flag_alone_counts(self):
++        s = ta.Sim()
++        self.assertIsNone(s.c.fuel_stuck_clear)
++        self.h.lay_trail(s)
++        s.c.on_fuel_stuck(s.t, True)
++        self.h.track(s, s.p.unstick_after_s + 1.0)
++        self.assertEqual(s.ctx.unsticks, 1)
++
++    def test_backoff_keeps_the_current_yaw(self):
++        s = ta.Sim()
++        self.h.lay_trail(s)
++        s.motion.entry_yaw = math.radians(108.0)     # the old code turned to this
++        s.c.on_pose(s.t, s.pose[0], s.pose[1], s.pose[2], 0.0)
++        s.c.on_fuel_stuck(s.t, True)
++        n0 = len(s.out.cmds)
++        self.h.track(s, s.p.unstick_after_s + 0.5)
++        self.assertTrue(s.ctx.unsticking)
++        self.h.until_handed_back(s)
++        yaws = [c['yaw'] for _, c in s.out.cmds[n0:]]
++        self.assertTrue(yaws)
++        self.assertTrue(all(abs(y) < 1e-9 for y in yaws), 'no yaw command but the held 0 deg: %s'
++                        % sorted(set(round(y, 3) for y in yaws)))
++        self.assertTrue(any('yaw held 0 deg' in t for _, t in s.ctx.notes))
++
++    def test_backoff_flies_the_crumb_path_and_ends_behind(self):
++        s = ta.Sim()
++        self.h.lay_trail(s)
++        x0 = s.pose[0]
++        s.c.on_fuel_stuck(s.t, True)
++        self.h.track(s, s.p.unstick_after_s + 0.5)
++        self.h.until_handed_back(s)
++        self.assertLess(s.pose[0], x0 - s.p.unstick_backoff_m + 0.2)
++        self.assertTrue(any('crumbs, path' in t for _, t in s.ctx.notes))
++
++
++class TestFuelHeldCache(unittest.TestCase):
++    def test_clear_event_semantics(self):
++        from nidar_mission_bt.cache import StateCache
++        from nidar_mission_bt import params
++        c = StateCache(params.load(ta.get))
++        c.now = 10.0
++        c.on_fuel_stuck(10.0, True)
++        c.now = 20.0
++        self.assertAlmostEqual(c.fuel_stuck_for(), 10.0)
++        c.on_fuel_stuck_clear(20.0, True)
++        c.now = 25.0
++        self.assertEqual(c.fuel_stuck_for(), 0.0)
++        c.on_fuel_stuck_clear(25.0, False)
++        c.now = 27.0
++        self.assertAlmostEqual(c.fuel_stuck_for(), 2.0)
++        c.on_fuel_stuck(27.0, False)
++        self.assertEqual(c.fuel_stuck_for(), 0.0)
++
++
++if __name__ == '__main__':
++    unittest.main()

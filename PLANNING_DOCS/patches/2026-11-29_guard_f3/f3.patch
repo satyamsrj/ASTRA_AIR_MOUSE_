@@ -1,0 +1,755 @@
+--- a/catkin_ws/src/nidar_safety/scripts/flight_envelope_guard.py
++++ b/catkin_ws/src/nidar_safety/scripts/flight_envelope_guard.py
+@@ -246,6 +246,10 @@
+         # 2026-11-27 strike fix F1: boundary clamp yields to the clearance push/brake (class default ON).
+         for name in self._BOUNDARY_YIELD_PARAMS:
+             setattr(self, name, bool(rospy.get_param(param_ns + name, getattr(type(self), name))))
++        # 2026-11-28 strike fix F3: push / brake closed on the scanned distance (class default ON).
++        for name in self._SCAN_CLOSURE_PARAMS:
++            val = rospy.get_param(param_ns + name, getattr(type(self), name))
++            setattr(self, name, bool(val) if name == 'clearance_scan_closure' else float(val))
+         self.clearance_pts = np.zeros((0, 2))
+         self.clearance_near = (float('inf'), None)   # nearest_obstacle(clearance_pts), per scan
+         self.clearance_sectors = []                  # clr.sector_obstacles, per scan
+@@ -551,6 +555,30 @@
+     clearance_boundary_yield = True
+     _BOUNDARY_YIELD_PARAMS = ('clearance_boundary_yield',)
+     BOUNDARY_YIELD_COS = 0.5             # cone half-angle 60 deg for "an obstacle toward that side"
++    # 2026-11-28 strike fix F3 (run 20261128_191917, user-approved). All 5 maze strikes: the
++    # guard saw the wall and pushed, but the push damping and the brake used PX4's EKF velocity,
++    # which drifted 0.1-0.34 m/s AWAY from the wall (optical flow); PX4 tracked that biased
++    # velocity to the pushed setpoint, so the vehicle kept closing while the scanned distance
++    # fell below hard_m (run 20261128_191917: 0.374 -> 0.136 m in ~2.5 s, brake zero, EKF vy 0.30
++    # vs true -0.08). Now, per wall the guard pushes off (inside r_push), the inward speed of
++    # push and brake is max(EKF speed toward it, scanned closing rate) (least squares over
++    # clearance_scan_window_s of scans, per wall track keyed by its world normal;
++    # clr.ClosureTracker), and while that wall's scanned distance is < hard_m and not growing
++    # (rate >= -clearance_scan_close_mps) an outward escalation grows at clearance_scan_esc_rate
++    # (m/s^2) on top of the push, total <= clearance_push_vel_max_scan; it is held while the
++    # distance grows inside hard_m, decays at clearance_scan_esc_decay at d >= hard_m or on an
++    # untrusted track, and is dropped with a lost track, a stale scan or landing. Needs
++    # clearance_push_vel (WS-2). hard_m / slow_m and the fence unchanged. False = commands
++    # identical to before.
++    clearance_scan_closure = True        # on/off
++    clearance_scan_window_s = 0.5        # s: closing-rate window (~5 scans at 10 Hz)
++    clearance_scan_close_mps = 0.01      # m/s: rate dead band (closing / growing distance)
++    clearance_scan_esc_rate = 0.3        # m/s^2: escalation growth inside hard_m, d not growing
++    clearance_scan_esc_decay = 0.6       # m/s^2: escalation decay at d >= hard_m
++    clearance_push_vel_max_scan = 0.6    # m/s: cap of push + escalation (> clearance_push_vel_max)
++    _SCAN_CLOSURE_PARAMS = ('clearance_scan_closure', 'clearance_scan_window_s',
++                            'clearance_scan_close_mps', 'clearance_scan_esc_rate',
++                            'clearance_scan_esc_decay', 'clearance_push_vel_max_scan')
+ 
+     def _init_clearance_runtime(self):
+         """Runtime state of the wall-contact fixes (also called by the unit tests)."""
+@@ -589,6 +617,11 @@
+         self.clr_rear_cap = False         # backward cap applied on the last filter call (diag)
+         self.clr_code_last = None         # raw clearance code of the last accepted command (GCS feed)
+         self.clr_code_time = None         # rospy.Time of that command
++        # 2026-11-28 F3 runtime state
++        self.clr_closure = clr.ClosureTracker()   # per-wall scanned distance history + escalation
++        self._clr_f3_time = None          # time of the last escalation integration (FUEL path)
++        self._clr_in_hold = False         # True during a hold-path filter call (no F3 there)
++        self.clr_f3_diag = (None, 0.0)    # (max trusted closing rate, max escalation) last call
+ 
+     @staticmethod
+     def _sector_mins(pts, n=12):
+@@ -1043,6 +1076,7 @@
+             self.clr_latched = False
+             return xw, yw, vx_w, vy_w, ax_w, ay_w, None
+         if self.landing or pose_w is None or self.current_pose is None:
++            self._scan_closure_reset()
+             return xw, yw, vx_w, vy_w, ax_w, ay_w, None
+         st = self.current_state
+         in_flight = st is not None and st.armed and st.mode == 'OFFBOARD'
+@@ -1059,6 +1093,7 @@
+                     10.0, f"[FlightEnvelopeGuard] CLEARANCE INACTIVE: {what} -- armed in OFFBOARD "
+                           f"without the wall-clearance check")
+             self.clr_latched = False
++            self._scan_closure_reset()
+             return xw, yw, vx_w, vy_w, ax_w, ay_w, None
+         self.clearance_state = 'OK'
+         q = self.current_pose.pose.orientation
+@@ -1113,14 +1148,28 @@
+             cap_shape=self._ws2_cap_shape(),
+             walls=list(sectors) if self._ws2_on('clearance_push_normal') else None)
+         self._clr_pos_ctx = (c, s, cap_sectors, vel_b, r_slow_cap, list(sectors) + rear_cap)
++        # 2026-11-28 F3: scanned closing rate / escalation per wall (None = off: as before).
++        f3_rot = self._scan_closure_step(c, s, sectors)
+         if code == clr.CODE_PUSH and self._ws2_on('clearance_push_vel'):
+             # 2026-11-22 stop fix (2): outward velocity feed-forward plus damping of the measured
+             # inward speed on every wall inside r_push (the nearest one always included).
+             d0, n0 = self.clearance_near
+             inside = [(d0, n0)] + [(d, n) for d, n in sectors if n is not None and d < r_push]
+-            vel_o = clr.push_velocity(vel_o, inside, r_push, self.clearance_gain,
+-                                      self.clearance_push_vel_damp, self.clearance_push_vel_max,
+-                                      vm_b)
++            if f3_rot is None:
++                vel_o = clr.push_velocity(vel_o, inside, r_push, self.clearance_gain,
++                                          self.clearance_push_vel_damp, self.clearance_push_vel_max,
++                                          vm_b)
++            else:
++                v_close, esc = self._scan_closure_lookup(inside, f3_rot)
++                vel_o = clr.push_velocity_scan(
++                    vel_o, inside, r_push, self.clearance_gain, self.clearance_push_vel_damp,
++                    self.clearance_push_vel_max, vm_b, v_close, esc,
++                    self.clearance_push_vel_max_scan)
++                if max(esc, default=0.0) > 0.0:
++                    rospy.logwarn_throttle(
++                        1.0, f"[FlightEnvelopeGuard] F3 SCAN-CLOSED PUSH: d={d0:.3f} m, scanned "
++                             f"closing {max([v for v in v_close if v is not None], default=0.0):.3f}"
++                             f" m/s, escalation {max(esc):.2f} m/s")
+         # 2026-11-22 stop fix (1): measured and sent (capped) velocity for _pos_stop_b.
+         self._clr_stop_v = (vm_b, vel_o)
+         self.clr_latched = code == clr.CODE_PUSH      # only the push is latched (doors stay passable)
+@@ -1146,15 +1195,91 @@
+         # prediction (both made it engage far from walls in s4). Only addition kept: the minimum
+         # decel inside hard_m (clearance_brake_in_stop_s), which never acts outside hard_m.
+         brake_sectors = sectors
+-        self._clr_brake_ctx = (c, s, brake_sectors, vm_b)
++        vm_brake = vm_b
++        if f3_rot is not None:
++            # 2026-11-28 F3: the brake's inward speed toward a wall inside r_push is at least its
++            # scanned closing rate (the EKF velocity can say "moving away" while it closes).
++            d0, n0 = self.clearance_near
++            walls_in = [(d, n) for d, n in [(d0, n0)] + list(sectors) if n is not None and d < r_push]
++            v_close, _ = self._scan_closure_lookup(walls_in, f3_rot)
++            if any(v is not None for v in v_close):
++                vm_brake = clr.raise_toward_speed(vm_b, walls_in, v_close)
++        self._clr_brake_ctx = (c, s, brake_sectors, vm_brake)
+         self._clr_brake_margins = None             # follow-up 2: the brake gets no fit margin
+-        vn = clr.max_toward_speed(vm_b, sectors) if vm_b is not None else 0.0
++        vn = clr.max_toward_speed(vm_brake, sectors) if vm_brake is not None else 0.0
+         self.clr_diag_brake = (0.0, 0.0, vn)
+         if vel_o != vel_b:
+             vx_w = c * vel_o[0] - s * vel_o[1]
+             vy_w = s * vel_o[0] + c * vel_o[1]
+         return xw, yw, vx_w, vy_w, ax_w, ay_w, code
+ 
++    # -- 2026-11-28 strike fix F3: push / brake closed on the scanned distance ------------------
++    def _scan_closure_reset(self):
++        """F3: forget the wall tracks and escalations (stale scan, landing, no pose); not on a
++        hold-path call (that has its own state and must not touch the FUEL path's)."""
++        if getattr(self, '_clr_in_hold', False) or not hasattr(self, 'clr_closure'):
++            return
++        self.clr_closure.reset()
++        self._clr_f3_time = None
++        self.clr_f3_diag = (None, 0.0)
++
++    def _scan_closure_step(self, c, s, sectors):
++        """F3, once per FUEL-path filter call with a fresh scan: feed a new scan's walls closer
++        than slow_m (sectors + nearest point, world normals) to the tracker and integrate every
++        track's escalation. Returns the body->world normal rotation, or None when F3 is off
++        (flag off, push_vel / WS-2 off, or a hold-path call), leaving the commands as before."""
++        if not getattr(self, 'clearance_scan_closure', False) or getattr(self, '_clr_in_hold', False):
++            return None
++        st = getattr(self, 'current_state', None)
++        if not self._ws2_on('clearance_push_vel') or st is None or not st.armed \
++                or st.mode != 'OFFBOARD':
++            self._scan_closure_reset()               # off the ground / not under our control
++            return None
++
++        def rot(n):
++            return (c * n[0] - s * n[1], s * n[0] + c * n[1])
++        trk = self.clr_closure
++        trk.window_s = max(0.2, trk.lost_s, float(self.clearance_scan_window_s))
++        d0, n0 = self.clearance_near
++        walls = [(d, rot(n)) for d, n in [(d0, n0)] + list(sectors)
++                 if n is not None and d < self.clearance_slow_m]
++        trk.update(self.clearance_scan_time.to_sec(), walls)
++        now_s = rospy.Time.now().to_sec()
++        last = self._clr_f3_time
++        dt = 0.0 if last is None else min(max(now_s - last, 0.0), 0.2)
++        self._clr_f3_time = now_s
++        thr = max(0.0, self.clearance_scan_close_mps)
++        cap = max(0.0, self.clearance_push_vel_max_scan)
++        r_max, e_max = None, 0.0
++        for tr in trk.tracks:
++            d = tr['samples'][-1][1]
++            rate = trk.rate_of(tr)
++            if d >= self.clearance_hard_m or rate is None:
++                tr['esc'] = max(0.0, tr['esc'] - max(0.0, self.clearance_scan_esc_decay) * dt)
++            elif rate >= -thr:                       # inside hard_m and not getting away
++                tr['esc'] = min(cap, tr['esc'] + max(0.0, self.clearance_scan_esc_rate) * dt)
++            else:                                    # opening faster than thr: release
++                # (quarter of the decay rate: the push fades at r_push, no step; a faster
++                # release limit-cycles back toward the wall under an EKF bias)
++                tr['esc'] = max(0.0, tr['esc'] - 0.25 * max(0.0, self.clearance_scan_esc_decay) * dt)
++            if rate is not None and (r_max is None or rate > r_max):
++                r_max = rate
++            e_max = max(e_max, tr['esc'])
++        self.clr_f3_diag = (r_max, e_max)
++        return rot
++
++    def _scan_closure_lookup(self, walls, rot):
++        """F3: per body-frame wall (d, n): (trusted closing rate above clearance_scan_close_mps
++        or None, escalation m/s) of its track; aligned lists."""
++        thr = max(0.0, self.clearance_scan_close_mps)
++        v_close, esc = [], []
++        for _, n in walls:
++            tr = None if n is None else self.clr_closure.track_for(rot(n))
++            rate = self.clr_closure.rate_of(tr)
++            v_close.append(rate if rate is not None and rate > thr else None)
++            esc.append(tr['esc'] if tr is not None else 0.0)
++        return v_close, esc
++
+     def clearance_brake(self, ax_w, ay_w):
+         """Braking accel (world) given the final (post feed-forward cap) accel, using the context
+         of the last _clearance_filter call. Updates clr_brake_w / the diag fields."""
+@@ -1477,10 +1602,12 @@
+                 self._clr_brake_ctx, getattr(self, '_clr_pos_ctx', None),
+                 getattr(self, 'clr_rear_cap', False), getattr(self, '_clr_stop_v', None))
+         self.clr_latched = self.clr_hold_latched
++        self._clr_in_hold = True                   # 2026-11-28 F3: no tracker / escalation update
+         try:
+             xw2, yw2, _, _, _, _, _ = self._clearance_filter(pose_w, xw, yw, 0.0, 0.0)
+             self.clr_hold_latched = self.clr_latched
+         finally:
++            self._clr_in_hold = False
+             (self.clr_latched, self.clr_near_wall, self.clr_brake_w, self.clr_diag_brake,
+              self._clr_brake_ctx, self._clr_pos_ctx, self.clr_rear_cap, self._clr_stop_v) = keep
+         # A push must not move the hold point past the world envelope.
+--- a/catkin_ws/src/nidar_safety/scripts/clearance.py
++++ b/catkin_ws/src/nidar_safety/scripts/clearance.py
+@@ -569,6 +569,158 @@
+             y += (need - out) * n[1]
+     return x, y
+ 
++
++# --- 2026-11-28 strike fix F3: push / brake closed on the scanned distance ---------------------
++# (run 20261128_191917). In all 5 maze strikes the guard saw
++# the wall and pushed, but push damping and brake used PX4's EKF velocity, which drifted
++# 0.1-0.34 m/s AWAY from the wall; PX4 tracked that biased velocity to the pushed setpoint and
++# the true motion stayed toward the wall while the scanned distance kept falling below hard_m.
++
++class ClosureTracker(object):
++    """Short history of the scanned distance per wall, keyed by the wall normal in the WORLD
++    frame (yaw-independent), and a least-squares closing-rate estimate.
++
++    update(t, walls_w) once per NEW scan with that scan's walls (d, n_away_world); several
++    entries of one wall (sectors + nearest point) go to one track as their minimum. A track
++    whose distance jumps by more than jump_m between scans (another wall took the sector) is
++    restarted; a track not seen for lost_s is dropped (sector lost) with its escalation.
++    closing_rate(n) = -d(dist)/dt (m/s, > 0 = closing) of the track matching n, None unless it
++    has >= min_n samples spanning >= 0.6 window_s (a fresh / restarted track is not trusted).
++    Each track also carries 'esc', the F3 escalation (m/s) kept by the guard.
++    """
++
++    def __init__(self, window_s=0.5, min_n=4, match_cos=0.866, jump_m=0.08, lost_s=0.35,
++                 max_tracks=6):
++        self.window_s, self.min_n, self.match_cos = window_s, min_n, match_cos
++        self.jump_m, self.lost_s, self.max_tracks = jump_m, lost_s, max_tracks
++        self.tracks = []
++        self.last_t = None
++
++    def reset(self):
++        self.tracks = []
++        self.last_t = None
++
++    def _match(self, n):
++        best, best_dot = None, self.match_cos
++        for i, tr in enumerate(self.tracks):
++            dot = tr['n'][0] * n[0] + tr['n'][1] * n[1]
++            if dot >= best_dot:
++                best, best_dot = i, dot
++        return best
++
++    def update(self, t, walls_w):
++        """Add one scan. walls_w: iterable of (d, n_away_world); n None entries are ignored."""
++        t = float(t)
++        if self.last_t is not None and t <= self.last_t:
++            return                                   # same scan again (dedupe by stamp)
++        self.last_t = t
++        seen = set()
++        walls = sorted(((float(d), n) for d, n in walls_w
++                        if n is not None and math.isfinite(float(d))), key=lambda w: w[0])
++        for d, n in walls:
++            i = self._match(n)
++            if i is not None and i in seen:
++                continue                             # nearer entry of the same wall already in
++            if i is None:
++                self.tracks.append({'n': (float(n[0]), float(n[1])), 'samples': [(t, d)],
++                                    't_last': t, 'esc': 0.0})
++                seen.add(len(self.tracks) - 1)
++                continue
++            tr = self.tracks[i]
++            if abs(d - tr['samples'][-1][1]) > self.jump_m:
++                tr['samples'] = [(t, d)]             # sector identity change: restart history
++                tr['esc'] = 0.0
++            else:
++                tr['samples'].append((t, d))
++            tr['n'] = (float(n[0]), float(n[1]))
++            tr['t_last'] = t
++            seen.add(i)
++        keep = []
++        for tr in self.tracks:
++            if t - tr['t_last'] > self.lost_s:
++                continue                             # sector lost: drop (escalation with it)
++            last_sm = tr['samples'][-1]
++            tr['samples'] = [sm for sm in tr['samples']
++                             if t - sm[0] <= self.window_s + 1e-9] or [last_sm]   # never empty
++            keep.append(tr)
++        keep.sort(key=lambda tr: tr['samples'][-1][1])
++        self.tracks = keep[:self.max_tracks]
++
++    def track_for(self, n):
++        i = None if n is None else self._match(n)
++        return None if i is None else self.tracks[i]
++
++    def rate_of(self, tr):
++        """Closing rate (m/s, > 0 = distance falling) of a track, or None if not trusted."""
++        if tr is None:
++            return None
++        sm = tr['samples']
++        if len(sm) < self.min_n or sm[-1][0] - sm[0][0] < 0.6 * self.window_s:
++            return None
++        ts = np.array([s[0] for s in sm])
++        ds = np.array([s[1] for s in sm])
++        tc = ts - ts.mean()
++        den = float(np.dot(tc, tc))
++        if den <= 0.0:
++            return None
++        return -float(np.dot(tc, ds - ds.mean())) / den
++
++    def closing_rate(self, n):
++        return self.rate_of(self.track_for(n))
++
++
++def push_velocity_scan(vel_xy, walls, r_push, gain, damp, v_max, vel_meas, v_close, esc,
++                       v_max_scan):
++    """2026-11-28 F3: push_velocity with, per wall (aligned lists), the inward speed
++    max(measured toward speed, v_close) (v_close None = measured only) and an escalation esc
++    (m/s) added on top of the min(v_max, ...) need; that total is capped at
++    max(v_max, v_max_scan). With every v_close None and esc 0 this is push_velocity exactly."""
++    x, y = float(vel_xy[0]), float(vel_xy[1])
++    items = [(d, n, vc, e) for (d, n), vc, e in zip(walls, v_close, esc)
++             if n is not None and d < r_push]
++    # Opposing walls (n_i . n_j < -0.5, both inside r_push): the escalation only acts for the
++    # nearer wall of such a pair, and that wall is applied last so the shared axis is resolved
++    # from its need (no last-wall-wins push toward the nearer wall).
++    opp_far = set()
++    for i, (di, ni, _, _) in enumerate(items):
++        for j, (dj, nj, _, _) in enumerate(items):
++            if i != j and dj < di and ni[0] * nj[0] + ni[1] * nj[1] < -0.5:
++                opp_far.add(i)
++    order = list(range(len(items)))
++    if opp_far:
++        order.sort(key=lambda k: -items[k][0])       # stable: nearest wall last
++    for k in order:
++        d, n, vc, e = items[k]
++        vt = toward_speed(vel_meas, n) if vel_meas is not None else 0.0
++        if vc is not None and vc > vt:
++            vt = vc
++        need = min(max(0.0, v_max), gain * (r_push - d) + max(0.0, damp) * vt)
++        if e > 0.0 and k not in opp_far:
++            # fades to 0 at r_push (no step when the escalation is released / the wall leaves)
++            e = e * min(1.0, (r_push - d) / 0.05)
++            need = min(max(v_max, v_max_scan), need + e)
++        out = x * n[0] + y * n[1]
++        if out < need:
++            x += (need - out) * n[0]
++            y += (need - out) * n[1]
++    return x, y
++
++
++def raise_toward_speed(vel_xy, walls, v_close):
++    """2026-11-28 F3: velocity whose toward speed along each wall normal (aligned v_close) is at
++    least v_close (None entries skipped): the brake's inward speed max(measured, scanned); a
++    measured outward component is replaced (the scan says it closes). vel_xy None = (0, 0)."""
++    x, y = (0.0, 0.0) if vel_xy is None else (float(vel_xy[0]), float(vel_xy[1]))
++    for (d, n), vc in zip(walls, v_close):
++        if n is None or vc is None:
++            continue
++        vt = -(x * n[0] + y * n[1])                  # signed: < 0 = moving away (EKF bias)
++        if vc > vt:
++            x -= (vc - vt) * n[0]
++            y -= (vc - vt) * n[1]
++    return x, y
++
++
+ def filter_sectors(cur, prev, r_slow, hyst_m=0.0, alpha_up=0.3, rise_mps=0.5, dt=0.1,
+                    match_cos=0.866):
+     """2026-11-17 smooth B. Scan-to-scan filter of the sector obstacles used by the velocity cap.
+--- a/catkin_ws/src/nidar_safety/test/test_clearance.py
++++ b/catkin_ws/src/nidar_safety/test/test_clearance.py
+@@ -1304,5 +1304,140 @@
+         wrong = clr.transform_points(pts + b, p0, p1)
+         self.assertGreater(float(np.abs(wrong - body_then_shift).max()), 0.01)
+ 
++
++class ScanClosureTest(unittest.TestCase):
++    """2026-11-28 strike fix F3: scanned closing rate per wall and the push / brake helpers."""
++    N_W = (1.0, 0.0)                    # wall on the world -x side: away = +x
++
++    def feed(self, trk, ds, t0=0.0, dt=0.1, n=None):
++        for i, d in enumerate(ds):
++            trk.update(t0 + i * dt, [(d, n or self.N_W)])
++
++    def test_rate_of_linear_closing(self):
++        trk = clr.ClosureTracker(window_s=0.5)
++        self.feed(trk, [0.40 - 0.2 * 0.1 * i for i in range(8)])   # closing at 0.2 m/s
++        self.assertAlmostEqual(trk.closing_rate(self.N_W), 0.2, places=6)
++        trk2 = clr.ClosureTracker(window_s=0.5)
++        self.feed(trk2, [0.30 + 0.1 * 0.1 * i for i in range(8)])  # opening at 0.1 m/s
++        self.assertAlmostEqual(trk2.closing_rate(self.N_W), -0.1, places=6)
++
++    def test_fresh_track_not_trusted(self):
++        trk = clr.ClosureTracker(window_s=0.5, min_n=4)
++        self.feed(trk, [0.40, 0.39, 0.38])                          # 3 samples, 0.2 s
++        self.assertIsNone(trk.closing_rate(self.N_W))
++        trk.update(0.3, [(0.37, self.N_W)])                          # 4 samples spanning 0.3 s
++        self.assertAlmostEqual(trk.closing_rate(self.N_W), 0.1, places=6)
++        self.assertIsNone(trk.closing_rate((-1.0, 0.0)))             # no track that way
++        self.assertIsNone(trk.rate_of(None))
++
++    def test_same_stamp_deduped_and_window_trimmed(self):
++        trk = clr.ClosureTracker(window_s=0.5)
++        self.feed(trk, [0.40 - 0.01 * i for i in range(10)])
++        n = len(trk.tracks[0]['samples'])
++        trk.update(0.9, [(0.10, self.N_W)])                          # same stamp again: ignored
++        self.assertEqual(len(trk.tracks[0]['samples']), n)
++        self.assertLessEqual(trk.tracks[0]['samples'][-1][0] - trk.tracks[0]['samples'][0][0],
++                             0.5 + 1e-9)
++
++    def test_jump_restarts_track_and_drops_escalation(self):
++        trk = clr.ClosureTracker(window_s=0.5, jump_m=0.08)
++        self.feed(trk, [0.40, 0.39, 0.38, 0.37, 0.36])
++        trk.tracks[0]['esc'] = 0.2
++        trk.update(0.5, [(0.60, self.N_W)])                          # another wall took the sector
++        self.assertEqual(len(trk.tracks[0]['samples']), 1)
++        self.assertEqual(trk.tracks[0]['esc'], 0.0)
++        self.assertIsNone(trk.closing_rate(self.N_W))
++
++    def test_lost_track_dropped_and_reset(self):
++        trk = clr.ClosureTracker(window_s=0.5, lost_s=0.35)
++        self.feed(trk, [0.40, 0.39, 0.38, 0.37, 0.36])
++        trk.update(0.9, [(0.80, (0.0, 1.0))])                        # x wall unseen for 0.5 s
++        self.assertIsNone(trk.track_for(self.N_W))
++        self.assertIsNotNone(trk.track_for((0.0, 1.0)))
++        trk.reset()
++        self.assertEqual(trk.tracks, [])
++        self.assertIsNone(trk.last_t)
++
++    def test_one_wall_from_several_entries_uses_min_and_matches_normals(self):
++        trk = clr.ClosureTracker(window_s=0.5, match_cos=0.866)
++        c30 = (math.cos(math.radians(20)), math.sin(math.radians(20)))
++        for i in range(6):
++            d = 0.40 - 0.03 * i
++            trk.update(0.1 * i, [(d + 0.05, c30), (d, self.N_W), (0.9, (0.0, -1.0)),
++                                 (0.5, None), (float('inf'), (-1.0, 0.0))])
++        self.assertEqual(len(trk.tracks), 2)                         # x wall (2 entries) + y wall
++        self.assertAlmostEqual(trk.tracks[0]['samples'][-1][1], 0.25, places=9)
++        self.assertAlmostEqual(trk.closing_rate(c30), 0.3, places=6)   # 20 deg off: same track
++
++    def test_push_velocity_scan_opposing_walls_no_push_toward_nearer(self):
++        A, B = (0.35, (1.0, 0.0)), (0.38, (-1.0, 0.0))
++        for walls, esc in (([A, B], [0.6, 0.6]), ([B, A], [0.6, 0.6])):
++            out = clr.push_velocity_scan((0.0, 0.0), walls, 0.45, 1.2, 0.5, 0.3, None,
++                                         [None, None], esc, 0.6)
++            self.assertGreaterEqual(out[0], 0.0)
++        # single wall unchanged: need = min(0.3, 1.2*0.10) + 0.6 capped at 0.6 -> scaled by 1
++        out = clr.push_velocity_scan((0.0, 0.0), [A], 0.45, 1.2, 0.5, 0.3, None, [None], [0.6], 0.6)
++        self.assertAlmostEqual(out[0], 0.6, places=9)
++
++    def test_push_velocity_scan_escalation_fades_to_zero_at_r_push(self):
++        n = (1.0, 0.0)
++        o = [clr.push_velocity_scan((0.0, 0.0), [(d, n)], 0.45, 1.2, 0.5, 0.3, None, [None],
++                                    [0.3], 0.6)[0] for d in (0.449, 0.43, 0.40)]
++        self.assertLess(o[0], 1.2 * 0.001 + 0.01)
++        self.assertLess(o[0], o[1])
++        self.assertLess(o[1], o[2])
++
++    def test_tracker_window_below_lost_s_keeps_last_sample(self):
++        trk = clr.ClosureTracker(window_s=0.2, lost_s=0.35)
++        for i in range(10):
++            trk.update(i * 0.3, [(0.3, self.N_W)])
++        self.assertEqual(len(trk.tracks), 1)
++
++    def test_push_velocity_scan_equals_push_velocity_without_scan(self):
++        walls = [(0.30, (1.0, 0.0)), (0.35, (0.0, 1.0)), (0.50, (-1.0, 0.0)), (0.2, None)]
++        for vm in (None, (-0.2, 0.1), (0.3, -0.4)):
++            for v in ((0.0, 0.0), (0.4, -0.2), (-0.3, 0.3)):
++                ref = clr.push_velocity(v, walls, 0.40, 1.2, 0.5, 0.3, vm)
++                out = clr.push_velocity_scan(v, walls, 0.40, 1.2, 0.5, 0.3, vm,
++                                             [None] * 4, [0.0] * 4, 0.6)
++                self.assertEqual(out, ref)
++
++    def test_push_velocity_scan_uses_scanned_closing_and_escalation(self):
++        n = (1.0, 0.0)
++        # EKF says moving away at 0.3 m/s: push_velocity damps nothing (toward speed 0).
++        ref = clr.push_velocity((0.0, 0.0), [(0.30, n)], 0.40, 1.2, 0.5, 0.3, (0.3, 0.0))
++        self.assertAlmostEqual(ref[0], 1.2 * 0.10, places=9)
++        # scanned closing 0.1 m/s: the damping term uses it
++        out = clr.push_velocity_scan((0.0, 0.0), [(0.30, n)], 0.40, 1.2, 0.5, 0.3, (0.3, 0.0),
++                                     [0.1], [0.0], 0.6)
++        self.assertAlmostEqual(out[0], 1.2 * 0.10 + 0.5 * 0.1, places=9)
++        # a measured toward speed larger than the scanned one is kept
++        out = clr.push_velocity_scan((0.0, 0.0), [(0.30, n)], 0.40, 1.2, 0.5, 0.3, (-0.2, 0.0),
++                                     [0.1], [0.0], 0.6)
++        self.assertAlmostEqual(out[0], 1.2 * 0.10 + 0.5 * 0.2, places=9)
++        # escalation on top of the v_max-capped need, total capped at v_max_scan
++        out = clr.push_velocity_scan((0.0, 0.0), [(0.30, n)], 0.40, 1.2, 0.5, 0.3, None,
++                                     [0.5], [0.2], 0.6)
++        self.assertAlmostEqual(out[0], 0.3 + 0.2, places=9)
++        out = clr.push_velocity_scan((0.0, 0.0), [(0.30, n)], 0.40, 1.2, 0.5, 0.3, None,
++                                     [0.5], [0.5], 0.6)
++        self.assertAlmostEqual(out[0], 0.6, places=9)
++        # along-wall FUEL part kept; a wall outside r_push untouched
++        out = clr.push_velocity_scan((0.0, 0.4), [(0.45, n)], 0.40, 1.2, 0.5, 0.3, None,
++                                     [0.5], [0.5], 0.6)
++        self.assertEqual(out, (0.0, 0.4))
++
++    def test_raise_toward_speed(self):
++        n = (1.0, 0.0)
++        self.assertEqual(clr.raise_toward_speed((0.3, 0.2), [(0.3, n)], [None]), (0.3, 0.2))
++        out = clr.raise_toward_speed((0.3, 0.2), [(0.3, n)], [0.1])      # EKF away, scan closing
++        self.assertAlmostEqual(clr.toward_speed(out, n), 0.1, places=9)
++        self.assertAlmostEqual(out[1], 0.2, places=9)
++        out = clr.raise_toward_speed((-0.3, 0.0), [(0.3, n)], [0.1])     # measured larger: kept
++        self.assertEqual(out, (-0.3, 0.0))
++        out = clr.raise_toward_speed(None, [(0.3, n), (0.3, None)], [0.2, 0.5])
++        self.assertAlmostEqual(out[0], -0.2, places=9)
++
++
+ if __name__ == '__main__':
+     unittest.main()
+--- a/catkin_ws/src/nidar_safety/test/test_flight_envelope_guard.py
++++ b/catkin_ws/src/nidar_safety/test/test_flight_envelope_guard.py
+@@ -2607,5 +2607,182 @@
+         g.landing = True
+         self.assertEqual(g._boundary_yield_sides(feg.clr.CODE_PUSH), frozenset())
+ 
++    # -- 2026-11-28 strike fix F3: push / brake closed on the scanned distance -----------------
++    # Run 20261128_191917 (batch 7 run 3): the guard saw the wall (scan 0.07-0.09 m below truth)
++    # and pushed, but EKF velocity drifted 0.34 m/s AWAY from the wall; PX4 tracked that biased
++    # velocity to the pushed setpoint, so the true motion stayed toward the wall (contact at true
++    # 0.23 m, prop circle 0.2435). Geometry as F1: interior wall on the world -x side (body left
++    # at yaw 0), push toward +x; eff_xw_max 7.0 (setUp).
++    F3_WALL_X = 6.33
++
++    def closed_loop_bias(self, steps=600, bias=0.34, dist=0.0, d0=0.47, scan_off=0.08,
++                         noise=0.01, tau=0.3, kp=0.0, seed=7, f3=True, land_at=None,
++                         stale_after=None):
++        """Guard in the loop. True x position p (wall at F3_WALL_X: true d = p - wall). PX4 model
++        (velocity loop on the biased EKF velocity): v_ekf -> v_sp = v_ff + kp (p_sp - p) with a
++        first-order lag tau, plus the accel feed-forward; true v = v_ekf - bias (outward) - dist
++        (inward drift). The guard measures v_ekf; the scan (10 Hz) gives d_true - scan_off + noise
++        (Gaussian, sigma noise). kp 0: the position push is neutralised (fence-capped in the run),
++        only the velocity / accel feed-forward acts. FUEL: hover point 0.3 m along the wall.
++        Returns dict(t, d_true, d_scan, esc, sent_vx, brake_x), one entry per step."""
++        g = self.g
++        self.stopfix_on(True)
++        self.state()
++        g.clearance_scan_closure = f3
++        rng = np.random.default_rng(seed)
++        p = np.array([self.F3_WALL_X + d0, 0.0])
++        ve = np.zeros(2)
++        out = dict(t=[], d_true=[], d_scan=[], esc=[], sent_vx=[], brake_x=[])
++        d_scan = None
++        for i in range(steps):
++            self.t += 0.01
++            g.last_vision_time = g.last_range_time = rospy.Time.from_sec(self.t)
++            if land_at is not None and i * 0.01 >= land_at:
++                g.landing = True
++            self.world_pose(p[0], p[1], 1.5)
++            self.set_vel(ve[1], -ve[0])
++            d_true = p[0] - self.F3_WALL_X
++            if i % 10 == 0 and (stale_after is None or i * 0.01 < stale_after):
++                d_scan = d_true - scan_off + (rng.normal(0.0, noise) if noise else 0.0)
++                self.scan_pts(self.walls_body([('left', d_scan)]))
++            m = self.cmd(p[0], p[1] + 0.3, 1.5)
++            g.fuel_cb(m)
++            t = self.all_sent[-1]
++            psp = np.array([-t.position.y, t.position.x])
++            vff = np.array([-t.velocity.y, t.velocity.x])
++            aff = np.array([-t.acceleration_or_force.y, t.acceleration_or_force.x])
++            vsp = vff + kp * (psp - p)
++            ve = ve + ((vsp - ve) / tau + aff) * 0.01
++            vt = ve - np.array([bias + dist, 0.0])
++            p = p + vt * 0.01
++            out['t'].append(i * 0.01)
++            out['d_true'].append(d_true)
++            out['d_scan'].append(d_scan)
++            out['sent_vx'].append(vff[0])
++            out['brake_x'].append(g.clr_brake_w[0])
++            out['esc'].append(max([tr['esc'] for tr in g.clr_closure.tracks], default=0.0))
++        return {k: np.array(v, dtype=float) for k, v in out.items()}
++
++    def test_f3_run191917_ekf_bias_keeps_true_clearance(self):
++        # EKF velocity +0.34 m/s away from the wall, scanned d = true d - 0.08 (+ 1-2 cm noise).
++        for seed, noise in ((7, 0.01), (3, 0.02)):
++            on = self.closed_loop_bias(seed=seed, noise=noise, f3=True)
++            self.setUp()
++            off = self.closed_loop_bias(seed=seed, noise=noise, f3=False)
++            self.setUp()
++            self.assertGreater(on['d_true'].min(), 0.30, msg=seed)      # prop circle 0.2435
++            self.assertGreater(on['d_true'][-100:].min(), 0.38, msg=seed)   # pushed back out
++            self.assertGreater(on['esc'].max(), 0.0, msg=seed)
++            self.assertLessEqual(on['sent_vx'].max(), 0.6 + 1e-9, msg=seed)  # push_vel_max_scan
++            # flag off (= before F3): the push (cap 0.3 m/s) is absorbed by the bias -> contact
++            self.assertLess(off['d_true'].min(), 0.2435, msg=seed)
++            self.assertEqual(off['esc'].max(), 0.0, msg=seed)
++            self.assertLessEqual(off['sent_vx'].max(), 0.3 + 1e-9, msg=seed)
++
++    def test_f3_flag_off_never_uses_the_scan_closure(self):
++        from unittest import mock
++
++        def boom(*a, **k):
++            raise AssertionError('F3 path used with clearance_scan_closure False')
++        with mock.patch.object(feg.clr, 'push_velocity_scan', boom), \
++                mock.patch.object(feg.clr, 'raise_toward_speed', boom), \
++                mock.patch.object(feg.clr.ClosureTracker, 'update', boom):
++            r = self.closed_loop_bias(steps=200, f3=False)
++        self.assertEqual(self.g.clr_closure.tracks, [])
++        self.assertEqual(self.g.clr_f3_diag, (None, 0.0))
++        self.assertLess(r['d_true'].min(), 0.40)                     # the push did act
++
++    def test_f3_brake_uses_scanned_closing_speed(self):
++        # EKF says 0.3 m/s away from the left wall, the scan closes at 0.1 m/s inside r_push.
++        for f3 in (True, False):
++            self.setUp()
++            g = self.g
++            self.stopfix_on(True)
++            self.state()
++            g.clearance_scan_closure = f3
++            self.world_pose(0.0, 0.0, 1.5)
++            for i in range(80):
++                self.t += 0.01
++                g.last_vision_time = g.last_range_time = rospy.Time.from_sec(self.t)
++                self.set_vel(0.0, -0.3)
++                if i % 10 == 0:
++                    self.scan_pts(self.walls_body([('left', 0.39 - 0.01 * (i // 10))]))
++                g.fuel_cb(self.cmd(0.0, 0.3, 1.5))
++            vm = g._clr_brake_ctx[3]
++            vt = feg.clr.toward_speed(vm, (0.0, -1.0))               # toward the left wall
++            if f3:
++                self.assertAlmostEqual(g.clr_f3_diag[0], 0.1, places=2)
++                self.assertAlmostEqual(vt, 0.1, places=2)
++            else:
++                self.assertEqual(vt, 0.0)
++                self.assertAlmostEqual(vm[1], -0.3, places=6)
++
++    def test_f3_escalation_dropped_on_landing_and_stale_scan(self):
++        r = self.closed_loop_bias(steps=400, land_at=2.5)
++        self.assertGreater(r['esc'][(r['t'] > 1.0) & (r['t'] < 2.5)].max(), 0.0)
++        self.assertEqual(r['esc'][r['t'] >= 2.5].max(), 0.0)
++        self.assertEqual(self.g.clr_closure.tracks, [])
++        self.setUp()
++        r = self.closed_loop_bias(steps=400, stale_after=2.5)
++        self.assertGreater(r['esc'][(r['t'] > 1.0) & (r['t'] < 2.5)].max(), 0.0)
++        self.assertEqual(r['esc'][r['t'] > 2.5 + 0.3 + 0.05].max(), 0.0)   # clearance_stale_s 0.3
++
++    def test_f3_scan_closure_step_needs_armed_offboard(self):
++        g = self.g
++        self.stopfix_on(True)
++        g.clearance_scan_closure = True
++        g.clr_closure.update(1.0, [(0.3, (1.0, 0.0))])
++        for armed, mode in ((False, 'OFFBOARD'), (True, 'POSCTL')):
++            self.state(armed=armed, mode=mode)
++            g.clr_closure.update(2.0, [(0.3, (1.0, 0.0))])
++            self.assertIsNone(g._scan_closure_step(1.0, 0.0, []))
++            self.assertEqual(g.clr_closure.tracks, [])
++            self.assertEqual(g.clr_f3_diag, (None, 0.0))
++        g.current_state = None
++        self.assertIsNone(g._scan_closure_step(1.0, 0.0, []))
++
++    def test_f3_scan_window_below_lost_s_is_clamped_no_index_error(self):
++        g = self.g
++        g.clearance_scan_window_s = 0.2
++        r = self.closed_loop_bias(steps=300)
++        self.assertGreaterEqual(g.clr_closure.window_s, g.clr_closure.lost_s)
++        self.assertGreater(r['d_true'].min(), 0.30)
++
++    def test_f3_escalation_decays_when_opening(self):
++        g = self.g
++        self.stopfix_on(True)
++        self.state()
++        g.clearance_scan_closure = True
++        g.clearance_scan_time = rospy.Time.from_sec(0.0)
++        self.world_pose(0.0, 0.0, 1.5)
++        for i in range(8):                            # closing inside hard_m: esc builds
++            self.t += 0.1
++            g.clearance_scan_time = rospy.Time.from_sec(self.t)
++            g.clearance_near = (0.30 - 0.02 * i, (1.0, 0.0))
++            g._scan_closure_step(1.0, 0.0, [])
++        e0 = g.clr_closure.tracks[0]['esc']
++        self.assertGreater(e0, 0.0)
++        for i in range(8):                            # opening at 0.5 m/s: esc released
++            self.t += 0.1
++            g.clearance_scan_time = rospy.Time.from_sec(self.t)
++            g.clearance_near = (0.17 + 0.05 * i, (1.0, 0.0))
++            g._scan_closure_step(1.0, 0.0, [])
++        self.assertLess(g.clr_closure.tracks[0]['esc'], e0)
++
++    def test_f3_shipped_config_on_and_matches_mission_config(self):
++        import yaml
++        with open(self.GUARD_YAML) as fh:
++            cfg = yaml.safe_load(fh)['flight_envelope_guard']
++        with open(self.MISSION_YAML) as fh:
++            cl = yaml.safe_load(fh)['nidar']['guard']['clearance']
++        for k in feg.FlightEnvelopeGuard._SCAN_CLOSURE_PARAMS:
++            self.assertEqual(cl[k[len('clearance_'):]], cfg[k], msg=k)
++            self.assertEqual(getattr(feg.FlightEnvelopeGuard, k), cfg[k], msg=k)   # class default
++        self.assertIs(cfg['clearance_scan_closure'], True)
++        self.assertEqual(cfg['clearance_push_vel_max_scan'], 0.6)
++        self.assertGreater(cfg['clearance_push_vel_max_scan'], cfg['clearance_push_vel_max'])
++        self.assertEqual((cfg['clearance_hard_m'], cfg['clearance_slow_m']), (0.4, 0.85))
++
++
+ if __name__ == '__main__':
+     unittest.main()
+--- a/catkin_ws/src/nidar_config/scripts/apply_mission_config.py
++++ b/catkin_ws/src/nidar_config/scripts/apply_mission_config.py
+@@ -1312,7 +1312,10 @@
+                 'pos_stop', 'pos_stop_acc', 'pos_stop_lat_s', 'pos_stop_margin_m',
+                 'push_vel', 'push_vel_damp', 'push_vel_max',
+                 # 2026-11-25 centre: clearance measured from base_link (optional as well)
+-                'center_on_base'):
++                'center_on_base',
++                # 2026-11-28 strike fix F3: scan-closed push / brake (optional as well)
++                'scan_closure', 'scan_window_s', 'scan_close_mps', 'scan_esc_rate',
++                'scan_esc_decay', 'push_vel_max_scan'):
+         if key not in cl:
+             continue
+         val = str(bool(cl[key])).lower() if isinstance(cl[key], bool) else cl[key]
+--- a/catkin_ws/src/nidar_config/config/mission_config.yaml
++++ b/catkin_ws/src/nidar_config/config/mission_config.yaml
+@@ -1192,6 +1192,20 @@
+       # LiDAR sits off-centre (AirMouse: 0.08 m forward). false = the behaviour before; the x500 and
+       # the F450 keep false, the airmouse_mid360 profile turns it on. hard_m / slow_m unchanged.
+       center_on_base: false
++      # 2026-11-28 strike fix F3 (run 20261128_191917, user-approved): the push and the brake
++      # used the EKF velocity only, which drifted up to 0.34 m/s AWAY from the wall (optical flow),
++      # so the push was absorbed and the vehicle closed into the wall. Per wall inside hard_m the
++      # inward speed is max(EKF, scanned closing rate) (least squares over scan_window_s), and
++      # while the scanned distance is < hard_m and not growing (dead band scan_close_mps) an
++      # outward escalation grows at scan_esc_rate on top of the push, push + escalation
++      # <= push_vel_max_scan; it decays at scan_esc_decay at d >= hard_m. Needs push_vel and
++      # ws2_enable. false = commands identical to before. hard_m / slow_m unchanged.
++      scan_closure: true        # false = rollback of F3
++      scan_window_s: 0.5        # s closing-rate window (~5 scans at 10 Hz)
++      scan_close_mps: 0.01      # m/s rate dead band
++      scan_esc_rate: 0.3        # m/s^2 escalation growth inside hard_m while d is not growing
++      scan_esc_decay: 0.6       # m/s^2 escalation decay at d >= hard_m
++      push_vel_max_scan: 0.6    # m/s cap of push + escalation (push_vel_max alone: 0.3)
+ 
+   # ---------------------------------------------------------------------------
+   # SURVIVOR DETECTION  (Phase 4)
+--- a/catkin_ws/src/nidar_config/config/flight_envelope_guard.yaml
++++ b/catkin_ws/src/nidar_config/config/flight_envelope_guard.yaml
+@@ -143,6 +143,15 @@
+   # 2026-11-25 centre: clearance distances from base_link (scan shifted by the horizontal
+   # body_offset_in_base) instead of the odometry body. Vehicle profiles may turn it on.
+   clearance_center_on_base: false
++  # 2026-11-28 strike fix F3 (GENERATED from nidar/guard/clearance by apply_mission_config.py):
++  # push / brake inward speed max(EKF, scanned closing rate) and the scan-closed escalation of
++  # the push inside hard_m (cap push_vel_max_scan). false = commands identical to before.
++  clearance_scan_closure: true
++  clearance_scan_window_s: 0.5
++  clearance_scan_close_mps: 0.01
++  clearance_scan_esc_rate: 0.3
++  clearance_scan_esc_decay: 0.6
++  clearance_push_vel_max_scan: 0.6
+   # Acceleration feed-forward limits (GENERATED from nidar/guard by apply_mission_config.py)
+   max_accel_ff_xy: 1.0
+   max_accel_ff_z: 0.5

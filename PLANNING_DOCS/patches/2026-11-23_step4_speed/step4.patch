@@ -1,0 +1,13 @@
+--- a/catkin_ws/src/nidar_config/config/mission_config.yaml
++++ b/catkin_ws/src/nidar_config/config/mission_config.yaml
+@@ -594,8 +594,8 @@
+   # FLIGHT LIMITS
+   # ---------------------------------------------------------------------------
+   flight:
+-    max_vel: 0.6
+-    max_acc: 0.3
++    max_vel: 0.5   # 2026-11-23 Step 4: 0.6 -> 0.5
++    max_acc: 0.4   # 2026-11-23 Step 4: 0.3 -> 0.4
+     # Yaw rate. These two MUST agree: max_yaw_rate is rad/s (consumed by
+     # flight_envelope_guard.py), yaw_rate_deg_s is the same number in degrees. They did not
+     # agree before -- 1.5 rad/s is 86 deg/s, not 60 -- so the guard slewed 43% faster than the

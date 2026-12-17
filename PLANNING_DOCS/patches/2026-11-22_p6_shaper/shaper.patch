@@ -1,0 +1,665 @@
+diff -ruN a/catkin_ws/src/nidar_config/config/flight_envelope_guard.yaml b/catkin_ws/src/nidar_config/config/flight_envelope_guard.yaml
+--- a/catkin_ws/src/nidar_config/config/flight_envelope_guard.yaml	2026-11-22 20:17:32.754525429 +0000
++++ b/catkin_ws/src/nidar_config/config/flight_envelope_guard.yaml	2026-11-22 20:35:15.628344104 +0000
+@@ -140,6 +140,17 @@
+   clearance_push_vel: true
+   clearance_push_vel_damp: 0.5
+   clearance_push_vel_max: 0.3
++  # 2026-11-22 input shaper (GENERATED from nidar/guard/input_shaper by apply_mission_config.py):
++  # jerk-limited tracking filter on FUEL's horizontal command before all guard logic.
++  # Replay: /home/developer/nidar_analysis/p6_2026-11-22/shaper/README.md. false = rollback.
++  input_shaper_enable: true
++  shaper_bw: 3.0
++  shaper_jerk_max: 10.0
++  shaper_reset_gap_s: 0.3
++  shaper_reset_dist_m: 0.3
++  shaper_reset_jump_m: 0.01
++  shaper_max_dev_m: 0.03
++  shaper_max_dev_v: 0.3
+   # Acceleration feed-forward limits (GENERATED from nidar/guard by apply_mission_config.py)
+   max_accel_ff_xy: 1.0
+   max_accel_ff_z: 0.5
+diff -ruN a/catkin_ws/src/nidar_config/config/mission_config.yaml b/catkin_ws/src/nidar_config/config/mission_config.yaml
+--- a/catkin_ws/src/nidar_config/config/mission_config.yaml	2026-11-22 20:17:32.760525455 +0000
++++ b/catkin_ws/src/nidar_config/config/mission_config.yaml	2026-11-22 20:35:15.628344104 +0000
+@@ -1024,6 +1024,21 @@
+       push_vel: true            # false = rollback of (2)
+       push_vel_damp: 0.5        # x measured inward speed added to the outward FF
+       push_vel_max: 0.3         # m/s cap of the outward FF on a PUSH
++    # 2026-11-22 input shaper (/home/developer/nidar_analysis/p6_2026-11-22/shaper/README.md):
++    # FUEL's horizontal p/v/a go through a jerk-limited third-order tracking filter where the
++    # guard first accepts them, before bounds / step limiter / clearance (which then act on the
++    # shaped command, unchanged). Planner (traj_server) commands only; mission tree commands,
++    # z and yaw unchanged. Replay of the 22 Nov runs: command jerk RMS 1.54 -> 1.09 m/s^3, sent
++    # position never more than max_dev_m from FUEL's (corner cutting bounded by construction).
++    input_shaper:
++      enable: true              # false = rollback (guard behaviour of 22 Nov)
++      bw: 3.0                   # rad/s, critically damped (s + bw)^3
++      jerk_max: 10.0            # m/s^3 bound of the filter's jerk (2-D norm)
++      reset_gap_s: 0.3          # s command stamp gap -> filter restarts at the command
++      reset_dist_m: 0.3         # m filter state this far from FUEL -> restart
++      reset_jump_m: 0.01        # m FUEL position jump (trajectory restart) -> state shifted, v/a kept
++      max_dev_m: 0.03           # m sent position never further than this from FUEL's
++      max_dev_v: 0.3            # m/s sent velocity never further than this from FUEL's path velocity
+ 
+   # ---------------------------------------------------------------------------
+   # SURVIVOR DETECTION  (Phase 4)
+diff -ruN a/catkin_ws/src/nidar_config/scripts/apply_mission_config.py b/catkin_ws/src/nidar_config/scripts/apply_mission_config.py
+--- a/catkin_ws/src/nidar_config/scripts/apply_mission_config.py	2026-11-22 20:17:32.766525481 +0000
++++ b/catkin_ws/src/nidar_config/scripts/apply_mission_config.py	2026-11-22 20:35:15.629344091 +0000
+@@ -1238,6 +1238,15 @@
+             continue
+         val = str(bool(cl[key])).lower() if isinstance(cl[key], bool) else cl[key]
+         e.sub(r'^\s*clearance_%s:\s*(\S+)' % key, val, 'clearance_' + key)
++    # 2026-11-22 input shaper (nidar.guard.input_shaper; optional, absent = left as is).
++    shp = guard.get('input_shaper', {}) or {}
++    for key in ('enable', 'bw', 'jerk_max', 'reset_gap_s', 'reset_dist_m', 'reset_jump_m',
++                'max_dev_m', 'max_dev_v'):
++        if key not in shp:
++            continue
++        name = 'input_shaper_enable' if key == 'enable' else 'shaper_' + key
++        val = str(bool(shp[key])).lower() if isinstance(shp[key], bool) else shp[key]
++        e.sub(r'^\s*%s:\s*(\S+)' % name, val, name)
+     e.sub(r'^\s*max_accel_ff_xy:\s*([0-9.]+)', cl['max_accel_ff_xy'], 'max_accel_ff_xy')
+     e.sub(r'^\s*max_accel_ff_z:\s*([0-9.]+)', cl['max_accel_ff_z'], 'max_accel_ff_z')
+     total += e.flush(args.check)
+diff -ruN a/catkin_ws/src/nidar_safety/scripts/flight_envelope_guard.py b/catkin_ws/src/nidar_safety/scripts/flight_envelope_guard.py
+--- a/catkin_ws/src/nidar_safety/scripts/flight_envelope_guard.py	2026-11-22 20:17:32.729525321 +0000
++++ b/catkin_ws/src/nidar_safety/scripts/flight_envelope_guard.py	2026-11-22 20:35:02.780507331 +0000
+@@ -28,6 +28,7 @@
+ if os.path.exists(catkin_py) and catkin_py not in sys.path:
+     sys.path.insert(0, catkin_py)
+ 
++import copy
+ import csv
+ import json
+ import math
+@@ -74,6 +75,141 @@
+     return (cx + dx * scale, cy + dy * scale), True
+ 
+ 
++class JerkShaper(object):
++    """2026-11-22 input shaper: jerk-limited tracking filter for FUEL's horizontal command.
++
++    FUEL replans ~35 times a minute and each B-spline is used for ~0.7 s; 97% of the command's
++    jerk energy lies within 0.4 s of a trajectory switch
++    (/home/developer/nidar_analysis/p6_2026-11-22/replan_jerk.txt). This filter follows the
++    reference with a third-order chain (state p, v, a):
++        j = k1 (p_r - p) + k2 (v_r - v) + k3 (a_r - a),  |j| <= jerk_max (2-D vector norm)
++    k1 = bw^3, k2 = 3 bw^2, k3 = 3 bw: the error dynamics (s + bw)^3 are critically damped. For
++    a reference with zero jerk the error stays zero, so constant-velocity and constant-
++    acceleration legs are followed without lag; jerk steps are spread over ~3/bw seconds.
++
++    v_r and a_r are the IMPLIED derivatives of the position stream (finite differences over the
++    message stamps), not the message's velocity/acceleration fields: traj_server's switch blend
++    (2026-11-17 smooth A) adds cosine-weighted dp/dv/da offsets, so during a blend the message
++    p, v and a disagree (replay: p moving at 0.6 m/s while v = 0 and a has the wrong sign), and a
++    filter that trusts all three fights itself. traj_server stamps each command with the time
++    its spline was evaluated at, so the differences are exact for the spline.
++
++    Output: the filter's a; its position, but never more than max_dev_m from the reference, and
++    its velocity, never more than max_dev_v from the reference's implied velocity (radial
++    clamps of the output only, the state is not clamped). Corner cutting is therefore bounded by
++    max_dev_m by construction whatever the reference does, and an absorbed velocity step (FUEL
++    stopping short in front of something) cannot keep more than max_dev_v of feed-forward.
++
++    Discontinuities: a reference POSITION jump > reset_jump_m against the reference's own
++    extrapolation (FUEL restarting a trajectory from the vehicle's state, up to 1.5 m away, ~3
++    times a minute) shifts the state position by the jump and keeps v and a (the vehicle's
++    velocity does not jump either; the guard's step limiter handles the position step as
++    before). Velocity steps (a trajectory ending while moving) are absorbed by the filter; the
++    output clamp keeps the position on the reference. Hard reset (state = message p/v/a) on the
++    first sample, a stamp gap > reset_gap_s or a negative dt, or |p_r - p| > reset_dist_m after
++    an update (bounds any excursion; a saturated triple integrator is not globally stable).
++    Pure python (no rospy) so it can be replayed offline and unit tested; 2-tuples in and out."""
++
++    def __init__(self, bw=3.0, jerk_max=10.0, reset_gap_s=0.3, reset_dist_m=0.3,
++                 reset_jump_m=0.05, max_dev_m=0.03, max_dev_v=0.0, sub_dt=0.01, min_dt=1e-4):
++        self.bw, self.jerk_max = float(bw), float(jerk_max)
++        self.reset_gap_s, self.reset_dist_m = float(reset_gap_s), float(reset_dist_m)
++        self.reset_jump_m, self.max_dev_m = float(reset_jump_m), float(max_dev_m)
++        self.max_dev_v = float(max_dev_v)
++        self.sub_dt, self.min_dt = float(sub_dt), float(min_dt)
++        self.t = None
++        self.p = self.v = self.a = (0.0, 0.0)
++        self.resets = 0
++        self.saturated = False
++
++    def reset(self, t, p, v, a):
++        """Hard reset: state = the given (message) p, v, a."""
++        self.t = t
++        self.p, self.v, self.a = tuple(p), tuple(v), tuple(a)
++        self._ref_restart(p, v, a)
++        self.resets += 1
++
++    def _ref_restart(self, p, v, a):
++        self.p_r = tuple(p)                    # last reference position
++        self.vr, self.ar = tuple(v), tuple(a)  # reference velocity / acceleration at that stamp
++        self.m = None                          # last mean (midpoint) velocity; None = unknown
++        self.m_dt = 0.0
++
++    @staticmethod
++    def _clamp(x, ref, r):
++        d = math.hypot(x[0] - ref[0], x[1] - ref[1])
++        if r <= 0.0 or d <= r:
++            return x
++        k = r / d
++        return (ref[0] + (x[0] - ref[0]) * k, ref[1] + (x[1] - ref[1]) * k)
++
++    def _out(self, p_r):
++        """(p, v) output: p within max_dev_m of the reference position, v within max_dev_v
++        of the reference (implied) velocity; 0 = no clamp."""
++        return self._clamp(self.p, p_r, self.max_dev_m), self._clamp(self.v, self.vr, self.max_dev_v)
++
++    def step(self, t, p_r, v_r, a_r):
++        """-> (p, v, a, event); event None, 'init', 'gap', 'jump' (soft) or 'dist'."""
++        if self.t is None:
++            self.reset(t, p_r, v_r, a_r)
++            return self.p, self.v, self.a, 'init'
++        dt = t - self.t
++        if dt < 0.0 or dt > self.reset_gap_s:
++            self.reset(t, p_r, v_r, a_r)
++            return self.p, self.v, self.a, 'gap'
++        # Reference position jump: shift the state with the reference, keep v and a.
++        ex = self.p_r[0] + self.vr[0] * dt + 0.5 * self.ar[0] * dt * dt
++        ey = self.p_r[1] + self.vr[1] * dt + 0.5 * self.ar[1] * dt * dt
++        if self.reset_jump_m > 0.0 and math.hypot(p_r[0] - ex, p_r[1] - ey) > self.reset_jump_m:
++            self.p = (self.p[0] + p_r[0] - ex, self.p[1] + p_r[1] - ey)
++            self._ref_restart(p_r, v_r, a_r)
++            self.t = t
++            self.resets += 1
++            return self._out(p_r) + (self.a, 'jump')
++        if dt < self.min_dt:                    # repeated stamp: nothing to integrate
++            return self._out(p_r) + (self.a, None)
++        # Mean velocity over the interval = velocity at its midpoint (exact for a parabola);
++        # acceleration from two consecutive midpoint velocities. The first interval after a
++        # restart has no previous midpoint: it uses the message acceleration.
++        mx, my = (p_r[0] - self.p_r[0]) / dt, (p_r[1] - self.p_r[1]) / dt
++        if self.m is None:
++            aix, aiy = a_r[0], a_r[1]
++        else:
++            tau = 0.5 * (dt + self.m_dt)        # time between the two midpoints
++            aix, aiy = (mx - self.m[0]) / tau, (my - self.m[1]) / tau
++        vex, vey = mx + aix * dt / 2.0, my + aiy * dt / 2.0        # velocity at t
++        w = self.bw
++        k1, k2, k3 = w ** 3, 3.0 * w * w, 3.0 * w
++        n = max(1, int(math.ceil(dt / self.sub_dt - 1e-9)))
++        h = dt / n
++        h2, h3 = h * h / 2.0, h * h * h / 6.0
++        (px, py), (vx, vy), (ax, ay) = self.p, self.v, self.a
++        self.saturated = False
++        for i in range(n):
++            s = -dt + i * h                    # reference time relative to t (<= 0)
++            rpx = p_r[0] + vex * s + 0.5 * aix * s * s
++            rpy = p_r[1] + vey * s + 0.5 * aiy * s * s
++            jx = k1 * (rpx - px) + k2 * (vex + aix * s - vx) + k3 * (aix - ax)
++            jy = k1 * (rpy - py) + k2 * (vey + aiy * s - vy) + k3 * (aiy - ay)
++            jn = math.hypot(jx, jy)
++            if self.jerk_max > 0.0 and jn > self.jerk_max:
++                jx, jy = jx * self.jerk_max / jn, jy * self.jerk_max / jn
++                self.saturated = True
++            px += vx * h + ax * h2 + jx * h3
++            py += vy * h + ay * h2 + jy * h3
++            vx += ax * h + jx * h2
++            vy += ay * h + jy * h2
++            ax += jx * h
++            ay += jy * h
++        self.t, self.p_r, self.m, self.m_dt = t, tuple(p_r), (mx, my), dt
++        self.vr, self.ar = (vex, vey), (aix, aiy)
++        self.p, self.v, self.a = (px, py), (vx, vy), (ax, ay)
++        if math.hypot(px - p_r[0], py - p_r[1]) > self.reset_dist_m:
++            self.reset(t, p_r, v_r, a_r)
++            return self.p, self.v, self.a, 'dist'
++        return self._out(p_r) + (self.a, None)
++
++
+ _PF_DTYPES = {1: 'i1', 2: 'u1', 3: 'i2', 4: 'u2', 5: 'i4', 6: 'u4', 7: 'f4', 8: 'f8'}
+ 
+ 
+@@ -225,6 +361,9 @@
+         # 2026-11-22 stop fix: stopping-distance position limit + PUSH velocity (class default off).
+         for name in self._STOP_PARAMS:
+             setattr(self, name, rospy.get_param(param_ns + name, getattr(type(self), name)))
++        # 2026-11-22 input shaper (class default off).
++        for name in self._SHAPER_PARAMS:
++            setattr(self, name, rospy.get_param(param_ns + name, getattr(type(self), name)))
+         self.clearance_pts = np.zeros((0, 2))
+         self.clearance_near = (float('inf'), None)   # nearest_obstacle(clearance_pts), per scan
+         self.clearance_sectors = []                  # clr.sector_obstacles, per scan
+@@ -299,6 +438,8 @@
+             'planner': rospy.get_param('~planner_node', '/traj_server'),
+         }
+         self.not_owner_count = 0
++        # 2026-11-22 input shaper state (see _shape_command): filter, its source, CSV fields.
++        self.shaper, self.shp_key, self.shp_diag = None, None, ('', '', '')
+ 
+         # Mission landing (latched /mission/landing, from the tree's safety branch). PX4 1.14's
+         # AUTO.LAND lands at the global position, which this GPS-free stack never has, so it flies
+@@ -371,6 +512,7 @@
+             'clr_brake_ax', 'clr_brake_ay', 'clr_vn',
+             'fuel_yaw', 'sent_yaw', 'gap_hold', 'clr_brake_urgent', 'clr_pos_off_m',
+             'clr_rear_mem_n', 'clr_rear_cap',
++            'shp_dev_m', 'shp_dv', 'shp_event',
+         ])
+         rospy.loginfo(f"[FlightEnvelopeGuard] Diagnostic log: {log_path}")
+ 
+@@ -506,6 +648,24 @@
+     _STOP_PARAMS = ('clearance_pos_stop', 'clearance_pos_stop_acc', 'clearance_pos_stop_lat_s',
+                     'clearance_pos_stop_margin_m', 'clearance_push_vel', 'clearance_push_vel_damp',
+                     'clearance_push_vel_max')
++    # 2026-11-22 input shaper (/home/developer/nidar_analysis/p6_2026-11-22/shaper/): FUEL's
++    # horizontal command goes through JerkShaper (above) where it is first accepted, BEFORE the
++    # bounds / step / clearance logic, so every safety layer acts on the shaped command,
++    # unchanged and undelayed. Only commands of the planner node (traj_server) while it holds
++    # the lease (or no lease is announced) are shaped; mission tree commands (return, landing)
++    # pass unchanged. z and yaw untouched. Class default off (= behaviour before); the shipped
++    # yaml turns it on. Values from the offline replay of the 10 runs of 22 Nov (README there).
++    input_shaper_enable = False
++    shaper_bw = 3.0                  # rad/s: critically damped (s + bw)^3 tracking
++    shaper_jerk_max = 10.0           # m/s^3: |j| bound of the filter (2-D norm)
++    shaper_reset_gap_s = 0.3         # s: stamp gap that hard-resets the filter to the command
++    shaper_reset_dist_m = 0.3        # m: filter state this far from the command -> hard reset
++    shaper_reset_jump_m = 0.01       # m: command position jump -> state shifted with it (v, a kept)
++    shaper_max_dev_m = 0.03          # m: sent position never further than this from FUEL's
++    shaper_max_dev_v = 0.3           # m/s: sent velocity never further than this from FUEL's path
++    _SHAPER_PARAMS = ('input_shaper_enable', 'shaper_bw', 'shaper_jerk_max', 'shaper_reset_gap_s',
++                      'shaper_reset_dist_m', 'shaper_reset_jump_m', 'shaper_max_dev_m',
++                      'shaper_max_dev_v')
+ 
+     def _init_clearance_runtime(self):
+         """Runtime state of the wall-contact fixes (also called by the unit tests)."""
+@@ -627,8 +787,10 @@
+ 
+     def _diag_row(self, row, fuel_yaw='', sent_yaw='', gap_hold=0):
+         """Base columns (padded), clr_* fields, then (2026-11-17 smooth B) fuel_yaw, sent_yaw,
+-        gap_hold (1 = timer_cb hold publish), clr_brake_urgent, clr_pos_off_m, and (2026-11-18
+-        rear) clr_rear_mem_n, clr_rear_cap."""
++        gap_hold (1 = timer_cb hold publish), clr_brake_urgent, clr_pos_off_m, (2026-11-18
++        rear) clr_rear_mem_n, clr_rear_cap, and (2026-11-22 input shaper, fuel_cb rows only)
++        shp_dev_m / shp_dv (|shaped - FUEL| xy position / velocity, camera_init) and shp_event
++        (init / gap / jump / dist / owner; blank = none; 'off' = not shaped)."""
+         row = list(row) + [''] * (self._DIAG_BASE_COLS - len(row))
+         off = getattr(self, 'clr_pos_off', None)
+         tail = [round(fuel_yaw, 4) if fuel_yaw != '' else '',
+@@ -638,6 +800,7 @@
+                 round(math.hypot(*off), 4) if off is not None else '',
+                 int(getattr(self, 'clr_rear_mem_n', 0)),           # 2026-11-18 rear
+                 int(bool(getattr(self, 'clr_rear_cap', False)))]
++        tail += ['', '', ''] if gap_hold else list(getattr(self, 'shp_diag', ('', '', '')))
+         self.diag_writer.writerow(row + self._clr_diag_fields() + tail)
+ 
+     def camera_to_world(self, xc, yc, zc):
+@@ -1510,6 +1673,7 @@
+             # (and be rejected as not-owner) just before this message, and the old owner may have been
+             # silent for seconds (FUEL stop handshake), which would stop the stream at once.
+             self.last_cmd_rx_time = rospy.Time.now()
++            self.shaper = None             # 2026-11-22 input shaper: restart on a lease change
+         self.cmd_owner = msg.data
+ 
+     def heartbeat_cb(self, msg):
+@@ -1547,9 +1711,51 @@
+         self.diag_file.flush()
+         return True
+ 
++    def _shape_command(self, msg):
++        """2026-11-22 input shaper: -> (command, raw). The command is a copy of msg with the
++        horizontal position / velocity / acceleration replaced by JerkShaper's output (z, yaw,
++        everything else unchanged), or msg itself when shaping is off or msg is not a planner
++        command. Filter restart (shp_event 'owner') when the source changes: lease change
++        (owner_cb clears self.shaper), or a different publisher with no lease announced."""
++        if not self.input_shaper_enable:
++            self.shaper = None
++            self.shp_diag = ('', '', 'off')
++            return msg, msg
++        caller = getattr(msg, '_connection_header', {}).get('callerid', '')
++        planner = caller == self.owner_nodes['planner'] and self.cmd_owner != 'mission'
++        key = (self.cmd_owner, caller)
++        if not planner:
++            # Mission tree commands (return leg, landing) are unchanged: they come at 20 Hz as
++            # their own smooth profiles, and the landing needs the exact pad position.
++            self.shaper, self.shp_key = None, key
++            self.shp_diag = ('', '', 'off')
++            return msg, msg
++        event = None
++        if getattr(self, 'shaper', None) is None or getattr(self, 'shp_key', None) != key:
++            self.shaper = JerkShaper(self.shaper_bw, self.shaper_jerk_max, self.shaper_reset_gap_s,
++                                     self.shaper_reset_dist_m, self.shaper_reset_jump_m,
++                                     self.shaper_max_dev_m, self.shaper_max_dev_v)
++            self.shp_key = key
++            event = 'owner'
++        stamp = msg.header.stamp.to_sec()
++        t = stamp if stamp > 0.0 else rospy.Time.now().to_sec()
++        (px, py), (vx, vy), (ax, ay), ev = self.shaper.step(
++            t, (msg.position.x, msg.position.y), (msg.velocity.x, msg.velocity.y),
++            (msg.acceleration.x, msg.acceleration.y))
++        out = copy.deepcopy(msg)
++        out.position.x, out.position.y = px, py
++        out.velocity.x, out.velocity.y = vx, vy
++        out.acceleration.x, out.acceleration.y = ax, ay
++        self.shp_diag = (round(math.hypot(px - msg.position.x, py - msg.position.y), 4),
++                         round(math.hypot(vx - msg.velocity.x, vy - msg.velocity.y), 4),
++                         event or ev or '')
++        return out, msg
++
+     def fuel_cb(self, msg):
+         xc, yc, zc = msg.position.x, msg.position.y, msg.position.z
+         pose_w = self._current_pose_world()
++        raw = msg                 # FUEL's command as received (diag columns fuel_*)
++        self.shp_diag = ('', '', '')
+ 
+         if self._check_mission_lost(rospy.Time.now()):
+             self.rejected_count += 1
+@@ -1660,6 +1866,10 @@
+             self.diag_file.flush()
+             return
+ 
++        # 2026-11-22 input shaper: from here on msg is the shaped command (xy p/v/a), so the
++        # bounds, step limiter, clearance cap / push / stop fix and FF limits all act on it.
++        msg, raw = self._shape_command(msg)
++
+         is_valid, code, reason, (xw, yw, zw) = self.validate_command(msg)
+ 
+         if is_valid:
+@@ -1835,7 +2045,7 @@
+ 
+             self._diag_row([
+                 rospy.Time.now().to_sec(), 'ACCEPT', code,
+-                xc, yc, zc, msg.velocity.x, msg.velocity.y, msg.velocity.z,
++                xc, yc, zc, raw.velocity.x, raw.velocity.y, raw.velocity.z,
+                 xw, yw, zw,
+                 px_c, py_c, pz_c, target.velocity.x, target.velocity.y, target.velocity.z,
+                 pose_w[0] if pose_w else '', pose_w[1] if pose_w else '', pose_w[2] if pose_w else '',
+@@ -1852,7 +2062,7 @@
+ 
+             self._diag_row([
+                 rospy.Time.now().to_sec(), 'REJECT', code,
+-                xc, yc, zc, msg.velocity.x, msg.velocity.y, msg.velocity.z,
++                xc, yc, zc, raw.velocity.x, raw.velocity.y, raw.velocity.z,
+                 xw, yw, zw,
+                 '', '', '', '', '', '',
+                 pose_w[0] if pose_w else '', pose_w[1] if pose_w else '', pose_w[2] if pose_w else '',
+diff -ruN a/catkin_ws/src/nidar_safety/test/test_flight_envelope_guard.py b/catkin_ws/src/nidar_safety/test/test_flight_envelope_guard.py
+--- a/catkin_ws/src/nidar_safety/test/test_flight_envelope_guard.py	2026-11-22 20:17:32.740525368 +0000
++++ b/catkin_ws/src/nidar_safety/test/test_flight_envelope_guard.py	2026-11-22 20:38:08.757422601 +0000
+@@ -760,14 +760,14 @@
+         g.clearance_scan_time = rospy.Time.from_sec(self.t - 0.1)
+         g.fuel_cb(self.cmd(0.0, 0.3, 1.5))
+         row = rows[-1]
+-        self.assertEqual(len(row), 39)                     # 2026-11-18 rear: was 37 (smooth B: 32)
++        self.assertEqual(len(row), 42)   # 2026-11-22 shaper: was 39 (rear 37, smooth B 32)
+         self.assertAlmostEqual(row[24], 0.80, places=3)
+         self.assertAlmostEqual(row[25], -1.0, places=3)    # away from the wall: body -x
+         self.assertAlmostEqual(row[26], 0.0, places=3)
+         self.assertAlmostEqual(row[27], 0.1, places=3)
+         self.assertEqual(row[28], 81)
+         g._diag_row([1.0, 'REJECT', 'X'])                  # short rows are padded, clr at the end
+-        self.assertEqual(len(rows[-1]), 39)                # 2026-11-18 rear: was 37 (smooth B: 32)
++        self.assertEqual(len(rows[-1]), 42)   # 2026-11-22 shaper: was 39 (rear 37, smooth B 32)
+         self.assertEqual(rows[-1][3:24], [''] * 21)
+         self.assertEqual(rows[-1][28], 81)
+ 
+@@ -980,7 +980,7 @@
+         self.set_vel(0.5)
+         g.fuel_cb(self.cmd(0.0, 0.0, 1.5))
+         row = rows[-1]
+-        self.assertEqual(len(row), 39)                          # 2026-11-18 rear: was 37 (smooth B: 32)
++        self.assertEqual(len(row), 42)   # 2026-11-22 shaper: was 39 (rear 37, smooth B 32)
+         self.assertAlmostEqual(row[29], -0.25 / 0.46, places=3)     # clr_brake_ax (camera_init x)
+         self.assertAlmostEqual(row[30], 0.0, places=3)
+         self.assertAlmostEqual(row[31], 0.5, places=3)              # clr_vn
+@@ -1661,7 +1661,7 @@
+         m.yaw = 0.4
+         g.fuel_cb(m)
+         row = rows[-1]
+-        self.assertEqual(len(row), 39)                             # 2026-11-18 rear: was 37
++        self.assertEqual(len(row), 42)   # 2026-11-22 shaper: was 39 (rear: 37)
+         self.assertAlmostEqual(row[32], 0.4)                       # fuel_yaw
+         self.assertAlmostEqual(row[33], self.all_sent[-1].yaw, places=4)   # sent_yaw (slewed)
+         self.assertEqual(row[34], 0)                               # not a gap hold
+@@ -2305,5 +2305,246 @@
+             self.assertGreater(out[True]['dmin'], 0.40, msg='off %.2f' % off)
+             self.assertGreater(out[True]['sent'][-1][1], out[False]['sent'][-1][1] - 0.10)
+ 
++
++# -- 2026-11-22 input shaper --------------------------------------------------------------------
++JerkShaper = feg.JerkShaper
++
++
++def _ramp(t, v=(0.5, 0.2), p0=(0.0, 0.0)):
++    return (p0[0] + v[0] * t, p0[1] + v[1] * t), tuple(v), (0.0, 0.0)
++
++
++def _stamps(n, t0=0.0):
++    """Sim-clock stamps of a 100 Hz timer on a 4 ms clock: alternating 8 / 12 ms."""
++    t, out = t0, []
++    for k in range(n):
++        out.append(t)
++        t += 0.008 if k % 2 == 0 else 0.012
++    return out
++
++
++class JerkShaperTest(unittest.TestCase):
++    """Pure filter (flight_envelope_guard.JerkShaper)."""
++
++    def test_jerk_bound_respected(self):
++        # 90 deg corner at 0.6 m/s (velocity step), then a stop: the internal jerk never exceeds
++        # jerk_max (output clamps off so the state itself is observed).
++        s = JerkShaper(bw=6.0, jerk_max=2.0, reset_dist_m=10.0, max_dev_m=0.0, max_dev_v=0.0)
++        prev = None
++        for t in _stamps(600):
++            if t < 2.0:
++                p, v = (0.6 * t, 0.0), (0.6, 0.0)
++            elif t < 4.0:
++                p, v = (1.2, 0.6 * (t - 2.0)), (0.0, 0.6)
++            else:
++                p, v = (1.2, 1.2), (0.0, 0.0)
++            _, _, a, ev = s.step(t, p, v, (0.0, 0.0))
++            if prev is not None and ev is None:
++                dt = t - prev[0]
++                j = math.hypot(a[0] - prev[1][0], a[1] - prev[1][1]) / dt
++                self.assertLessEqual(j, 2.0 + 1e-6, msg='t=%.3f' % t)
++            prev = (t, a)
++
++    def test_constant_velocity_ramp_no_lag_growth(self):
++        # Starts at rest, the reference then moves at constant velocity: after the transient the
++        # tracking error is ~0 and does not grow (type-3 tracking, no lag).
++        s = JerkShaper(bw=3.0, jerk_max=10.0, reset_dist_m=10.0, max_dev_m=0.0, max_dev_v=0.0)
++        s.step(0.0, (0.0, 0.0), (0.0, 0.0), (0.0, 0.0))
++        err = {}
++        for t in _stamps(1200)[1:]:
++            pr, vr, ar = _ramp(t)
++            p, v, a, ev = s.step(t, pr, vr, ar)
++            self.assertIsNone(ev)
++            for mark in (5.0, 10.0):
++                if mark not in err and t >= mark:
++                    err[mark] = (math.hypot(p[0] - pr[0], p[1] - pr[1]),
++                                 math.hypot(v[0] - vr[0], v[1] - vr[1]))
++        self.assertLess(err[5.0][0], 2e-3)
++        self.assertLess(err[5.0][1], 2e-3)
++        self.assertLessEqual(err[10.0][0], err[5.0][0] + 1e-6)
++        self.assertLess(err[10.0][0], 1e-4)
++
++    def test_consistent_reference_passes_exactly(self):
++        # A filter started on a constant-acceleration reference stays on it (no lag at all).
++        s = JerkShaper(bw=3.0, jerk_max=10.0)
++        for t in _stamps(400):
++            pr = (0.1 * t * t, 0.3 * t)
++            p, v, a, ev = s.step(t, pr, (0.2 * t, 0.3), (0.2, 0.0))
++            self.assertLess(math.hypot(p[0] - pr[0], p[1] - pr[1]), 1e-9)
++            self.assertLess(abs(v[0] - 0.2 * t), 1e-9)
++
++    def test_reset_on_first_sample_and_gap(self):
++        s = JerkShaper(reset_gap_s=0.3)
++        p, v, a, ev = s.step(10.0, (1.0, 2.0), (0.3, 0.0), (0.1, 0.0))
++        self.assertEqual(ev, 'init')
++        self.assertEqual((p, v, a), ((1.0, 2.0), (0.3, 0.0), (0.1, 0.0)))
++        s.step(10.01, (1.003, 2.0), (0.3, 0.0), (0.1, 0.0))
++        p, v, a, ev = s.step(10.5, (5.0, 5.0), (0.0, 0.4), (0.0, 0.0))   # 0.49 s gap
++        self.assertEqual(ev, 'gap')
++        self.assertEqual((p, v, a), ((5.0, 5.0), (0.0, 0.4), (0.0, 0.0)))
++        p, v, a, ev = s.step(10.49, (5.0, 5.0), (0.0, 0.4), (0.0, 0.0))  # stamp going back
++        self.assertEqual(ev, 'gap')
++
++    def test_reset_on_distance(self):
++        # Reference suddenly at 3 m/s with a tiny jerk limit: the state falls behind by more
++        # than reset_dist_m -> hard reset to the command.
++        s = JerkShaper(bw=3.0, jerk_max=0.5, reset_dist_m=0.15, max_dev_m=0.0, max_dev_v=0.0)
++        s.step(0.0, (0.0, 0.0), (0.0, 0.0), (0.0, 0.0))
++        evs = []
++        for t in _stamps(200)[1:]:
++            pr = (3.0 * t, 0.0)
++            p, v, a, ev = s.step(t, pr, (3.0, 0.0), (0.0, 0.0))
++            evs.append(ev)
++            if ev == 'dist':
++                self.assertEqual(p, pr)
++                self.assertEqual(v, (3.0, 0.0))
++                break
++        self.assertIn('dist', evs)
++
++    def test_position_jump_shifts_state_keeps_velocity(self):
++        # FUEL restarting its trajectory 1 m away: the state moves with the reference, its
++        # velocity does not jump, the output position is on the new reference.
++        s = JerkShaper(bw=3.0, jerk_max=10.0, reset_jump_m=0.01, max_dev_m=0.03)
++        ts = _stamps(100)
++        for t in ts[:50]:
++            s.step(t, (0.5 * t, 0.0), (0.5, 0.0), (0.0, 0.0))
++        v_before = s.v
++        t = ts[50]
++        pr = (0.5 * t, 1.0)
++        p, v, a, ev = s.step(t, pr, (0.0, 0.4), (0.0, 0.0))
++        self.assertEqual(ev, 'jump')
++        self.assertLessEqual(math.hypot(p[0] - pr[0], p[1] - pr[1]), 0.03 + 1e-9)
++        self.assertEqual(s.v, v_before)
++
++    def test_output_within_max_dev_of_reference(self):
++        # Corner + stop absorbed by the filter: the output position stays within max_dev_m of
++        # FUEL's and the output velocity within max_dev_v of FUEL's path velocity.
++        s = JerkShaper(bw=3.0, jerk_max=10.0, max_dev_m=0.03, max_dev_v=0.3)
++        seen_dev = 0.0
++        for t in _stamps(600):
++            if t < 2.0:
++                pr, vr = (0.6 * t, 0.0), (0.6, 0.0)
++            elif t < 4.0:
++                pr, vr = (1.2, 0.6 * (t - 2.0)), (0.0, 0.6)
++            else:
++                pr, vr = (1.2, 1.2), (0.0, 0.0)
++            p, v, a, ev = s.step(t, pr, vr, (0.0, 0.0))
++            d = math.hypot(p[0] - pr[0], p[1] - pr[1])
++            seen_dev = max(seen_dev, math.hypot(s.p[0] - pr[0], s.p[1] - pr[1]))
++            self.assertLessEqual(d, 0.03 + 1e-9, msg='t=%.3f' % t)
++            if t > 0.05:        # the path velocity is known after the first two samples
++                self.assertLessEqual(math.hypot(v[0] - s.vr[0], v[1] - s.vr[1]), 0.3 + 1e-9)
++        self.assertGreater(seen_dev, 0.03)       # the clamp was actually exercised
++
++
++class ShaperGuardTest(unittest.TestCase):
++    """The shaper inside fuel_cb (guard without a roscore, GuardLogicTest's fixture)."""
++
++    setUp = GuardLogicTest.setUp
++    tearDown = GuardLogicTest.tearDown
++    _publish = GuardLogicTest._publish
++    pose = GuardLogicTest.pose
++    world_pose = GuardLogicTest.world_pose
++
++    def planner_cmd(self, t, xw, yw, vxw=0.0, vyw=0.0, caller='/traj_server'):
++        m = PositionCommand()
++        m.header.stamp = rospy.Time.from_sec(t)
++        m.position.x, m.position.y, m.position.z = yw, -xw, 1.5
++        m.velocity.x, m.velocity.y = vyw, -vxw
++        m.yaw = 0.3
++        m._connection_header = {'callerid': caller}
++        return m
++
++    def corner_stream(self, caller='/traj_server'):
++        """FUEL-like world path with a 90 deg corner and a stop (velocity steps)."""
++        out = []
++        for t in _stamps(300, 100.0):
++            tt = t - 100.0
++            if tt < 1.0:
++                out.append((t, 0.6 * tt, 0.0, 0.6, 0.0))
++            elif tt < 2.0:
++                out.append((t, 0.6, 0.6 * (tt - 1.0), 0.0, 0.6))
++            else:
++                out.append((t, 0.6, 0.6, 0.0, 0.0))
++        return out
++
++    def run_stream(self, stream, caller='/traj_server', owner='planner'):
++        g = self.g
++        g.cmd_owner = owner
++        g.max_setpoint_step_m = 0.0          # isolate the shaper from the step limiter
++        sent, diags = [], []
++        for (t, x, y, vx, vy) in stream:
++            self.t = t
++            g.last_vision_time = g.last_range_time = rospy.Time.from_sec(t)
++            self.world_pose(x, y, 1.5)
++            n = len(self.all_sent)
++            g.fuel_cb(self.planner_cmd(t, x, y, vx, vy, caller))
++            self.assertEqual(len(self.all_sent), n + 1)
++            m = self.all_sent[-1]
++            sent.append((m.position.x, m.position.y, m.velocity.x, m.velocity.y,
++                         m.acceleration_or_force.x, m.acceleration_or_force.y, m.position.z, m.yaw))
++            diags.append(g.shp_diag)
++        return sent, diags
++
++    def test_disabled_is_identical(self):
++        self.assertFalse(feg.FlightEnvelopeGuard.input_shaper_enable)    # class default off
++        stream = self.corner_stream()
++        off, diags = self.run_stream(stream)
++        self.assertTrue(all(d[2] == 'off' for d in diags))
++        self.setUp()
++        self.g._shape_command = lambda m: (m, m)                          # no shaper at all
++        ref, _ = self.run_stream(stream)
++        self.assertEqual(off, ref)
++
++    def test_planner_commands_shaped_within_bounds(self):
++        stream = self.corner_stream()
++        self.setUp()
++        raw, _ = self.run_stream(stream)
++        self.setUp()
++        self.g.input_shaper_enable = True
++        shp, diags = self.run_stream(stream)
++        self.assertEqual(diags[0][2], 'owner')
++        dv = [math.hypot(a[2] - b[2], a[3] - b[3]) for a, b in zip(shp, raw)]
++        dp = [math.hypot(a[0] - b[0], a[1] - b[1]) for a, b in zip(shp, raw)]
++        self.assertGreater(max(dv), 0.1)                     # the velocity steps were smoothed
++        self.assertLessEqual(max(dp), 0.03 + 1e-6)           # sent position within max_dev_m
++        self.assertTrue(all(a[6] == b[6] and a[7] == b[7] for a, b in zip(shp, raw)))  # z, yaw
++        self.assertLessEqual(max(d[0] for d in diags), 0.03 + 1e-6)
++
++    def test_mission_commands_pass_unchanged(self):
++        stream = self.corner_stream()
++        ref, _ = self.run_stream(stream, caller='/mission_bt', owner='mission')
++        self.setUp()
++        self.g.input_shaper_enable = True
++        out, diags = self.run_stream(stream, caller='/mission_bt', owner='mission')
++        self.assertEqual(out, ref)
++        self.assertTrue(all(d[2] == 'off' for d in diags))
++        self.assertIsNone(self.g.shaper)
++
++    def test_owner_change_restarts_filter(self):
++        g = self.g
++        g.input_shaper_enable = True
++        stream = self.corner_stream()
++        self.run_stream(stream[:120])
++        first = g.shaper
++        self.assertIsNotNone(first)
++        g.owner_cb(String(data='mission'))
++        self.assertIsNone(g.shaper)
++        g.owner_cb(String(data='planner'))
++        _, diags = self.run_stream(stream[120:125])
++        self.assertIsNot(g.shaper, first)
++        self.assertEqual(diags[0][2], 'owner')
++        self.assertEqual(diags[0][0], 0.0)                  # restarted on the command itself
++
++    def test_diag_row_has_shaper_columns(self):
++        rows = []
++        self.g.diag_writer = SimpleNamespace(writerow=rows.append)
++        self.g.input_shaper_enable = True
++        self.run_stream(self.corner_stream()[:10])
++        self.assertEqual(len(rows[-1]), 42)
++        self.assertEqual(rows[0][41], 'owner')
++        self.assertEqual(rows[0][39], 0.0)
++
++
+ if __name__ == '__main__':
+     unittest.main()

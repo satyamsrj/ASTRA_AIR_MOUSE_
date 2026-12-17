@@ -1,0 +1,225 @@
+diff --git a/catkin_ws/src/fuel/fuel_planner/active_perception/include/active_perception/frontier_finder.h b/catkin_ws/src/fuel/fuel_planner/active_perception/include/active_perception/frontier_finder.h
+index e43f6b47..ac5b9cc7 100644
+--- a/catkin_ws/src/fuel/fuel_planner/active_perception/include/active_perception/frontier_finder.h
++++ b/catkin_ws/src/fuel/fuel_planner/active_perception/include/active_perception/frontier_finder.h
+@@ -83,6 +83,10 @@ public:
+ 
+   void setNextFrontier(const int& id);
+   bool isFrontierCovered();
++  // 2026-11-17 smooth A: same test, but also reports whether a covered frontier owns a
++  // viewpoint within tol of pos (the committed target). The FSM skips a "cluster covered"
++  // replan only when that is false. Scans every overlapping frontier, not just the first hit.
++  bool isFrontierCovered(const Vector3d& pos, const double& tol, bool& near_covered);
+   // REQUEST that the frontier owning the viewpoint nearest to viewpoint_pos be retired to the
+   // dormant list. Called after A* has failed a run of consecutive times to reach a COMMITTED
+   // target (fast_exploration_manager.cpp target_fail_streak_): the normal dormancy path in
+diff --git a/catkin_ws/src/fuel/fuel_planner/active_perception/src/frontier_finder.cpp b/catkin_ws/src/fuel/fuel_planner/active_perception/src/frontier_finder.cpp
+index 62f3b182..f4e47d70 100644
+--- a/catkin_ws/src/fuel/fuel_planner/active_perception/src/frontier_finder.cpp
++++ b/catkin_ws/src/fuel/fuel_planner/active_perception/src/frontier_finder.cpp
+@@ -931,6 +931,43 @@ bool FrontierFinder::isFrontierCovered() {
+   return false;
+ }
+ 
++// 2026-11-17 smooth A: see the declaration.
++bool FrontierFinder::isFrontierCovered(const Vector3d& pos, const double& tol, bool& near_covered) {
++  Vector3d update_min, update_max;
++  edt_env_->sdf_map_->getUpdatedBox(update_min, update_max);
++  bool covered = false;
++  near_covered = false;
++
++  auto check = [&](const list<Frontier>& frontiers) {
++    for (const auto& ftr : frontiers) {
++      if (near_covered) return;
++      if (!haveOverlap(ftr.box_min_, ftr.box_max_, update_min, update_max)) continue;
++      bool near = false;
++      for (const auto& vp : ftr.viewpoints_)
++        if ((vp.pos_ - pos).norm() < tol) {
++          near = true;
++          break;
++        }
++      // Once something is covered, only frontiers near the target still matter.
++      if (covered && !near) continue;
++      const int change_thresh = min_view_finish_fraction_ * ftr.cells_.size();
++      int change_num = 0;
++      for (const auto& cell : ftr.cells_) {
++        Eigen::Vector3i idx;
++        edt_env_->sdf_map_->posToIndex(cell, idx);
++        if (!(knownfree(idx) && isNeighborUnknown(idx)) && ++change_num >= change_thresh) {
++          covered = true;
++          if (near) near_covered = true;
++          break;
++        }
++      }
++    }
++  };
++  check(frontiers_);
++  check(dormant_frontiers_);
++  return covered;
++}
++
+ bool FrontierFinder::isNearUnknown(const Eigen::Vector3d& pos) {
+   const int vox_num = floor(min_candidate_clearance_ / resolution_);
+   for (int x = -vox_num; x <= vox_num; ++x)
+diff --git a/catkin_ws/src/fuel/fuel_planner/exploration_manager/include/exploration_manager/expl_data.h b/catkin_ws/src/fuel/fuel_planner/exploration_manager/include/exploration_manager/expl_data.h
+index bc3b2764..01392be7 100644
+--- a/catkin_ws/src/fuel/fuel_planner/exploration_manager/include/exploration_manager/expl_data.h
++++ b/catkin_ws/src/fuel/fuel_planner/exploration_manager/include/exploration_manager/expl_data.h
+@@ -29,6 +29,13 @@ struct FSMParam {
+   double replan_thresh2_;
+   double replan_thresh3_;
+   double replan_time_;  // second
++  // 2026-11-17 smooth A: skip redundant "cluster covered" / "periodic" replans (see
++  // FastExplorationFSM::canSkipReplan). 134 of 209 replans on 2026-11-16 kept the same target.
++  bool skip_redundant_replan_;
++  double skip_min_time_left_;  // [s] current trajectory must have at least this much left
++  double skip_max_age_;        // [s] never skip once the trajectory is this old
++  double skip_target_tol_;     // [m] a covered frontier with a viewpoint this close to the
++                               // committed target counts as the target's frontier
+ };
+ 
+ struct ExplorationData {
+diff --git a/catkin_ws/src/fuel/fuel_planner/exploration_manager/include/exploration_manager/fast_exploration_fsm.h b/catkin_ws/src/fuel/fuel_planner/exploration_manager/include/exploration_manager/fast_exploration_fsm.h
+index 3a3e9998..1275d53d 100644
+--- a/catkin_ws/src/fuel/fuel_planner/exploration_manager/include/exploration_manager/fast_exploration_fsm.h
++++ b/catkin_ws/src/fuel/fuel_planner/exploration_manager/include/exploration_manager/fast_exploration_fsm.h
+@@ -79,10 +79,16 @@ private:
+   // the exact correlation needed to tell a productive transit through mapped space from FUEL
+   // re-targeting somewhere it has already finished.
+   ros::Publisher next_view_pub_;
++  // 2026-11-17 smooth A: tells traj_server that NO_FRONTIER ended the flight (no bridge).
++  ros::Publisher finish_hold_pub_;
+ 
+   /* helper functions */
+   int callExplorationPlanner();
+   void transitState(EXPL_STATE new_state, string pos_call);
++  // 2026-11-17 smooth A: may a "cluster covered" / "periodic" replan be skipped? True only when
++  // the committed target is unaffected and the current trajectory has time left. Never used for
++  // the collision or "traj fully executed" replans.
++  bool canSkipReplan(double t_cur, double time_to_end, bool target_covered);
+   // Clamp a measured (noisy) velocity to what the kinodynamic search will accept as a start
+   // state; see the definition for the measurements behind it.
+   Eigen::Vector3d clampStartVel(const Eigen::Vector3d& v) const;
+diff --git a/catkin_ws/src/fuel/fuel_planner/exploration_manager/src/fast_exploration_fsm.cpp b/catkin_ws/src/fuel/fuel_planner/exploration_manager/src/fast_exploration_fsm.cpp
+index af3c36d5..b582449d 100644
+--- a/catkin_ws/src/fuel/fuel_planner/exploration_manager/src/fast_exploration_fsm.cpp
++++ b/catkin_ws/src/fuel/fuel_planner/exploration_manager/src/fast_exploration_fsm.cpp
+@@ -24,6 +24,11 @@ void FastExplorationFSM::init(ros::NodeHandle& nh) {
+   nh.param("fsm/thresh_replan2", fp_->replan_thresh2_, -1.0);
+   nh.param("fsm/thresh_replan3", fp_->replan_thresh3_, -1.0);
+   nh.param("fsm/replan_time", fp_->replan_time_, -1.0);
++  // 2026-11-17 smooth A: redundant-replan skip (off unless algorithm.xml enables it).
++  nh.param("fsm/skip_redundant_replan", fp_->skip_redundant_replan_, false);
++  nh.param("fsm/skip_min_time_left", fp_->skip_min_time_left_, 1.0);
++  nh.param("fsm/skip_max_age", fp_->skip_max_age_, 3.0);
++  nh.param("fsm/skip_target_tol", fp_->skip_target_tol_, 1.0);
+ 
+   /* Initialize main modules */
+   expl_manager_.reset(new FastExplorationManager);
+@@ -69,6 +74,7 @@ void FastExplorationFSM::init(ros::NodeHandle& nh) {
+   // exploring. queue 1 + latch means a late subscriber still gets it.
+   completed_pub_ = nh.advertise<std_msgs::Bool>("/exploration_completed", 1, true);
+   next_view_pub_ = nh.advertise<geometry_msgs::PoseStamped>("/exploration/next_view", 10);
++  finish_hold_pub_ = nh.advertise<std_msgs::Empty>("/planning/finish_hold", 10);
+   exploration_completed_sent_ = false;
+   stop_requested_ = false;
+ }
+@@ -305,6 +311,9 @@ void FastExplorationFSM::FSMCallback(const ros::TimerEvent& e) {
+         finish_recheck_count_ = 0;
+         transitState(PUB_TRAJ, "FSM");
+       } else if (res == NO_FRONTIER) {
++        // 2026-11-17 smooth A: the cut announced above is the genuine end of this flight, so
++        // traj_server must stop there (original behaviour), not bridge to a new trajectory.
++        finish_hold_pub_.publish(std_msgs::Empty());
+         transitState(FINISH, "FSM");
+         fd_->static_state_ = true;
+         clearVisMarker();
+@@ -348,16 +357,44 @@ void FastExplorationFSM::FSMCallback(const ros::TimerEvent& e) {
+         return;
+       }
+       // Replan if next frontier to be visited is covered
+-      if (t_cur > fp_->replan_thresh2_ && expl_manager_->frontier_finder_->isFrontierCovered()) {
++      // 2026-11-17 smooth A: the target-aware overload also says whether a covered frontier is
++      // the committed target's; if not, and the trajectory has time left, the replan would
++      // re-pick the same target (134 of 209 did on 2026-11-16), so it is skipped.
++      bool target_covered = true;
++      const bool covered =
++          t_cur > fp_->replan_thresh2_ &&
++          (fp_->skip_redundant_replan_
++               ? expl_manager_->frontier_finder_->isFrontierCovered(
++                     expl_manager_->ed_->last_next_pos_, fp_->skip_target_tol_,
++                     target_covered)
++               : expl_manager_->frontier_finder_->isFrontierCovered());
++      if (covered) {
+         // This is the authoritative "exploration actually advanced" signal, so it is what the
+         // global stall clock keys off.
+         expl_manager_->ed_->last_progress_time_ = ros::Time::now();
++        if (canSkipReplan(t_cur, time_to_end, target_covered)) {
++          ROS_INFO_THROTTLE(1.0, "[FSM] cluster covered, target unaffected: replan skipped "
++                                 "(t %.2f s, %.2f s left).", t_cur, time_to_end);
++          break;
++        }
+         transitState(PLAN_TRAJ, "FSM");
+         ROS_WARN("Replan: cluster covered=====================================");
+         return;
+       }
+       // Replan after some time
+       if (t_cur > fp_->replan_thresh3_ && !classic_) {
++        // 2026-11-17 smooth A: same skip; the periodic replan still runs once the trajectory
++        // is skip_max_age old or its target frontier changes.
++        bool target_hit = true;
++        if (fp_->skip_redundant_replan_)
++          expl_manager_->frontier_finder_->isFrontierCovered(
++              expl_manager_->ed_->last_next_pos_, fp_->skip_target_tol_,
++              target_hit);
++        if (canSkipReplan(t_cur, time_to_end, target_hit)) {
++          ROS_INFO_THROTTLE(1.0, "[FSM] periodic replan skipped: target unchanged (t %.2f s, "
++                                 "%.2f s left).", t_cur, time_to_end);
++          break;
++        }
+         transitState(PLAN_TRAJ, "FSM");
+         ROS_WARN("Replan: periodic call=======================================");
+       }
+@@ -393,7 +430,13 @@ int FastExplorationFSM::callExplorationPlanner() {
+     nv.pose.orientation.w = cos(0.5 * expl_manager_->ed_->last_next_yaw_);
+     next_view_pub_.publish(nv);
+     auto info = &planner_manager_->local_data_;
+-    info->start_time_ = (ros::Time::now() - time_r).toSec() > 0 ? ros::Time::now() : time_r;
++    // 2026-11-17 smooth A: always time_r. The start state was taken from the old trajectory at
++    // time_r (PLAN_TRAJ t_r), so the two trajectories agree at time_r. Upstream used now when
++    // planning overran replan_time, which replayed the new trajectory from a point the command
++    // had already passed: a backward position step of v * (latency - replan_time) at hand-over.
++    // traj_server's stale guard (max_start_lateness) still re-times a trajectory late > 0.5 s.
++    // Old: info->start_time_ = (ros::Time::now() - time_r).toSec() > 0 ? ros::Time::now() : time_r;
++    info->start_time_ = time_r;
+ 
+     bspline::Bspline bspline;
+     bspline.order = planner_manager_->pp_.bspline_degree_;
+@@ -665,6 +708,27 @@ void FastExplorationFSM::odometryCallback(const nav_msgs::OdometryConstPtr& msg)
+   fd_->have_odom_ = true;
+ }
+ 
++// 2026-11-17 smooth A: see the declaration. Conservative: any doubt means replan. The
++// collision replan (safetyCallback) and "traj fully executed" never come through here.
++bool FastExplorationFSM::canSkipReplan(double t_cur, double time_to_end, bool target_covered) {
++  if (!fp_->skip_redundant_replan_ || target_covered) return false;
++  if (t_cur >= fp_->skip_max_age_ || time_to_end <= fp_->skip_min_time_left_) return false;
++  const auto& ed = expl_manager_->ed_;
++  const auto& ep = expl_manager_->ep_;
++  if (!ed->has_last_target_) return false;
++  // Target reached: the next replan picks a new one.
++  if ((ed->last_next_pos_ - fd_->odom_pos_).norm() < ep->target_reached_dist_) return false;
++  // Target no longer has a live viewpoint near it: its frontier is gone.
++  if (!expl_manager_->frontier_finder_->hasViewpointNear(ed->last_next_pos_,
++                                                         ep->target_match_dist_))
++    return false;
++  // Vehicle not tracking the trajectory: let PLAN_TRAJ's divergence check run.
++  LocalTrajData* info = &planner_manager_->local_data_;
++  const double tc = std::min(std::max(t_cur, 0.0), info->duration_);
++  if ((info->position_traj_.evaluateDeBoorT(tc) - fd_->odom_pos_).norm() > 0.5) return false;
++  return true;
++}
++
+ void FastExplorationFSM::transitState(EXPL_STATE new_state, string pos_call) {
+   int pre_s = int(state_);
+   state_ = new_state;

@@ -1,0 +1,1628 @@
+--- a/catkin_ws/src/fuel/fuel_planner/exploration_manager/CMakeLists.txt
++++ b/catkin_ws/src/fuel/fuel_planner/exploration_manager/CMakeLists.txt
+@@ -13,6 +13,7 @@
+   roscpp
+   std_msgs
+   geometry_msgs
++  nav_msgs
+   quadrotor_msgs
+   plan_env
+   path_searching
+@@ -45,6 +46,7 @@
+   src/exploration_node.cpp 
+   src/fast_exploration_fsm.cpp
+   src/fast_exploration_manager.cpp
++  src/plan_home_service.cpp
+   )
+ target_link_libraries(exploration_node 
+   ${catkin_LIBRARIES}
+--- a/catkin_ws/src/fuel/fuel_planner/exploration_manager/package.xml
++++ b/catkin_ws/src/fuel/fuel_planner/exploration_manager/package.xml
+@@ -61,6 +61,7 @@
+   <build_depend>lkh_tsp_solver</build_depend>
+   <build_depend>plan_manage</build_depend>
+   <build_depend>quadrotor_msgs</build_depend>
++  <build_depend>nav_msgs</build_depend>
+ 
+   <build_export_depend>roscpp</build_export_depend>
+   <build_export_depend>std_msgs</build_export_depend>
+@@ -77,6 +78,7 @@
+   <exec_depend>lkh_tsp_solver</exec_depend>
+   <exec_depend>plan_manage</exec_depend>
+   <exec_depend>quadrotor_msgs</exec_depend>
++  <exec_depend>nav_msgs</exec_depend>
+   
+ 
+ 
+--- a/catkin_ws/src/fuel/fuel_planner/exploration_manager/include/exploration_manager/fast_exploration_fsm.h
++++ b/catkin_ws/src/fuel/fuel_planner/exploration_manager/include/exploration_manager/fast_exploration_fsm.h
+@@ -27,6 +27,7 @@
+ class FastPlannerManager;
+ class FastExplorationManager;
+ class PlanningVisualization;
++class PlanHomeService;
+ class NonUniformBspline;
+ struct FSMParam;
+ struct FSMData;
+@@ -39,6 +40,8 @@
+   shared_ptr<FastPlannerManager> planner_manager_;
+   shared_ptr<FastExplorationManager> expl_manager_;
+   shared_ptr<PlanningVisualization> visualization_;
++  // /planning/plan_home: the RETURN leg's route on the live map (plan_home_service.h).
++  shared_ptr<PlanHomeService> plan_home_;
+ 
+   shared_ptr<FSMParam> fp_;
+   shared_ptr<FSMData> fd_;
+--- a/catkin_ws/src/fuel/fuel_planner/exploration_manager/src/fast_exploration_fsm.cpp
++++ b/catkin_ws/src/fuel/fuel_planner/exploration_manager/src/fast_exploration_fsm.cpp
+@@ -11,6 +11,7 @@
+ #include <exploration_manager/expl_data.h>
+ #include <plan_env/edt_environment.h>
+ #include <plan_env/sdf_map.h>
++#include <exploration_manager/plan_home_service.h>
+ 
+ using Eigen::Vector4d;
+ 
+@@ -80,6 +81,9 @@
+   finish_hold_pub_ = nh.advertise<std_msgs::Empty>("/planning/finish_hold", 10);
+   exploration_completed_sent_ = false;
+   stop_requested_ = false;
++
++  // RETURN-leg route service on this node's live map (separate A* instance, see the header).
++  plan_home_.reset(new PlanHomeService(nh, planner_manager_->edt_environment_));
+ }
+ 
+ // Clamp a MEASURED velocity to something the kinodynamic search can actually start from.
+--- a/catkin_ws/src/fuel/fuel_planner/exploration_manager/include/exploration_manager/plan_home_service.h
++++ b/catkin_ws/src/fuel/fuel_planner/exploration_manager/include/exploration_manager/plan_home_service.h
+@@ -0,0 +1,103 @@
++#ifndef _PLAN_HOME_SERVICE_H_
++#define _PLAN_HOME_SERVICE_H_
++
++// /planning/plan_home (nav_msgs/GetPlan): the shortest known-free route on FUEL's live map, for
++// the mission tree's RETURN leg (2026-11-27). The tree used to retrace the exploration trail
++// (maze run: 123 crumbs, 51.9 m in 300 s, timed out) where the known-free route was ~22 m.
++//
++// Pipeline:
++//  1. A dedicated A* instance (its own parameters under ~plan_home/astar/, optimal heuristic,
++//     planar, no escape zone), so the exploration planner's greedy 1 ms A* is untouched.
++//  2. Line-of-sight shortcut: only KNOWN-FREE samples outside the inflation with raw clearance
++//     >= min_clear, every 0.05 m. Never through unknown space.
++//  3. Centring (center_max_shift > 0): the path is resampled at <= 0.3 m and each interior point
++//     climbs the raw-clearance field by up to center_max_shift, so the route does not hug the
++//     inflation edge (where the guard's clearance clamp cuts the setpoint lead). Then a shortcut
++//     that keeps the centring, and a full re-verification; the un-centred path is kept if it
++//     fails or the minimum clearance got worse. Skipped when the wall-clock budget is spent.
++//  4. Full re-verification at 0.05 m. An empty plan means "no safe route": the caller falls
++//     back to its own route.
++//
++// Threading: exploration_node runs a single-threaded ros::spin(), so this callback is serialised
++// with the map callbacks and never sees the map half-updated. No lock is needed; the price is
++// that the map is not updated while a request runs (bounded by ~plan_home/budget_s, 0.8 s wall,
++// plus at most one A* budget; the time is logged per call).
++
++#include <ros/ros.h>
++#include <nav_msgs/GetPlan.h>
++#include <Eigen/Eigen>
++#include <memory>
++#include <unordered_map>
++#include <utility>
++#include <vector>
++
++namespace fast_planner {
++class SDFMap;
++class Astar;
++class EDTEnvironment;
++
++class PlanHomeService {
++public:
++  PlanHomeService(ros::NodeHandle& nh, const std::shared_ptr<EDTEnvironment>& env);
++  ~PlanHomeService();
++
++private:
++  typedef std::vector<Eigen::Vector3d> Path;
++
++  bool callback(nav_msgs::GetPlan::Request& req, nav_msgs::GetPlan::Response& res);
++
++  // Raw clearance at pos: distance (voxel centres) to the nearest OCCUPIED voxel within r
++  // horizontally and z_probe_ vertically; exact when below r, else r. Ring-ordered, so it stops
++  // as soon as no closer voxel is possible; cached per voxel for one call.
++  double clearance(const Eigen::Vector3d& pos, double r);
++  // Known free and outside the inflation, in the box.
++  bool freeOk(const Eigen::Vector3d& pos);
++  // Shortcut rule: freeOk and raw clearance >= need (>= min_clear_).
++  bool strictOk(const Eigen::Vector3d& pos, double need);
++  // A* rule: freeOk. Near the true start (the vehicle may stand inside the band) a sample only
++  // has to be known free with nearly the clearance the vehicle already has.
++  bool astarOk(const Eigen::Vector3d& pos);
++  bool segmentOk(const Eigen::Vector3d& a, const Eigen::Vector3d& b, bool strict, double need);
++  // Every sample known FREE and in the box (no inflation test): line of sight, used so a goal
++  // is never snapped across a wall.
++  bool knownFreeSegment(const Eigen::Vector3d& a, const Eigen::Vector3d& b);
++  // Nearest strict point at the cruise height within radius, in line of sight of `from`.
++  bool nearestStrict(const Eigen::Vector3d& from, double radius, Eigen::Vector3d& out);
++  // Greedy line-of-sight shortcut over `pts`. need[k] (optional) raises the clearance demanded
++  // of a shortcut i->j to max(min_clear_, min(need[i..j])); lookahead_m (> 0) caps how far
++  // along the path a shortcut may reach. Once the budget is spent the remaining nodes are kept
++  // as they are. Returns the kept indices.
++  std::vector<size_t> shortcut(const Path& pts, const std::vector<double>* need,
++                               double lookahead_m);
++  // Every segment of the kept points; segments between consecutive input points use the A*
++  // rule, shortcut segments the strict rule with the clearance they were accepted at.
++  bool verify(const Path& pts, const std::vector<size_t>& keep, const std::vector<double>* need);
++  // Empty when the budget ran out.
++  Path centre(const Path& in);
++  // Mean and minimum raw clearance (to center_probe_r_) sampled every check_step along pts.
++  std::pair<double, double> clearStats(const Path& pts);
++  bool overBudget() const;
++  static Path resample(const Path& pts, double max_step);
++  static double length(const Path& pts);
++
++  std::shared_ptr<EDTEnvironment> env_;
++  std::shared_ptr<SDFMap> map_;
++  std::unique_ptr<Astar> astar_;
++  ros::ServiceServer srv_;
++
++  std::string frame_id_;
++  double z_cruise_, min_clear_, default_tol_, max_tol_, step_, relax_radius_;
++  double relax_min_clear_, relax_margin_, budget_s_, z_probe_;
++  double astar_res_ = 0.1;
++  double center_max_shift_, center_resample_, center_probe_r_, center_tol_, center_lookahead_;
++  // Per-call state.
++  ros::WallTime deadline_;
++  double z_ = 1.24;
++  Eigen::Vector3d start_;
++  double start_clear_ = 0.0;
++  std::unordered_map<int, std::pair<double, double> > clear_cache_;  // adr -> (radius, value)
++};
++
++}  // namespace fast_planner
++
++#endif
+--- a/catkin_ws/src/fuel/fuel_planner/exploration_manager/src/plan_home_service.cpp
++++ b/catkin_ws/src/fuel/fuel_planner/exploration_manager/src/plan_home_service.cpp
+@@ -0,0 +1,472 @@
++#include <exploration_manager/plan_home_service.h>
++
++#include <path_searching/astar2.h>
++#include <plan_env/edt_environment.h>
++#include <plan_env/sdf_map.h>
++
++#include <algorithm>
++#include <cmath>
++#include <limits>
++
++namespace fast_planner {
++
++namespace {
++// Set a private parameter only when the launch file did not, so Astar::init() (which reads
++// everything from "<ns>/astar/...") gets this instance's values and launch files can still
++// override any of them.
++template <typename T>
++void defaultParam(ros::NodeHandle& nh, const std::string& key, const T& value) {
++  if (!nh.hasParam(key)) nh.setParam(key, value);
++}
++}  // namespace
++
++PlanHomeService::PlanHomeService(ros::NodeHandle& nh, const std::shared_ptr<EDTEnvironment>& env)
++  : env_(env), map_(env->sdf_map_) {
++  ros::NodeHandle ph(nh, "plan_home");
++
++  // The map's frame (nidar_fuel_upstream*.launch sets map_ros/frame_id = camera_init).
++  nh.param("map_ros/frame_id", frame_id_, std::string("world"));
++
++  // Cruise height: ~plan_home/z_cruise, else the trajectory server's z_cruise, else 1.24 m.
++  double z_traj = 1.24;
++  ros::param::get("/traj_server/traj_server/z_cruise", z_traj);
++  ph.param("z_cruise", z_cruise_, z_traj);
++  // Clearance demanded of shortcut segments: ~plan_home/min_clear, else the mission config's
++  // /nidar/return/planner/min_clear_m, else 0.45 m.
++  double clear_cfg = 0.45;
++  ros::param::get("/nidar/return/planner/min_clear_m", clear_cfg);
++  ph.param("min_clear", min_clear_, clear_cfg);
++  ph.param("goal_tolerance", default_tol_, 0.6);
++  ph.param("max_goal_tolerance", max_tol_, 0.6);  // a request may not ask for more
++  ph.param("check_step", step_, 0.05);
++  // Leaving the vehicle's own spot inside the band: known free with at least
++  // max(relax_min_clear, clearance at the start - relax_margin).
++  ph.param("relax_min_clear", relax_min_clear_, 0.32);
++  ph.param("relax_margin", relax_margin_, 0.02);
++  // Wall-clock budget for one request; centring and the second shortcut are skipped past it.
++  ph.param("budget_s", budget_s_, 0.8);
++  // Clearance probes look this far up/down (the vehicle flies level at z).
++  ph.param("z_probe", z_probe_, 0.30);
++  // Centring (0 = off): how far a point may move up the clearance field, the spacing it is
++  // resampled at first, how far the clearance is probed, the clearance a re-shortcut may give
++  // back, and how far along the path a re-shortcut may reach.
++  ph.param("center_max_shift", center_max_shift_, 0.30);
++  ph.param("center_resample", center_resample_, 0.30);
++  ph.param("center_probe_r", center_probe_r_, 0.80);
++  ph.param("center_tol", center_tol_, 0.05);
++  ph.param("center_lookahead_m", center_lookahead_, 3.0);
++
++  // This instance's A*: optimal (lambda_heu 1) with a 0.5 s budget (ROS time). The exploration
++  // planner's A* (astar/... in algorithm.xml: lambda_heu 10000, 1 ms) is a different instance.
++  defaultParam(ph, "astar/resolution_astar", 0.1);
++  defaultParam(ph, "astar/lambda_heu", 1.0);
++  defaultParam(ph, "astar/max_search_time", 0.5);
++  // 300k nodes (~20 MB) covers the whole 36 x 16 m x 5-layer slab at 0.1 m (288k cells).
++  defaultParam(ph, "astar/allocate_num", 300000);
++  // How far a blocked start may be moved to the nearest admissible cell.
++  defaultParam(ph, "astar/escape_radius", 0.5);
++  ph.getParam("astar/resolution_astar", astar_res_);
++  astar_.reset(new Astar);
++  astar_->init(ph, env_);
++  astar_->manage_escape_ = false;  // never touch the motion planner's escape zone
++  astar_->planar_ = true;          // search the cruise plane only: the route that is flown
++  astar_->allow_escape_ = false;   // and never stand on escape-zone cells inside the band
++  double esc = 0.5;
++  ph.getParam("astar/escape_radius", esc);
++  relax_radius_ = esc + 2.0 * map_->getResolution();
++
++  Eigen::Vector3d bmin, bmax;
++  map_->getBox(bmin, bmax);
++  if (z_cruise_ <= bmin.z() || z_cruise_ >= bmax.z())
++    ROS_ERROR("[plan_home] z_cruise %.3f is outside the planning box z %.3f..%.3f: every request "
++              "will return an empty plan.",
++              z_cruise_, bmin.z(), bmax.z());
++
++  srv_ = nh.advertiseService("/planning/plan_home", &PlanHomeService::callback, this);
++  ROS_INFO("[plan_home] /planning/plan_home ready: frame %s, z %.2f, min_clear %.2f m, goal "
++           "tolerance %.2f m, A* res %.2f lambda %.1f %.2f s, budget %.2f s, centring %.2f m.",
++           frame_id_.c_str(), z_cruise_, min_clear_, default_tol_,
++           astar_res_, astar_->lambda_heu_, astar_->max_search_time_, budget_s_,
++           center_max_shift_);
++}
++
++PlanHomeService::~PlanHomeService() {
++}
++
++double PlanHomeService::clearance(const Eigen::Vector3d& pos, double r) {
++  Eigen::Vector3i c;
++  map_->posToIndex(pos, c);
++  if (!map_->isInMap(c)) return 0.0;
++  const int adr = map_->toAddress(c);
++  auto it = clear_cache_.find(adr);
++  if (it != clear_cache_.end()) {
++    const double rad = it->second.first, val = it->second.second;
++    // Exact (an obstacle was found inside the radius), or known to be at least r.
++    if (val < rad - 1e-9 || rad >= r - 1e-9) return std::min(val, r);
++  }
++  // Rings outward in x/y (each ring's voxels are at least ring * res away), z within z_probe_:
++  // stops as soon as no voxel closer than the best one found can remain.
++  const double res = map_->getResolution();
++  const int R = int(std::ceil(r / res - 1e-9));
++  const int K = std::min(R, int(std::ceil(z_probe_ / res - 1e-9)));
++  double best2 = r * r;
++  for (int ring = 0; ring <= R; ++ring) {
++    const double rmin = ring * res;
++    if (rmin * rmin >= best2) break;
++    for (int i = -ring; i <= ring; ++i)
++      for (int j = -ring; j <= ring; ++j) {
++        if (std::max(std::abs(i), std::abs(j)) != ring) continue;
++        for (int k = -K; k <= K; ++k) {
++          const double d2 = (i * i + j * j + k * k) * res * res;
++          if (d2 >= best2) continue;
++          const Eigen::Vector3i id(c(0) + i, c(1) + j, c(2) + k);
++          if (map_->isInMap(id) && map_->getOccupancy(id) == SDFMap::OCCUPIED) best2 = d2;
++        }
++      }
++  }
++  const double v = std::sqrt(best2);
++  clear_cache_[adr] = std::make_pair(r, v);
++  return v;
++}
++
++bool PlanHomeService::freeOk(const Eigen::Vector3d& pos) {
++  return map_->isInBox(pos) && map_->getOccupancy(pos) == SDFMap::FREE &&  // never UNKNOWN
++      map_->getInflateOccupancy(pos) == 0;
++}
++
++bool PlanHomeService::strictOk(const Eigen::Vector3d& pos, double need) {
++  return freeOk(pos) && clearance(pos, need) >= need - 1e-9;
++}
++
++bool PlanHomeService::astarOk(const Eigen::Vector3d& pos) {
++  if (!map_->isInBox(pos) || map_->getOccupancy(pos) != SDFMap::FREE) return false;
++  if (map_->getInflateOccupancy(pos) == 0) return true;
++  // Inside the band: only while leaving the spot the vehicle occupies, and never tighter than
++  // (nearly) where it already is.
++  if ((pos - start_).norm() > relax_radius_) return false;
++  const double need = std::max(relax_min_clear_, start_clear_ - relax_margin_);
++  return clearance(pos, need) >= need - 1e-9;
++}
++
++bool PlanHomeService::segmentOk(const Eigen::Vector3d& a, const Eigen::Vector3d& b, bool strict,
++                                double need) {
++  const double len = (b - a).norm();
++  const int n = std::max(1, int(std::ceil(len / step_)));
++  for (int k = 0; k <= n; ++k) {
++    const Eigen::Vector3d p = a + (b - a) * (double(k) / n);
++    if (!(strict ? strictOk(p, need) : astarOk(p))) return false;
++  }
++  return true;
++}
++
++bool PlanHomeService::knownFreeSegment(const Eigen::Vector3d& a, const Eigen::Vector3d& b) {
++  const int n = std::max(1, int(std::ceil((b - a).norm() / step_)));
++  for (int k = 0; k <= n; ++k) {
++    const Eigen::Vector3d p = a + (b - a) * (double(k) / n);
++    if (!map_->isInBox(p) || map_->getOccupancy(p) != SDFMap::FREE) return false;
++  }
++  return true;
++}
++
++bool PlanHomeService::nearestStrict(const Eigen::Vector3d& from, double radius,
++                                    Eigen::Vector3d& out) {
++  if (strictOk(from, min_clear_)) {
++    out = from;
++    return true;
++  }
++  const double res = map_->getResolution();
++  const int rings = std::max(1, int(std::ceil(radius / res)));
++  for (int r = 1; r <= rings; ++r) {
++    double best = std::numeric_limits<double>::max();
++    bool found = false;
++    for (int i = -r; i <= r; ++i)
++      for (int j = -r; j <= r; ++j) {
++        if (std::max(std::abs(i), std::abs(j)) != r) continue;
++        const Eigen::Vector3d c = from + res * Eigen::Vector3d(i, j, 0.0);
++        const double d = (c - from).norm();
++        if (d > radius || d >= best || !strictOk(c, min_clear_)) continue;
++        if (!knownFreeSegment(from, c)) continue;  // never across a (thin) wall
++        best = d;
++        out = c;
++        found = true;
++      }
++    if (found) return true;
++  }
++  return false;
++}
++
++namespace {
++double segmentNeed(const std::vector<double>* need, size_t i, size_t j, double floor_v) {
++  if (need == nullptr) return floor_v;
++  double m = std::numeric_limits<double>::max();
++  for (size_t k = i; k <= j; ++k) m = std::min(m, (*need)[k]);
++  return std::max(floor_v, m);
++}
++}  // namespace
++
++std::vector<size_t> PlanHomeService::shortcut(const Path& pts, const std::vector<double>* need,
++                                              double lookahead_m) {
++  std::vector<size_t> keep{ 0 };
++  size_t i = 0;
++  while (i + 1 < pts.size()) {
++    size_t jmax = pts.size() - 1;
++    if (lookahead_m > 0.0) {
++      double l = 0.0;
++      size_t j = i;
++      while (j + 1 < pts.size() && l + (pts[j + 1] - pts[j]).norm() <= lookahead_m) {
++        l += (pts[j + 1] - pts[j]).norm();
++        ++j;
++      }
++      jmax = std::max(j, i + 1);
++    }
++    size_t next = i + 1;
++    // Farthest visible node first: a blocked line fails at its first bad sample, so cheap.
++    // Past the budget the remaining nodes are kept as they are.
++    for (size_t j = jmax; j > i + 1 && !overBudget(); --j)
++      if (segmentOk(pts[i], pts[j], true, segmentNeed(need, i, j, min_clear_))) {
++        next = j;
++        break;
++      }
++    keep.push_back(next);
++    i = next;
++  }
++  return keep;
++}
++
++bool PlanHomeService::verify(const Path& pts, const std::vector<size_t>& keep,
++                             const std::vector<double>* need) {
++  for (size_t k = 0; k + 1 < keep.size(); ++k) {
++    const size_t a = keep[k], b = keep[k + 1];
++    const bool original = b == a + 1;
++    if (!segmentOk(pts[a], pts[b], !original, segmentNeed(need, a, b, min_clear_))) return false;
++  }
++  return true;
++}
++
++PlanHomeService::Path PlanHomeService::centre(const Path& in) {
++  Path pts = resample(in, center_resample_);
++  const double res = map_->getResolution();
++  const double s = std::sqrt(0.5);
++  const double dirs[8][2] = { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 },
++                              { s, s }, { s, -s }, { -s, s }, { -s, -s } };
++  const int max_iter = 2 * int(std::ceil(center_max_shift_ / res));
++  for (size_t k = 1; k + 1 < pts.size(); ++k) {
++    if (overBudget()) return Path();
++    const Eigen::Vector3d p0 = pts[k];
++    if ((p0 - start_).norm() <= relax_radius_) continue;  // leaving the vehicle's spot: as is
++    Eigen::Vector3d p = p0;
++    double c = clearance(p, center_probe_r_);
++    // Hill-climb the raw clearance in 0.05 m steps, never more than center_max_shift_ from
++    // where the point started, only through known-free, non-inflated cells.
++    for (int it = 0; it < max_iter; ++it) {
++      Eigen::Vector3d best = p;
++      double bc = c;
++      for (const auto& d : dirs) {
++        const Eigen::Vector3d q = p + res * Eigen::Vector3d(d[0], d[1], 0.0);
++        if ((q - p0).norm() > center_max_shift_ + 1e-9 || !freeOk(q)) continue;
++        const double cq = clearance(q, center_probe_r_);
++        if (cq > bc + 1e-6) {
++          best = q;
++          bc = cq;
++        }
++      }
++      if (bc <= c + 1e-6) break;
++      p = best;
++      c = bc;
++    }
++    pts[k] = p;
++  }
++  return pts;
++}
++
++std::pair<double, double> PlanHomeService::clearStats(const Path& pts) {
++  double sum = 0.0, mn = std::numeric_limits<double>::max();
++  int n = 0;
++  for (size_t k = 0; k + 1 < pts.size(); ++k) {
++    const int m = std::max(1, int(std::ceil((pts[k + 1] - pts[k]).norm() / step_)));
++    for (int i = (k == 0 ? 0 : 1); i <= m; ++i) {
++      const double c = clearance(pts[k] + (pts[k + 1] - pts[k]) * (double(i) / m),
++                                 center_probe_r_);
++      sum += c;
++      mn = std::min(mn, c);
++      ++n;
++    }
++  }
++  if (n == 0) return std::make_pair(0.0, 0.0);
++  return std::make_pair(sum / n, mn);
++}
++
++bool PlanHomeService::overBudget() const {
++  return ros::WallTime::now() > deadline_;
++}
++
++PlanHomeService::Path PlanHomeService::resample(const Path& pts, double max_step) {
++  Path out;
++  if (pts.empty()) return out;
++  out.push_back(pts[0]);
++  for (size_t k = 0; k + 1 < pts.size(); ++k) {
++    const int n = std::max(1, int(std::ceil((pts[k + 1] - pts[k]).norm() / max_step - 1e-9)));
++    for (int i = 1; i <= n; ++i) out.push_back(pts[k] + (pts[k + 1] - pts[k]) * (double(i) / n));
++  }
++  return out;
++}
++
++double PlanHomeService::length(const Path& pts) {
++  double l = 0.0;
++  for (size_t k = 0; k + 1 < pts.size(); ++k) l += (pts[k + 1] - pts[k]).norm();
++  return l;
++}
++
++bool PlanHomeService::callback(nav_msgs::GetPlan::Request& req,
++                               nav_msgs::GetPlan::Response& res) {
++  const ros::WallTime t0 = ros::WallTime::now();
++  deadline_ = t0 + ros::WallDuration(budget_s_);
++  res.plan.header.frame_id = frame_id_;
++  res.plan.header.stamp = ros::Time::now();
++  clear_cache_.clear();
++
++  const auto& sp = req.start.pose.position;
++  const auto& gp = req.goal.pose.position;
++  if (!std::isfinite(sp.x) || !std::isfinite(sp.y) || !std::isfinite(gp.x) ||
++      !std::isfinite(gp.y)) {
++    ROS_WARN("[plan_home] non-finite start or goal: empty plan.");
++    return true;
++  }
++  // The caller's flight height when it is inside the planning box, else z_cruise.
++  Eigen::Vector3d bmin, bmax;
++  map_->getBox(bmin, bmax);
++  z_ = (std::isfinite(sp.z) && sp.z > bmin.z() && sp.z < bmax.z()) ? double(sp.z) : z_cruise_;
++  start_ = Eigen::Vector3d(sp.x, sp.y, z_);
++  const Eigen::Vector3d goal_req(gp.x, gp.y, z_);
++  const double tol =
++      std::min(max_tol_, req.tolerance > 0.0 ? double(req.tolerance) : default_tol_);
++  const bool frozen = map_->isMapFrozen();
++
++  if (!map_->isInBox(start_)) {
++    ROS_WARN("[plan_home] start (%.2f, %.2f) is outside the planning box: empty plan.",
++             start_.x(), start_.y());
++    return true;
++  }
++  Eigen::Vector3d goal;
++  if (!nearestStrict(goal_req, tol, goal)) {
++    ROS_WARN("[plan_home] no known-free cell with %.2f m clearance within %.2f m of the goal "
++             "(%.2f, %.2f): empty plan.",
++             min_clear_, tol, goal_req.x(), goal_req.y());
++    return true;
++  }
++  start_clear_ = clearance(start_, center_probe_r_);
++
++  // A* keeps unsnapped node positions and indexes them by floor(): from a start lying on a cell
++  // boundary, accumulated rounding makes neighbours collide with closed cells and the search
++  // seals itself in (seen offline: start (2.0, -3.0) on the 0.1 m lattice). A start within 1%
++  // of a cell edge is moved inside by at most 1 mm; the true start is put back in front below.
++  Eigen::Vector3d origin, size;
++  map_->getRegion(origin, size);
++  const double ares = astar_res_;
++  Eigen::Vector3d s0 = start_;
++  for (int k = 0; k < 2; ++k) {
++    const double f = (start_[k] - origin[k]) / ares;
++    const double frac = f - std::floor(f);
++    if (frac < 0.01) s0[k] += (0.01 - frac) * ares;
++    if (frac > 0.99) s0[k] -= (frac - 0.99) * ares;
++  }
++
++  astar_->reset();
++  const int r = astar_->search(s0, goal);
++  const size_t expanded = astar_->getVisited().size();
++  if (r != Astar::REACH_END) {
++    ROS_WARN("[plan_home] A* found no path (%.2f, %.2f) -> (%.2f, %.2f), %zu cells expanded, "
++             "%.0f ms%s: empty plan.",
++             start_.x(), start_.y(), goal.x(), goal.y(), expanded,
++             (ros::WallTime::now() - t0).toSec() * 1e3, frozen ? ", map FROZEN" : "");
++    return true;
++  }
++
++  // The vehicle flies at the cruise height, so the path is checked and returned there.
++  Path raw{ start_ };
++  for (auto p : astar_->getPath()) {
++    p.z() = z_;
++    if (raw.empty() || (p - raw.back()).norm() > 1e-6) raw.push_back(p);
++  }
++  if (raw.size() < 2) raw.push_back(goal);
++  std::vector<size_t> raw_idx(raw.size());
++  for (size_t k = 0; k < raw.size(); ++k) raw_idx[k] = k;
++
++  // Shortcut, then verify every segment again (0.05 m; A* itself only samples every 0.1 m).
++  const std::vector<size_t> keep = shortcut(raw, nullptr, 0.0);
++  Path out;
++  for (size_t k : keep) out.push_back(raw[k]);
++  std::string used = "shortcut";
++  bool base_ok = verify(raw, keep, nullptr);
++  if (!base_ok && verify(raw, raw_idx, nullptr)) {
++    ROS_WARN("[plan_home] shortcut path failed re-verification: using the A* path.");
++    out = raw;
++    used = "A*";
++    base_ok = true;
++  }
++  const double short_len = length(out);
++
++  // Centring: away from the inflation edge, then a shortcut that keeps the clearance it gained.
++  // It may also rescue a base path that clipped the inflation between A*'s 0.1 m samples; it is
++  // only accepted after its own full verification.
++  const std::pair<double, double> before = clearStats(out);
++  std::pair<double, double> after = before;
++  bool centred = false;
++  const bool late = overBudget();
++  if (late) ROS_WARN("[plan_home] %.2f s budget spent before centring: not centred.", budget_s_);
++  const Path dense = (center_max_shift_ > 0.0 && out.size() >= 2 && !late) ? centre(out) : Path();
++  if (center_max_shift_ > 0.0 && !late && (dense.empty() || overBudget())) {
++    ROS_WARN("[plan_home] %.2f s budget spent during centring: not centred.", budget_s_);
++  } else if (!dense.empty()) {
++    std::vector<double> need(dense.size());
++    for (size_t k = 0; k < dense.size(); ++k)
++      need[k] = clearance(dense[k], center_probe_r_) - center_tol_;
++    const std::vector<size_t> keep_c = shortcut(dense, &need, center_lookahead_);
++    Path cpath;
++    for (size_t k : keep_c) cpath.push_back(dense[k]);
++    if (!verify(dense, keep_c, &need)) {
++      ROS_WARN("[plan_home] centred path failed re-verification%s.",
++               base_ok ? ": keeping the un-centred path" : "");
++    } else {
++      const std::pair<double, double> c = clearStats(cpath);
++      if (base_ok && c.second + 1e-6 < before.second) {
++        ROS_WARN("[plan_home] centring lowered the minimum clearance %.2f -> %.2f m: keeping the "
++                 "un-centred path.",
++                 before.second, c.second);
++      } else {
++        out = cpath;
++        after = c;
++        used += "+centred";
++        centred = true;
++      }
++    }
++  }
++  if (!base_ok && !centred) {
++    ROS_WARN("[plan_home] no path passed re-verification at z %.2f (inflated or unknown cells "
++             "between A* samples): empty plan.",
++             z_);
++    return true;
++  }
++
++  res.plan.poses.reserve(out.size());
++  for (const auto& p : out) {
++    geometry_msgs::PoseStamped ps;
++    ps.header = res.plan.header;
++    ps.pose.position.x = p.x();
++    ps.pose.position.y = p.y();
++    ps.pose.position.z = p.z();
++    ps.pose.orientation.w = 1.0;
++    res.plan.poses.push_back(ps);
++  }
++  ROS_INFO("[plan_home] (%.2f, %.2f) -> (%.2f, %.2f): %zu cells expanded, A* %.2f m, shortcut "
++           "%.2f m, final (%s) %.2f m, %zu waypoints, clearance mean/min %.2f/%.2f -> %.2f/%.2f m, "
++           "%.0f ms%s%s",
++           start_.x(), start_.y(), goal.x(), goal.y(), expanded, length(raw), short_len,
++           used.c_str(), length(out), out.size(), before.first, before.second, after.first,
++           after.second, (ros::WallTime::now() - t0).toSec() * 1e3,
++           astar_->lastStartBlocked() ? ", start inside the band" : "",
++           frozen ? ", map FROZEN" : "");
++  return true;
++}
++
++}  // namespace fast_planner
+--- a/catkin_ws/src/fuel/fuel_planner/path_searching/include/path_searching/astar2.h
++++ b/catkin_ws/src/fuel/fuel_planner/path_searching/include/path_searching/astar2.h
+@@ -60,6 +60,12 @@
+   // (FastExplorationManager sets this on planner_manager_->path_finder_); other instances, such
+   // as ViewNode's cost-matrix A*, only read a zone that is already active.
+   bool manage_escape_ = false;
++  // 2026-11-27: expand only in the start's horizontal plane (no dz neighbours). Off for the
++  // exploration planner; /planning/plan_home sets it so the route is the one flown at cruise z.
++  bool planar_ = false;
++  // 2026-11-27: false = never use an active escape zone (SDFMap::isEscapePassable), so the
++  // search only stands on cells outside the inflation. Default true: the old behaviour.
++  bool allow_escape_ = true;
+   // Did the last search() start inside the inflated band, and did it get out through the zone?
+   bool lastStartBlocked() const { return start_blocked_; }
+   bool lastUsedEscape() const { return used_escape_; }
+--- a/catkin_ws/src/fuel/fuel_planner/path_searching/src/astar2.cpp
++++ b/catkin_ws/src/fuel/fuel_planner/path_searching/src/astar2.cpp
+@@ -65,7 +65,7 @@
+   const auto& map = edt_env_->sdf_map_;
+   if (!map->isInBox(pt) || map->getOccupancy(pt) == SDFMap::UNKNOWN) return false;
+   if (map->getInflateOccupancy(pt) != 1) return true;
+-  return allow_escape && map->isEscapePassable(pt);
++  return allow_escape && allow_escape_ && map->isEscapePassable(pt);
+ }
+ 
+ bool Astar::isAdmissible(const Eigen::Vector3d& pt) {
+@@ -82,7 +82,7 @@
+   for (int r = 1; r <= max_ring; ++r) {
+     for (int i = -r; i <= r; ++i)
+       for (int j = -r; j <= r; ++j)
+-        for (int k = -r; k <= r; ++k) {
++        for (int k = (planar_ ? 0 : -r); k <= (planar_ ? 0 : r); ++k) {
+           // shell only -- interior rings were covered by earlier iterations
+           if (std::max({ std::abs(i), std::abs(j), std::abs(k) }) != r) continue;
+           Eigen::Vector3d cand = from + resolution_ * Eigen::Vector3d(i, j, k);
+@@ -211,6 +211,7 @@
+         for (double dz = -resolution_; dz <= resolution_ + 1e-3; dz += resolution_) {
+           step << dx, dy, dz;
+           if (step.norm() < 1e-3) continue;
++          if (planar_ && std::abs(dz) > 1e-6) continue;
+           nbr_pos = cur_pos + step;
+           // Check safety (same test as isAdmissible)
+           if (!isFree(nbr_pos, true)) continue;
+--- a/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/logic.py
++++ b/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/logic.py
+@@ -3,6 +3,7 @@
+ Each piece names the EDM function it reproduces. Behaviour must stay identical: shadow mode
+ compares the tree's decisions against the EDM's live, and Phase 3 hands the vehicle over.
+ """
++import heapq
+ import math
+ from collections import deque
+ 
+@@ -15,6 +16,9 @@
+         self.loop_radius = loop_radius
+         self.crumbs = []
+         self.tags = []              # per crumb: the applied FAST-LIO drift shift when it was laid
++        # 2026-11-27: every crumb ever laid, never loop-cut (the crumb graph in crumb_graph_route).
++        self.history = []
++        self.history_tags = []
+ 
+     def record(self, x, y, tag=(0.0, 0.0)):
+         p = (x, y)
+@@ -24,6 +28,8 @@
+                 return
+         self.crumbs.append(p)
+         self.tags.append(tag)
++        self.history.append(p)
++        self.history_tags.append(tag)
+         # Loop closure: if this crumb is near an older one, drop the detour between them.
+         for i in range(len(self.crumbs) - 3, -1, -1):
+             q = self.crumbs[i]
+@@ -47,6 +53,99 @@
+         return wps
+ 
+ 
++def path_length(pts):
++    return sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(pts, pts[1:]))
++
++
++def resample(pts, max_step):
++    """Every input vertex kept (the corners), with evenly spaced points added on any segment
++    longer than max_step so no gap exceeds it."""
++    if not pts:
++        return []
++    out = [tuple(pts[0])]
++    for a, b in zip(pts, pts[1:]):
++        d = math.hypot(b[0] - a[0], b[1] - a[1])
++        n = max(1, int(math.ceil(d / max_step - 1e-9)))
++        for k in range(1, n + 1):
++            f = float(k) / n
++            out.append((a[0] + f * (b[0] - a[0]), a[1] + f * (b[1] - a[1])))
++    return out
++
++
++def corner_indices(pts, min_turn_deg):
++    """Interior points where the path turns by more than min_turn_deg."""
++    out = []
++    for k in range(1, len(pts) - 1):
++        a = (pts[k][0] - pts[k - 1][0], pts[k][1] - pts[k - 1][1])
++        b = (pts[k + 1][0] - pts[k][0], pts[k + 1][1] - pts[k][1])
++        na, nb = math.hypot(*a), math.hypot(*b)
++        if na < 1e-9 or nb < 1e-9:
++            continue
++        cosang = max(-1.0, min(1.0, (a[0] * b[0] + a[1] * b[1]) / (na * nb)))
++        if math.degrees(math.acos(cosang)) > min_turn_deg:
++            out.append(k)
++    return out
++
++
++def crumb_graph_route(points, tags, goal, link, tag_tol=0.05):
++    """Shortest route over the crumb graph, from the newest crumb to the one nearest `goal`.
++
++    Crumbs are compared where they really are, p - tag (truth = LIO - applied drift shift when
++    the crumb was laid), and `goal` is given in that same unshifted frame. Edges join
++    consecutive crumbs (flown) and two crumbs closer than `link` whose tags agree within
++    tag_tol: with different tags their relative position carries the drift-shift difference,
++    and two crumbs 0.5 m apart in raw LIO can be either side of a thin wall. Returns (raw points,
++    their tags) for the tagged waypoint machinery, or None when there is no route."""
++    n = len(points)
++    if n < 2:
++        return None
++    q = [(p[0] - t[0], p[1] - t[1]) for p, t in zip(points, tags)]
++    cell = {}
++    for i, (x, y) in enumerate(q):
++        cell.setdefault((int(math.floor(x / link)), int(math.floor(y / link))), []).append(i)
++
++    def dist(i, j):
++        return math.hypot(q[i][0] - q[j][0], q[i][1] - q[j][1])
++
++    def neighbours(i):
++        if i > 0:
++            yield i - 1
++        if i + 1 < n:
++            yield i + 1
++        cx, cy = int(math.floor(q[i][0] / link)), int(math.floor(q[i][1] / link))
++        for gx in (cx - 1, cx, cx + 1):
++            for gy in (cy - 1, cy, cy + 1):
++                for j in cell.get((gx, gy), ()):
++                    if j != i and abs(j - i) > 1 and dist(i, j) < link and math.hypot(
++                            tags[i][0] - tags[j][0], tags[i][1] - tags[j][1]) < tag_tol:
++                        yield j
++
++    src = n - 1
++    dst = min(range(n), key=lambda i: math.hypot(q[i][0] - goal[0], q[i][1] - goal[1]))
++    best = {src: 0.0}
++    prev = {}
++    heap = [(0.0, src)]
++    while heap:
++        d, i = heapq.heappop(heap)
++        if i == dst:
++            break
++        if d > best.get(i, float('inf')):
++            continue
++        for j in neighbours(i):
++            nd = d + dist(i, j)
++            if nd < best.get(j, float('inf')):
++                best[j] = nd
++                prev[j] = i
++                heapq.heappush(heap, (nd, j))
++    if dst not in best:
++        return None
++    idx = [dst]
++    while idx[-1] != src:
++        idx.append(prev[idx[-1]])
++    idx.reverse()
++    return [points[i] for i in idx], [tags[i] for i in idx]
++
++
+ class PlateauMonitor(object):
+     """EDM coverage_cb: coverage-plateau completion test, updated per coverage message."""
+ 
+@@ -95,9 +194,10 @@
+ class ReturnPath(object):
+     """EDM run_return waypoint sequencing (acceptance and deadline only; no commands)."""
+ 
+-    def __init__(self, waypoints, accept, deadline):
++    def __init__(self, waypoints, accept, deadline, accepts=None):
+         self.wps = waypoints
+         self.accept = accept
++        self.accepts = accepts          # per-waypoint acceptance radius (None: `accept` for all)
+         self.deadline = deadline
+         self.i = 0
+ 
+@@ -107,7 +207,8 @@
+             return 'timeout'
+         while self.i < len(self.wps):
+             tx, ty = self.wps[self.i]
+-            if math.hypot(tx - x, ty - y) < self.accept:
++            acc = self.accept if self.accepts is None else self.accepts[self.i]
++            if math.hypot(tx - x, ty - y) < acc:
+                 self.i += 1
+             else:
+                 break
+--- a/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/behaviours.py
++++ b/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/behaviours.py
+@@ -74,6 +74,10 @@
+     def pos_cmd(self, cmd):
+         pass                        # shadow: dropped silently (20 Hz; not worth listing)
+ 
++    def plan_home(self, start, goal, service, wait_s, z=None, tolerance=0.0):
++        """/planning/plan_home request (active mode only): None = no planner here."""
++        return None
++
+     def fuel_subscribers(self):
+         return 1
+ 
+@@ -1096,7 +1100,156 @@
+         self.stuck_since = None
+         self.backoff = None             # (target x, y, start t) while backing off a wall
+         self.extended = False           # return_extend_s used
+-        ctx.note('RETURN: %d waypoints (%d crumbs)' % (len(wps), len(ctx.crumbs.crumbs)))
++        # 2026-11-27 route planner (return_planner.enabled; off = the trail exactly as before).
++        self.source = 'trail'           # 'map' | 'crumb-graph' | 'trail'
++        self.pending = None             # (request, sent t, initial?, goal) while it is answered
++        self.replans = 0
++        self.plan_backoffs = 0          # stuck back-offs since the current map route was planned
++        self.corners, self.dwell = set(), None   # map route: corner indices, (index, since)
++        rp = ctx.p.return_planner
++        if not rp.get('enabled', False):
++            ctx.note('RETURN: %d waypoints (%d crumbs)' % (len(wps), len(ctx.crumbs.crumbs)))
++            return
++        if self._shift_applied():
++            self._fallback('a drift shift is applied (the map is in the drifted LIO frame)')
++            return
++        why = self._request_plan(initial=True)
++        if why is not None:
++            self._fallback(why)
++
++    # ---- route planner (2026-11-27) ----------------------------------------------------------
++    # The FUEL map is laid in FAST-LIO's frame like the crumbs, but untagged: once a drift shift
++    # is applied its walls are no longer where the shifted waypoints say. So a map route is only
++    # planned and flown while no shift is applied; a shift appearing mid-route switches to the
++    # tag-compensated crumb graph (or the trail).
++
++    def _shift_applied(self):
++        sh = self.ctx.c.drift_shift()
++        return math.hypot(sh[0], sh[1]) > 1e-3
++
++    def _goal_inside(self):
++        """The door centre moved goal_inside_m into the arena: +x in camera_init (the tail's
++        inside point is door_cx + 0.5). Unshifted, like the door tail's base points."""
++        dcx, dcy = self.ctx.p.door_wp_camera
++        return (dcx + self.ctx.p.return_planner['goal_inside_m'], dcy)
++
++    def _tail(self):
++        dcx, dcy = self.ctx.p.door_wp_camera
++        return [(dcx + 0.5, dcy), (dcx, dcy), (dcx - 1.0, dcy), self.pad0]
++
++    def _request_plan(self, initial):
++        """Ask /planning/plan_home without blocking the tick (the reply is polled in update()).
++        Returns None when a request is out, else why none could be sent."""
++        ctx, c = self.ctx, self.ctx.c
++        rp = ctx.p.return_planner
++        if c.pose is None:
++            return 'no pose'
++        ask = getattr(ctx.out, 'plan_home', None)
++        goal = self._goal_inside()
++        req = ask((c.pose[0], c.pose[1]), goal, rp['service'], rp['service_wait_s'],
++                  ctx.p.cruise_z_camera_init, rp['goal_tol_m']) if ask is not None else None
++        if req is None:
++            return 'planner service unavailable'
++        self.pending = (req, c.now, initial, goal)
++        self.hold_xy = (c.pose[0], c.pose[1])
++        self.stuck_since = None
++        return None
++
++    def _hold_for_plan(self):
++        """Fixed-point hold where the request was sent (not position_cmd(0, 0): that creeps
++        towards the old integrated setpoint), with the return's trajectory id."""
++        ctx, c = self.ctx, self.ctx.c
++        if ctx.active:
++            ctx.cmd(ctx.motion.hold_at((self.hold_xy[0], self.hold_xy[1],
++                                        ctx.p.cruise_z_camera_init), c.yaw, traj=3))
++
++    def _poll_plan(self):
++        """True once the pending request is settled (route replaced, or fallen back / kept)."""
++        req, t0, initial, goal = self.pending
++        c, rp = self.ctx.c, self.ctx.p.return_planner
++        if getattr(req, 'done', False):
++            pts, why = getattr(req, 'result', None), getattr(req, 'error', None) or 'empty plan'
++        elif c.now - t0 > rp['call_timeout_s']:
++            pts, why = None, 'no answer in %.1f s (request still outstanding)' % rp['call_timeout_s']
++        else:
++            return False
++        self.pending = None
++        if pts:
++            miss = math.hypot(pts[-1][0] - goal[0], pts[-1][1] - goal[1])
++            if miss > rp['goal_tol_m'] + 1e-6:
++                pts, why = None, 'plan ends %.2f m from the goal' % miss
++            elif self._shift_applied():
++                pts, why = None, 'a drift shift was applied while planning'
++        if pts:
++            self._use_plan(pts, initial)
++        elif initial or self._shift_applied():
++            self._fallback(why)
++        else:
++            self.plan_backoffs = 0
++            self.ctx.note('RETURN replan %d/%d failed (%s): keeping the current route' % (
++                self.replans, rp['max_replans'], why))
++        return True
++
++    def _set_route(self, wps, tags, source, accepts=None):
++        deadline = self.path.deadline
++        self.base, self.tags, self.nudge, self._key = list(wps), list(tags), {}, None
++        self.path = logic.ReturnPath(list(wps), self.ctx.p.return_accept, deadline, accepts)
++        self.source = source
++        self.stuck_since = None
++        self.corners, self.dwell = set(), None
++
++    def _use_plan(self, pts, initial):
++        ctx, c, rp = self.ctx, self.ctx.c, self.ctx.p.return_planner
++        planned = logic.resample([tuple(q) for q in pts], rp['resample_m'])
++        tail = self._tail()
++        # Planned with no shift applied: zero tags, like the door tail. Corners (turns over
++        # 15 deg, and the last planned point) are accepted within interior_accept_m and stop
++        # the carrot (_carrot), so they are not cut; straight points and the tail as before.
++        n = len(planned)
++        corners = set(logic.corner_indices(planned, 15.0)) | {n - 1} | set(range(n, n + len(tail)))
++        accepts = [rp['interior_accept_m'] if k in corners and k < n else ctx.p.return_accept
++                   for k in range(n + len(tail))]
++        self._set_route(planned + tail, [(0.0, 0.0)] * (n + len(tail)), 'map', accepts)
++        self.corners = corners
++        self.plan_backoffs = 0
++        n_trail = len(ctx.crumbs.crumbs)
++        if initial:
++            ctx.note('RETURN: planned %d waypoints %.1f m (map A*), trail would be %d crumbs' % (
++                len(self.path.wps), logic.path_length(planned), n_trail))
++        else:
++            ctx.note('RETURN replan %d/%d: planned %d waypoints %.1f m (map A*) from (%.2f, %.2f)'
++                     % (self.replans, rp['max_replans'], len(self.path.wps),
++                        logic.path_length(planned), c.pose[0], c.pose[1]))
++
++    def _fallback(self, why):
++        """No map route: the shortest route over every crumb laid, else the trail as before."""
++        ctx, rp = self.ctx, self.ctx.p.return_planner
++        cr = ctx.crumbs
++        g = logic.crumb_graph_route(cr.history, cr.history_tags, self._goal_inside(),
++                                    rp['crumb_link_m'])
++        tail = self._tail()
++        if g is not None:
++            pts, tags = g
++            self._set_route(list(pts) + tail, list(tags) + [(0.0, 0.0)] * len(tail), 'crumb-graph')
++            ctx.note('RETURN: crumb-graph %d waypoints %.1f m (planner: %s), trail would be %d '
++                     'crumbs %.1f m' % (len(self.path.wps), logic.path_length(pts), why,
++                                        len(cr.crumbs), logic.path_length(cr.crumbs[::-1])))
++            return
++        wps = cr.home_waypoints(*ctx.p.door_wp_camera)
++        wps[-1] = self.pad0
++        self._set_route(wps, cr.home_tags(), 'trail')
++        ctx.note('RETURN: %d waypoints (%d crumbs) (trail: planner %s, crumb graph has no route)'
++                 % (len(self.path.wps), len(cr.crumbs), why))
++
++    def _replan_due(self):
++        if self.source != 'map' or self.pending is not None:
++            return None
++        rp = self.ctx.p.return_planner
++        if self.replans >= rp['max_replans']:
++            return None
++        if self.plan_backoffs >= rp['replan_backoffs']:
++            return '%d stuck back-offs' % self.plan_backoffs
++        return None
+ 
+     def update(self):
+         self.enter_phase()
+@@ -1104,6 +1257,21 @@
+         if c.pose is None:
+             return Status.RUNNING
+         ctx.reloc.check(returning=True)     # logs alarms; the estimate shifts the pad below
++        if self.pending is not None and not self._poll_plan():
++            self._hold_for_plan()           # waiting for /planning/plan_home (<= call_timeout_s)
++            return Status.RUNNING
++        if self.source == 'map' and self._shift_applied():
++            self._fallback('a drift shift was applied during the map route')
++        if self.backoff is None:
++            why = self._replan_due()
++            if why is not None:
++                self.replans += 1
++                ctx.note('RETURN replan %d/%d: %s' % (self.replans, p.return_planner['max_replans'],
++                                                       why))
++                if self._request_plan(initial=False) is None:
++                    self._hold_for_plan()
++                    return Status.RUNNING
++                self.plan_backoffs = 0
+         self._refresh()
+         if self.backoff is not None:
+             bx, by, bt = self.backoff
+@@ -1113,6 +1281,7 @@
+             else:
+                 ctx.cmd(ctx.motion.toward(c.pose, c.yaw, (bx, by), 0.5, 3)[0])
+                 return Status.RUNNING
++        self._corner_dwell()
+         r = self.path.update(c.now, c.pose[0], c.pose[1])
+         if r == 'timeout' and self._extend():
+             r = self.path.update(c.now, c.pose[0], c.pose[1])
+@@ -1125,10 +1294,43 @@
+             self._check_stuck(wp)
+             if self.backoff is not None:
+                 return Status.RUNNING
+-            cmd, d = ctx.motion.toward(c.pose, c.yaw, wp, 1.0, 3)
++            cmd, d = ctx.motion.toward(c.pose, c.yaw, self._carrot(wp), 1.0, 3)
+             ctx.cmd(cmd)
+         return Status.RUNNING
+ 
++    def _carrot(self, wp):
++        """Map route: aim at the farthest planned point within the 1.0 m lead, never past the
++        next corner (a straight run to it stays on the planned line, and the corner itself is
++        reached within interior_accept_m before turning). Elsewhere, the current waypoint."""
++        if self.source != 'map' or not self.corners:
++            return wp
++        c, i, wps = self.ctx.c, self.path.i, self.path.wps
++        best = i
++        for j in range(i, len(wps)):
++            if math.hypot(wps[j][0] - c.pose[0], wps[j][1] - c.pose[1]) > 1.0:
++                break
++            best = j
++            if j in self.corners:
++                break
++        return wps[best]
++
++    def _corner_dwell(self):
++        """A corner the vehicle cannot get within interior_accept_m of (held off by the guard)
++        is taken as reached after corner_dwell_s within return_accept, instead of hovering."""
++        c, p, i = self.ctx.c, self.ctx.p, self.path.i
++        if self.source != 'map' or i not in self.corners or i >= len(self.path.wps):
++            self.dwell = None
++            return
++        wp = self.path.wps[i]
++        if math.hypot(wp[0] - c.pose[0], wp[1] - c.pose[1]) >= p.return_accept:
++            self.dwell = None
++            return
++        if self.dwell is None or self.dwell[0] != i:
++            self.dwell = (i, c.now)
++        elif c.now - self.dwell[1] >= p.return_planner['corner_dwell_s']:
++            self.path.i += 1
++            self.dwell = None
++
+     def _extend(self):
+         """RETURN deadline hit while still far from the pad: once, give return_extend_s more along
+         the remaining waypoints instead of handing a straight line to the pad to AlignOverPad (run
+@@ -1187,6 +1389,8 @@
+         self.nudge[i] = (nx + m * push[0], ny + m * push[1])
+         self.path.wps[i] = (wp[0] + m * push[0], wp[1] + m * push[1])
+         ctx.stuck_backoffs += 1
++        if self.source == 'map':
++            self.plan_backoffs += 1
+         ctx.note('RETURN stuck %.0f s at (%.2f, %.2f), %.2f m short of waypoint %d/%d: backing '
+                  'off %.1f m away from %s (%d/%d)' % (
+                      c.now - self.stuck_since, c.pose[0], c.pose[1], d, i, len(self.path.wps),
+--- a/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/params.py
++++ b/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/params.py
+@@ -44,6 +44,24 @@
+     descend_settle_s: float = 1.0           # ...for this long, then AUTO.LAND
+     descend_timeout: float = 15.0           # EDM descend_timeout
+     door_wp_camera: tuple = (2.0, 0.0)      # door centre in camera_init (EDM _home_waypoints dcx, dcy)
++    # 2026-11-27: RETURN route from FUEL's map (/planning/plan_home), else the crumb graph, else
++    # the reversed trail. /nidar/return/planner/<key> in mission_config.yaml; absent = off, which
++    # is exactly the trail-only return. min_clear_m is read by the service itself.
++    return_planner: dict = field(default_factory=lambda: {
++        'enabled': False,
++        'service': '/planning/plan_home',
++        'min_clear_m': 0.45,
++        'resample_m': 0.3,            # planned path resampled to this spacing (corners kept)
++        'interior_accept_m': 0.15,    # acceptance radius of planned corners (else return_accept)
++        'corner_dwell_s': 2.0,        # a corner held off within return_accept counts after this
++        'goal_inside_m': 0.6,         # goal: the door centre moved this far into the arena
++        'goal_tol_m': 0.15,           # a plan must end this close to the goal (also sent)
++        'max_replans': 3,
++        'call_timeout_s': 2.0,        # the tree holds this long (sim time) for an answer
++        'service_wait_s': 1.0,        # wait_for_service inside the request thread
++        'crumb_link_m': 0.5,          # crumb graph: same-tag crumbs closer than this are joined
++        'replan_backoffs': 2,         # stuck back-offs on the planned route before a replan
++    })
+     # BT-only (nidar.mission_bt)
+     tick_hz: float = 10.0
+     status_hz: float = 2.0
+@@ -295,6 +313,12 @@
+     p.plateau_stop_timeout_s = float(get('/nidar/exploration_completion/stop_handshake_timeout_s',
+                                          p.plateau_stop_timeout_s))
+     p.max_return_duration = float(get('/nidar/return/max_duration', p.max_return_duration))
++    for k, v in list(p.return_planner.items()):
++        val = get('/nidar/return/planner/' + k, v)
++        if isinstance(v, bool):
++            val = val.strip().lower() in ('1', 'true', 'yes', 'on') if isinstance(val, str) \
++                else bool(val)
++        p.return_planner[k] = type(v)(val)
+     p.descend_accept = float(get('/nidar/descend/accept_radius', p.descend_accept))
+     p.descend_timeout = float(get('/nidar/descend/timeout', p.descend_timeout))
+ 
+--- a/catkin_ws/src/nidar_mission_bt/scripts/mission_bt_node.py
++++ b/catkin_ws/src/nidar_mission_bt/scripts/mission_bt_node.py
+@@ -47,6 +47,16 @@
+ ENTRY_PHASES = ('IDLE', 'TAKEOFF', 'ENTRY_SEARCH', 'ENTRY_CONFIRMATION')
+ 
+ 
++class _PlanRequest(object):
++    """One /planning/plan_home call in flight (ActiveOutputs.plan_home)."""
++
++    def __init__(self):
++        self.result = None
++        self.error = None
++        self.done = False
++        self.t0 = time.time()
++
++
+ class ActiveOutputs(NullOutputs):
+     """Phase 3: the commands, sent the way the EDM sent them, without blocking a tick."""
+ 
+@@ -108,6 +118,40 @@
+     def fuel_subscribers(self):
+         return self.pub_trigger.get_num_connections()
+ 
++    def plan_home(self, start, goal, service, wait_s, z=None, tolerance=0.0):
++        """/planning/plan_home (FUEL's map A*) from a background thread: the tick only polls the
++        returned request's .done / .result (list of (x, y) in camera_init, None = no route) /
++        .error, so a slow or missing service never stalls the tick or the heartbeat."""
++        prev = getattr(self, '_plan_req', None)
++        if prev is not None and not prev.done:
++            rospy.logwarn("[BT] /planning/plan_home: the previous request is still outstanding "
++                          "(%.1f s); sending a new one", time.time() - prev.t0)
++        req = self._plan_req = _PlanRequest()
++
++        def run():
++            try:
++                from nav_msgs.srv import GetPlan
++                rospy.wait_for_service(service, timeout=wait_s)
++                a, b = PoseStamped(), PoseStamped()
++                a.header.frame_id = b.header.frame_id = 'camera_init'
++                a.header.stamp = b.header.stamp = rospy.Time.now()
++                a.pose.position.x, a.pose.position.y = start
++                b.pose.position.x, b.pose.position.y = goal
++                if z is not None:               # the flight height: the service plans there
++                    a.pose.position.z = b.pose.position.z = z
++                a.pose.orientation.w = b.pose.orientation.w = 1.0
++                r = rospy.ServiceProxy(service, GetPlan)(start=a, goal=b, tolerance=tolerance)
++                pts = [(p.pose.position.x, p.pose.position.y) for p in r.plan.poses]
++                req.result = pts or None
++                if not pts:
++                    req.error = 'empty plan'
++            except Exception as e:              # missing service, call failure, shutdown
++                req.error = '%s: %s' % (type(e).__name__, e)
++            req.done = True
++
++        threading.Thread(target=run, name='plan_home', daemon=True).start()
++        return req
++
+     def fuel_trigger(self):
+         """EDM trigger_fuel_exploration: a one-pose Path, sent 15 times 50 ms apart (the EDM did
+         this with rospy.sleep inside its loop, freezing it for 0.75 s; here a timer sends it)."""
+--- a/catkin_ws/src/nidar_mission_bt/test/test_planhome.py
++++ b/catkin_ws/src/nidar_mission_bt/test/test_planhome.py
+@@ -0,0 +1,388 @@
++#!/usr/bin/env python3
++"""2026-11-27: RETURN route from /planning/plan_home (FUEL's map A*), the crumb-graph fallback,
++the trail fallback, replanning, and return_planner.enabled = false = the old trail exactly."""
++import math
++import os
++import sys
++import unittest
++
++sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'src'))
++sys.path.insert(0, os.path.dirname(__file__))
++
++from py_trees.common import Status                                          # noqa: E402
++
++from nidar_mission_bt import logic                                          # noqa: E402
++from nidar_mission_bt.behaviours import FollowBreadcrumbs                   # noqa: E402
++from test_padreturn import return_sim, fly_return                           # noqa: E402
++
++DOOR = (2.0, 0.0)
++
++
++class Req(object):
++    def __init__(self, result=None, done=True, error=None):
++        self.result, self.done, self.error = result, done, error
++
++
++class FakePlanner(object):
++    """Stands in for ActiveOutputs.plan_home; records every request."""
++
++    def __init__(self, *replies):
++        self.replies = list(replies)
++        self.calls = []
++
++    def __call__(self, start, goal, service, wait_s, z=None, tolerance=0.0):
++        self.calls.append((start, goal, service, wait_s, z, tolerance))
++        r = self.replies.pop(0) if len(self.replies) > 1 else self.replies[0]
++        return r() if callable(r) else r
++
++
++def lay(cr, pts):
++    for x, y in pts:
++        cr.record(x, y)
++
++
++def line(a, b, step=0.5):
++    n = max(1, int(round(math.hypot(b[0] - a[0], b[1] - a[1]) / step)))
++    return [(a[0] + (b[0] - a[0]) * k / n, a[1] + (b[1] - a[1]) * k / n) for k in range(n + 1)]
++
++
++def dead_end_trail():
++    """Out along y=0, up a 4 m dead-end branch and back down 0.45 m beside it (not loop-cut at
++    0.3 m, but joined in the crumb graph at 0.6 m), then on to x=12."""
++    return (line((2.5, 0.0), (8.0, 0.0)) + line((8.0, 0.5), (8.0, 4.0))
++            + line((8.45, 4.0), (8.45, 0.45)) + line((9.0, 0.45), (12.0, 0.45)))
++
++
++def planner_sim(trail=None, enabled=True):
++    s = return_sim([], door=DOOR)
++    s.ctx.crumbs = logic.Breadcrumbs(s.p.crumb_spacing, s.p.crumb_loop_radius)
++    lay(s.ctx.crumbs, trail if trail is not None else dead_end_trail())
++    s.p.return_planner['enabled'] = enabled
++    return s
++
++
++def start_leaf(s, pos):
++    leaf = FollowBreadcrumbs('r', s.ctx)
++    s.c.now = s.t
++    s.c.on_pose(s.t, pos[0], pos[1], 1.2, 0.0)
++    leaf.initialise()
++    return leaf
++
++
++def tick(s, leaf, pos, n=1):
++    r = None
++    for _ in range(n):
++        s.t += s.ctx.dt
++        s.c.now = s.t
++        s.c.on_odom(s.t)
++        s.c.on_pose(s.t, pos[0], pos[1], 1.2, 0.0)
++        r = leaf.update()
++    return r
++
++
++def notes(s, text):
++    return [n[1] for n in s.ctx.notes if text in n[1]]
++
++
++class TestLogic(unittest.TestCase):
++    def test_resample_keeps_corners_and_spacing(self):
++        pts = [(0.0, 0.0), (2.0, 0.0), (2.0, 0.3), (2.0, 3.0)]
++        out = logic.resample(pts, 0.6)
++        for p in pts:
++            self.assertTrue(any(math.hypot(p[0] - q[0], p[1] - q[1]) < 1e-9 for q in out), p)
++        gaps = [math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(out, out[1:])]
++        self.assertLessEqual(max(gaps), 0.6 + 1e-9)
++        self.assertGreater(min(gaps), 0.0)
++        self.assertAlmostEqual(logic.path_length(out), logic.path_length(pts), places=9)
++        self.assertEqual(logic.resample([], 0.6), [])
++        self.assertEqual(logic.resample([(1.0, 2.0)], 0.6), [(1.0, 2.0)])
++
++    def test_history_is_append_only_while_the_trail_is_loop_cut(self):
++        cr = logic.Breadcrumbs(0.5, 0.3)
++        loop = line((0, 0), (3, 0)) + line((3, 0.5), (3, 2)) + line((2.5, 2), (0, 2)) + \
++            line((0, 1.5), (0, 0.0))
++        lay(cr, loop)
++        self.assertLess(len(cr.crumbs), len(cr.history))      # the loop was cut
++        self.assertEqual(len(cr.history), len(cr.history_tags))
++        self.assertEqual(cr.history[0], (0.0, 0.0))
++
++    def test_crumb_graph_skips_the_dead_end(self):
++        cr = logic.Breadcrumbs(0.5, 0.3)
++        lay(cr, dead_end_trail())
++        trail = list(reversed(cr.crumbs))
++        pts, tags = logic.crumb_graph_route(cr.history, cr.history_tags, (2.6, 0.0), 0.6)
++        self.assertEqual(pts[0], cr.history[-1])
++        self.assertEqual(pts[-1], (2.5, 0.0))
++        self.assertEqual(len(tags), len(pts))
++        self.assertLess(logic.path_length(pts), logic.path_length(trail) - 5.0)
++        # every hop is a flown edge or a link shorter than 0.6 m
++        for a, b in zip(pts, pts[1:]):
++            self.assertLessEqual(math.hypot(b[0] - a[0], b[1] - a[1]), 0.6 + 1e-9)
++        self.assertIsNone(logic.crumb_graph_route([(1.0, 1.0)], [(0, 0)], (0, 0), 0.6))
++
++    def test_crumb_graph_never_links_across_a_drift_shift(self):
++        """Reviewer case (cg.py): a 50 mm wall along y=0. Pass 1 east at true y=+0.5 (tag 0),
++        round the wall end, pass 2 west at true y=-0.5 after a (0, +0.5) shift was applied, so
++        LIO reads y=0.0 there (tag (0, 0.5)). In raw LIO the passes are 0.5 m apart and the old
++        graph linked them straight through the wall."""
++        pts, tags = [], []
++        for k in range(19):
++            pts.append((3 + 0.5 * k, 0.5))
++            tags.append((0.0, 0.0))
++        for k in range(1, 4):
++            pts.append((12.5, 0.5 - 0.5 * k))
++            tags.append((0.0, 0.0))
++        for k in range(18):
++            pts.append((12 - 0.5 * k, 0.0))
++            tags.append((0.0, 0.5))
++        P, T = logic.crumb_graph_route(pts, tags, (2.6, 0.5), 0.5)
++        true = [(p[0] - t[0], p[1] - t[1]) for p, t in zip(P, T)]
++        for a, b in zip(true, true[1:]):
++            if a[0] < 12.25 and b[0] < 12.25:              # the wall spans x 3..12
++                self.assertEqual(a[1] > 0, b[1] > 0, 'crosses the wall: %s -> %s' % (a, b))
++        self.assertAlmostEqual(true[-1][0], 3.0)           # went round the wall end
++        self.assertGreater(len(P), 30)
++        # same-tag crumbs still link
++        same = logic.crumb_graph_route(pts, [(0.0, 0.0)] * len(pts), (2.6, 0.5), 0.6)
++        self.assertLess(len(same[0]), 10)
++
++
++class TestPlannedReturn(unittest.TestCase):
++    def test_disabled_is_the_old_trail_exactly(self):
++        s = planner_sim(enabled=False)
++        fake = s.out.plan_home = FakePlanner(Req([(12.0, 0.45), (2.6, 0.0)]))
++        leaf = start_leaf(s, (12.0, 0.45))
++        old = s.ctx.crumbs.home_waypoints(*DOOR)
++        old[-1] = s.ctx.pad_xy
++        self.assertEqual(leaf.path.wps, old)
++        self.assertEqual(leaf.tags, s.ctx.crumbs.home_tags())
++        self.assertEqual(fake.calls, [])
++        self.assertEqual(notes(s, 'RETURN')[-1],
++                         'RETURN: %d waypoints (%d crumbs)' % (len(old), len(s.ctx.crumbs.crumbs)))
++
++    def test_planned_path_is_used(self):
++        s = planner_sim()
++        plan = [(12.0, 0.45), (9.0, 0.45), (2.6, 0.0)]
++        fake = s.out.plan_home = FakePlanner(Req(plan))
++        leaf = start_leaf(s, (12.0, 0.45))
++        self.assertEqual(len(fake.calls), 1)
++        start, goal, service, _, z, tol = fake.calls[0]
++        self.assertEqual(start, (12.0, 0.45))
++        self.assertAlmostEqual(goal[0], DOOR[0] + 0.6)     # inside the door (+x)
++        self.assertAlmostEqual(goal[1], DOOR[1])
++        self.assertEqual(service, '/planning/plan_home')
++        self.assertEqual(z, s.p.cruise_z_camera_init)
++        self.assertEqual(tol, 0.15)
++        tick(s, leaf, (12.0, 0.45))
++        self.assertEqual(leaf.source, 'map')
++        tail = [(2.5, 0.0), (2.0, 0.0), (1.0, 0.0), s.ctx.pad_xy]
++        self.assertEqual(leaf.base[-4:], tail)
++        self.assertEqual(leaf.base[:-4], logic.resample(plan, 0.3))
++        self.assertTrue(all(t == (0.0, 0.0) for t in leaf.tags))
++        n = len(leaf.base) - 4
++        # (9, 0.45) turns by ~4 deg: not a corner; the last planned point is one
++        self.assertEqual(leaf.path.accepts, [s.p.return_accept] * (n - 1) + [0.15]
++                         + [s.p.return_accept] * 4)
++        self.assertEqual(leaf.corners, {n - 1, n, n + 1, n + 2, n + 3})
++        self.assertTrue(notes(s, 'RETURN: planned %d waypoints' % len(leaf.base)))
++        self.assertIn('trail would be %d crumbs' % len(s.ctx.crumbs.crumbs),
++                      notes(s, 'RETURN: planned')[0])
++
++    def test_planned_route_flies_home_faster_than_the_trail(self):
++        times = {}
++        for enabled in (False, True):
++            s = planner_sim(enabled=enabled)
++            s.out.plan_home = FakePlanner(Req([(12.0, 0.45), (2.6, 0.0)]))
++            s.p.max_return_duration = 200.0
++            r, t, leaf, pos = fly_return(s, (12.0, 0.45), 200.0)
++            self.assertEqual(r, Status.SUCCESS)
++            self.assertLess(math.hypot(pos[0] - s.ctx.pad_xy[0], pos[1] - s.ctx.pad_xy[1]), 0.4)
++            times[enabled] = t
++        self.assertLess(times[True], 0.7 * times[False])
++
++    def test_applied_shift_skips_the_map_route(self):
++        """The map is laid in the drifted LIO frame and is untagged: with a shift applied the
++        tree does not ask for a map route; the tag-compensated crumb graph flies instead."""
++        s = planner_sim()
++        s.c.drift_shift = lambda: (0.2, -0.1)
++        fake = s.out.plan_home = FakePlanner(Req([(12.0, 0.45), (2.6, 0.0)]))
++        leaf = start_leaf(s, (12.0, 0.45))
++        self.assertEqual(fake.calls, [])
++        self.assertEqual(leaf.source, 'crumb-graph')
++        self.assertIn('drift shift is applied', notes(s, 'RETURN: crumb-graph')[0])
++
++    def test_shift_during_a_map_route_switches_to_the_crumb_graph(self):
++        s = planner_sim()
++        shift = [(0.0, 0.0)]
++        s.c.drift_shift = lambda: shift[0]
++        fake = s.out.plan_home = FakePlanner(Req([(12.0, 0.45), (2.6, 0.0)]))
++        leaf = start_leaf(s, (12.0, 0.45))
++        tick(s, leaf, (12.0, 0.45))
++        self.assertEqual(leaf.source, 'map')
++        deadline = leaf.path.deadline
++        shift[0] = (0.0, 0.3)
++        tick(s, leaf, (11.0, 0.45))
++        self.assertEqual(leaf.source, 'crumb-graph')
++        self.assertEqual(len(fake.calls), 1)               # switched, not replanned
++        self.assertEqual(leaf.path.deadline, deadline)
++        self.assertTrue(notes(s, 'applied during the map route'))
++
++    def test_plan_ending_away_from_the_goal_is_not_used(self):
++        s = planner_sim()
++        s.out.plan_home = FakePlanner(Req([(12.0, 0.45), (3.0, 0.3)]))
++        leaf = start_leaf(s, (12.0, 0.45))
++        tick(s, leaf, (12.0, 0.45))
++        self.assertEqual(leaf.source, 'crumb-graph')
++        self.assertIn('plan ends 0.50 m from the goal', notes(s, 'RETURN: crumb-graph')[0])
++
++    def test_planned_corners_are_not_cut(self):
++        """Follower vs an L corner (reviewer cut.py): 0.3 m resample + 0.15 m interior accept
++        keeps the vehicle within 0.12 m of the planned polyline; 0.6 m / 0.35 m did not."""
++        def dseg(p, a, b):
++            dx, dy = b[0] - a[0], b[1] - a[1]
++            t = max(0.0, min(1.0, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / (dx * dx + dy * dy)))
++            return math.hypot(p[0] - a[0] - t * dx, p[1] - a[1] - t * dy)
++
++        def worst(resample_m, accept):
++            s = planner_sim()
++            s.p.return_planner['resample_m'] = resample_m
++            s.p.return_planner['interior_accept_m'] = accept
++            plan = [(7.0, 4.0), (7.0, 0.0), (2.6, 0.0)]
++            s.out.plan_home = FakePlanner(Req(plan))
++            pos = [7.0, 4.0]
++            leaf = start_leaf(s, pos)
++            w = 0.0
++            for _ in range(int(60.0 / s.ctx.dt)):
++                n = len(s.out.cmds)
++                if tick(s, leaf, pos) == Status.SUCCESS or leaf.path.i >= len(leaf.path.wps) - 4:
++                    break
++                if len(s.out.cmds) > n:
++                    c = s.out.cmds[-1][1]
++                    vx, vy = 1.2 * (c['x'] - pos[0]), 1.2 * (c['y'] - pos[1])
++                    v = math.hypot(vx, vy)
++                    if v > 0.6:
++                        vx, vy = vx * 0.6 / v, vy * 0.6 / v
++                    pos[0] += vx * s.ctx.dt
++                    pos[1] += vy * s.ctx.dt
++                w = max(w, min(dseg(pos, plan[0], plan[1]), dseg(pos, plan[1], plan[2])))
++            self.assertEqual(leaf.source, 'map')
++            return w
++        new, old = worst(0.3, 0.15), worst(0.6, 0.35)
++        self.assertLess(new, 0.12)
++        self.assertLess(new, old)
++
++
++class TestFallbacks(unittest.TestCase):
++    def test_no_service_falls_back_to_the_crumb_graph(self):
++        s = planner_sim()                       # Recorder: NullOutputs.plan_home -> None
++        leaf = start_leaf(s, (12.0, 0.45))
++        self.assertEqual(leaf.source, 'crumb-graph')
++        self.assertIsNone(leaf.pending)
++        trail = list(reversed(s.ctx.crumbs.crumbs))
++        self.assertLess(logic.path_length(leaf.base[:-4]), logic.path_length(trail) - 5.0)
++        self.assertEqual(leaf.base[-4:], [(2.5, 0.0), (2.0, 0.0), (1.0, 0.0), s.ctx.pad_xy])
++        self.assertIn('planner service unavailable', notes(s, 'RETURN: crumb-graph')[0])
++
++    def test_empty_plan_falls_back_to_the_crumb_graph(self):
++        s = planner_sim()
++        s.out.plan_home = FakePlanner(Req(None, error='empty plan'))
++        leaf = start_leaf(s, (12.0, 0.45))
++        tick(s, leaf, (12.0, 0.45))
++        self.assertEqual(leaf.source, 'crumb-graph')
++        self.assertIn('empty plan', notes(s, 'RETURN: crumb-graph')[0])
++
++    def test_no_answer_holds_then_falls_back_after_the_timeout(self):
++        s = planner_sim()
++        s.out.plan_home = FakePlanner(Req(None, done=False))
++        leaf = start_leaf(s, (12.0, 0.45))
++        n0 = len(s.out.cmds)
++        tick(s, leaf, (12.0, 0.45), int(1.5 / s.ctx.dt))
++        self.assertEqual(leaf.source, 'trail')
++        self.assertIsNotNone(leaf.pending)
++        self.assertGreater(len(s.out.cmds), n0)            # holding, not silent
++        c = s.out.cmds[-1][1]
++        self.assertAlmostEqual(c['x'], 12.0, delta=0.05)
++        tick(s, leaf, (12.0, 0.45), int(1.0 / s.ctx.dt))
++        self.assertIsNone(leaf.pending)
++        self.assertEqual(leaf.source, 'crumb-graph')
++        self.assertIn('no answer in 2.0 s', notes(s, 'RETURN: crumb-graph')[0])
++
++    def test_no_crumb_route_falls_back_to_the_trail(self):
++        s = return_sim([(2.5 + 0.5 * k, 0.0) for k in range(10)], door=DOOR)
++        s.p.return_planner['enabled'] = True    # history is empty: no crumb graph
++        leaf = start_leaf(s, (7.0, 0.0))
++        old = s.ctx.crumbs.home_waypoints(*DOOR)
++        old[-1] = s.ctx.pad_xy
++        self.assertEqual(leaf.source, 'trail')
++        self.assertEqual(leaf.path.wps, old)
++        self.assertEqual(leaf.tags, s.ctx.crumbs.home_tags())
++        self.assertTrue(notes(s, 'crumb graph has no route'))
++
++
++class TestReplan(unittest.TestCase):
++    def planned(self):
++        s = planner_sim()
++        fake = s.out.plan_home = FakePlanner(Req([(12.0, 0.45), (9.0, 0.45), (2.6, 0.0)]))
++        leaf = start_leaf(s, (12.0, 0.45))
++        tick(s, leaf, (12.0, 0.45))
++        self.assertEqual(leaf.source, 'map')
++        return s, fake, leaf
++
++    def test_two_stuck_backoffs_replan_from_the_current_pose(self):
++        s, fake, leaf = self.planned()
++        leaf.plan_backoffs = 1
++        tick(s, leaf, (11.0, 0.45))
++        self.assertEqual(len(fake.calls), 1)               # one back-off: no replan yet
++        leaf.plan_backoffs = 2
++        fake.replies = [Req([(11.0, 0.45), (2.6, 0.0)])]
++        tick(s, leaf, (11.0, 0.45))                         # request out, holding
++        self.assertIsNotNone(leaf.pending)
++        tick(s, leaf, (11.0, 0.45))                         # reply taken
++        self.assertEqual(len(fake.calls), 2)
++        self.assertEqual(fake.calls[1][0], (11.0, 0.45))
++        self.assertEqual(leaf.replans, 1)
++        self.assertEqual(leaf.base[:-4], logic.resample([(11.0, 0.45), (2.6, 0.0)], 0.3))
++        self.assertGreaterEqual(leaf.path.i, 1)            # first point reached at once
++        self.assertTrue(notes(s, 'RETURN replan 1/3: 2 stuck back-offs'))
++        self.assertTrue(notes(s, 'RETURN replan 1/3: planned'))
++
++    def test_replans_are_capped(self):
++        s, fake, leaf = self.planned()
++        deadline = leaf.path.deadline
++        fake.replies = [Req([(11.0, 0.45), (2.6, 0.0)])]
++        for k in range(5):
++            leaf.plan_backoffs = 2
++            tick(s, leaf, (11.0, 0.45), 2)
++        self.assertEqual(leaf.replans, 3)
++        self.assertEqual(len(fake.calls), 4)
++        self.assertEqual(leaf.path.deadline, deadline)     # the deadline is not reset
++
++    def test_stuck_timer_reset_on_a_new_route(self):
++        s, fake, leaf = self.planned()
++        leaf.stuck_since = s.c.now - 1.0
++        leaf.plan_backoffs = 2
++        fake.replies = [Req([(11.0, 0.45), (2.6, 0.0)])]
++        tick(s, leaf, (11.0, 0.45))
++        self.assertIsNone(leaf.stuck_since)
++
++    def test_failed_replan_keeps_the_route(self):
++        s, fake, leaf = self.planned()
++        base = list(leaf.base)
++        fake.replies = [Req(None, error='empty plan')]
++        leaf.plan_backoffs = 2
++        tick(s, leaf, (11.0, 0.45), 2)
++        self.assertEqual(leaf.base, base)
++        self.assertEqual(leaf.source, 'map')
++        self.assertTrue(notes(s, 'RETURN replan 1/3 failed (empty plan)'))
++
++    def test_backoffs_on_the_planned_route_are_counted(self):
++        s, fake, leaf = self.planned()
++        s.p.stuck_s = 0.5
++        s.c.ground_speed = lambda: 0.0
++        s.c.wall_push = lambda x, y, r: None
++        tick(s, leaf, (11.0, 0.45), int(1.0 / s.ctx.dt))
++        self.assertGreaterEqual(leaf.plan_backoffs, 1)
++
++
++if __name__ == '__main__':
++    unittest.main()
+--- a/catkin_ws/src/nidar_config/config/mission_config.yaml
++++ b/catkin_ws/src/nidar_config/config/mission_config.yaml
+@@ -613,6 +613,29 @@
+     # 240 s covers the ~21 m arena diagonal at max_vel 0.6 with a wide margin for the
+     # waypoint-by-waypoint stepping.
+     max_duration: 240.0
++    # 2026-11-27: route home planned on FUEL's live map instead of retracing the whole trail
++    # (maze run: 123 crumbs, 51.9 m in 300 s, timed out; the known-free route was ~22 m).
++    # The mission tree asks exploration_node's /planning/plan_home (A* on known-free cells,
++    # line-of-sight shortcuts only with min_clear_m raw clearance, centred away from the
++    # walls) for a route from the vehicle to goal_inside_m inside the door, then flies the
++    # usual door tail. No route -> the shortest route over every crumb laid (all flown) ->
++    # the reversed trail as before. enabled: false = exactly the old trail-only return.
++    planner:
++      enabled: true
++      service: /planning/plan_home
++      min_clear_m: 0.45       # also read by the service (shortcut segments)
++      resample_m: 0.3         # planned path resampled to this spacing (corners kept)
++      interior_accept_m: 0.15 # planned points accepted this close (no corner cutting);
++                              # the door tail keeps descend/return accept 0.35
++      goal_inside_m: 0.6      # planning goal: door centre moved this far into the arena
++      goal_tol_m: 0.15        # a plan ending farther than this from that goal is not used
++      max_replans: 3          # replan after replan_backoffs stuck back-offs on the route
++      replan_backoffs: 2
++      call_timeout_s: 2.0     # the tree holds position at most this long for an answer
++      service_wait_s: 1.0     # wait_for_service inside the request thread
++      crumb_link_m: 0.5       # crumb graph: same-drift-tag crumbs closer than this are joined
++      # A map route is only used while no FAST-LIO drift shift is applied (the map is in the
++      # drifted frame); a shift appearing mid-route switches to the crumb graph / trail.
+ 
+   # ---------------------------------------------------------------------------
+   # DESCEND (final approach to launch pad before AUTO.LAND)

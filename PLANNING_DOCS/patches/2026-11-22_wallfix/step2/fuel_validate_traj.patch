@@ -1,0 +1,239 @@
+--- a/catkin_ws/src/fuel/fuel_planner/plan_manage/include/plan_manage/plan_container.hpp
++++ b/catkin_ws/src/fuel/fuel_planner/plan_manage/include/plan_manage/plan_container.hpp
+@@ -125,6 +125,14 @@
+ 
+   double clearance_;
+   int dynamic_;
++
++  /* post-optimisation validation (validateLocalTraj) */
++  bool validate_traj_ = true;             // reject trajectories that enter the inflated band
++  double validate_dt_ = 0.02;             // sampling step [s]
++  double validate_band_tol_ = 0.03;       // allowed clearance loss while leaving the band [m]
++  bool validate_reject_unknown_ = false;  // also reject samples in UNKNOWN cells
++  bool validate_enforce_feasibility_ = false;  // reject if |v| or |a| exceed accept_vel/acc
++  double obstacles_inflation_ = 0.4;      // copy of sdf_map/obstacles_inflation
+   /* processing time */
+   double time_search_ = 0.0;
+   double time_optimize_ = 0.0;
+--- a/catkin_ws/src/fuel/fuel_planner/plan_manage/include/plan_manage/planner_manager.h
++++ b/catkin_ws/src/fuel/fuel_planner/plan_manage/include/plan_manage/planner_manager.h
+@@ -44,6 +44,10 @@
+   void setGlobalWaypoints(vector<Eigen::Vector3d>& waypoints);
+ 
+   bool checkTrajCollision(double& distance);
++  // Checks the trajectory the last plan call wrote to local_data_ BEFORE it is published.
++  // false + reason when it enters the inflated band (outside an active escape zone), moves
++  // closer to a wall while starting inside the band, or (optionally) breaks vel/acc limits.
++  bool validateLocalTraj(std::string& reason);
+   void calcNextYaw(const double& last_yaw, double& yaw);
+ 
+   PlanParameters pp_;
+--- a/catkin_ws/src/fuel/fuel_planner/plan_manage/src/planner_manager.cpp
++++ b/catkin_ws/src/fuel/fuel_planner/plan_manage/src/planner_manager.cpp
+@@ -1,5 +1,7 @@
+ // #include <fstream>
+ #include <plan_manage/planner_manager.h>
++#include <cstdio>
++#include <string>
+ #include <plan_env/sdf_map.h>
+ #include <plan_env/raycast.h>
+ 
+@@ -37,6 +39,13 @@
+   nh.param("manager/control_points_distance", pp_.ctrl_pt_dist, -1.0);
+   nh.param("manager/bspline_degree", pp_.bspline_degree_, 3);
+   nh.param("manager/min_time", pp_.min_time_, false);
++  nh.param("manager/validate_traj", pp_.validate_traj_, true);
++  nh.param("manager/validate_dt", pp_.validate_dt_, 0.02);
++  nh.param("manager/validate_band_tol", pp_.validate_band_tol_, 0.03);
++  nh.param("manager/validate_reject_unknown", pp_.validate_reject_unknown_, false);
++  nh.param("manager/validate_enforce_feasibility", pp_.validate_enforce_feasibility_, false);
++  nh.param("sdf_map/obstacles_inflation", pp_.obstacles_inflation_, 0.4);
++  if (!(pp_.validate_dt_ > 0.0)) pp_.validate_dt_ = 0.02;
+ 
+   bool use_geometric_path, use_kinodynamic_path, use_topo_path, use_optimization,
+       use_active_perception;
+@@ -123,6 +132,94 @@
+   return true;
+ }
+ 
++// 2026-11-22: planExploreTraj() and kinodynamicReplan() accept whatever the B-spline optimiser
++// returns. Its obstacle term (optimization/dist0) and its vel/acc terms are SOFT costs, and the
++// upstream feasibility / time-reallocation step is commented out, so a trajectory that cuts
++// into the 0.40 m inflated band was published, flown, and only then caught by safetyCallback()
++// -- a "collision detected" replan with the vehicle already moving toward the wall (stop-go
++// jerk plus a contact when the catch comes late). This checks the whole trajectory first; the
++// caller keeps flying the previous (already validated) trajectory and replans on rejection.
++bool FastPlannerManager::validateLocalTraj(std::string& reason) {
++  if (!pp_.validate_traj_) return true;
++
++  NonUniformBspline& traj = local_data_.position_traj_;
++  const double dur = traj.getTimeSum();
++  if (!(dur > 0.0)) {
++    reason = "zero-length trajectory";
++    return false;
++  }
++
++  char buf[200];
++  const double max_r = pp_.obstacles_inflation_ + 0.1;
++  const Eigen::Vector3d p0 = traj.evaluateDeBoorT(0.0);
++
++  // A vehicle that already stands inside the band (tracking error, drift) must still be able
++  // to plan its way out, so samples are accepted while the trajectory is still in the band it
++  // started in AND is not getting closer to the nearest wall. Once it has left the band, any
++  // re-entry is a rejection.
++  bool in_start_band = sdf_map_->getInflateOccupancy(p0) == 1 && !sdf_map_->isEscapePassable(p0);
++  double best_clear = in_start_band ? sdf_map_->getRawClearance(p0, max_r) : 0.0;
++
++  for (double t = 0.0; t <= dur + 1e-6; t += pp_.validate_dt_) {
++    const double tt = std::min(t, dur);
++    const Eigen::Vector3d p = traj.evaluateDeBoorT(tt);
++
++    const bool inflated =
++        sdf_map_->getInflateOccupancy(p) == 1 && !sdf_map_->isEscapePassable(p);
++    if (inflated) {
++      if (in_start_band) {
++        const double c = sdf_map_->getRawClearance(p, max_r);
++        if (c + pp_.validate_band_tol_ >= best_clear) {
++          best_clear = std::max(best_clear, c);
++          continue;
++        }
++        snprintf(buf, sizeof(buf),
++                 "moves toward a wall inside the band at t=%.2f/%.2f s (%.2f %.2f %.2f): "
++                 "clearance %.2f m < %.2f m",
++                 tt, dur, p(0), p(1), p(2), c, best_clear);
++        reason = buf;
++        return false;
++      }
++      snprintf(buf, sizeof(buf),
++               "enters the inflated band at t=%.2f/%.2f s (%.2f %.2f %.2f), raw clearance %.2f m",
++               tt, dur, p(0), p(1), p(2), sdf_map_->getRawClearance(p, max_r));
++      reason = buf;
++      return false;
++    }
++    in_start_band = false;
++
++    if (pp_.validate_reject_unknown_ && sdf_map_->getOccupancy(p) == SDFMap::UNKNOWN) {
++      snprintf(buf, sizeof(buf), "passes UNKNOWN space at t=%.2f/%.2f s (%.2f %.2f %.2f)", tt,
++               dur, p(0), p(1), p(2));
++      reason = buf;
++      return false;
++    }
++  }
++
++  // Dynamic limits. Reported always (so logs show how often the soft limits are broken),
++  // enforced only with manager/validate_enforce_feasibility.
++  NonUniformBspline vel = traj.getDerivative();
++  NonUniformBspline acc = vel.getDerivative();
++  double v_max = 0.0, a_max = 0.0;
++  for (double t = 0.0; t <= dur + 1e-6; t += pp_.validate_dt_) {
++    const double tt = std::min(t, dur);
++    v_max = std::max(v_max, Eigen::Vector3d(vel.evaluateDeBoorT(tt)).norm());
++    a_max = std::max(a_max, Eigen::Vector3d(acc.evaluateDeBoorT(tt)).norm());
++  }
++  if (v_max > pp_.accept_vel_ || a_max > pp_.accept_acc_) {
++    ROS_WARN_THROTTLE(1.0,
++        "[validate] trajectory over limits: |v| %.2f (accept %.2f), |a| %.2f (accept %.2f)%s",
++        v_max, pp_.accept_vel_, a_max, pp_.accept_acc_,
++        pp_.validate_enforce_feasibility_ ? " -> rejected" : "");
++    if (pp_.validate_enforce_feasibility_) {
++      snprintf(buf, sizeof(buf), "over dynamic limits: |v| %.2f, |a| %.2f", v_max, a_max);
++      reason = buf;
++      return false;
++    }
++  }
++  return true;
++}
++
+ // !SECTION
+ 
+ // SECTION kinodynamic replanning
+--- a/catkin_ws/src/fuel/fuel_planner/exploration_manager/src/fast_exploration_manager.cpp
++++ b/catkin_ws/src/fuel/fuel_planner/exploration_manager/src/fast_exploration_manager.cpp
+@@ -454,6 +454,11 @@
+     return FAIL;
+   }
+ 
++  // validateLocalTraj (below) may reject what the branches write into local_data_; the FSM
++  // then seeds its next replan from local_data_, which must still be the trajectory that
++  // traj_server is flying, not the rejected one.
++  const LocalTrajData flying_traj = planner_manager_->local_data_;
++
+   const double radius_far = 5.0;
+   const double radius_close = 1.5;
+   const double len = Astar::pathLength(ed_->path_next_goal_);
+@@ -512,6 +517,30 @@
+                  ed_->target_fail_streak_, streak_s);
+         frontier_finder_->requestRetireFrontierNear(next_pos);
+         ed_->has_last_target_ = false;
++        ed_->target_fail_streak_ = 0;
++      }
++      return FAIL;
++    }
++  }
++
++  // 2026-11-22: never publish a trajectory that cuts into the inflated band (see
++  // FastPlannerManager::validateLocalTraj). A target that keeps producing such trajectories
++  // escalates through the same streak as an unreachable one and is released.
++  {
++    std::string why;
++    if (!planner_manager_->validateLocalTraj(why)) {
++      planner_manager_->local_data_ = flying_traj;
++      if (ed_->target_fail_streak_ == 0) ed_->target_fail_streak_start_ = ros::Time::now();
++      ++ed_->target_fail_streak_;
++      const double streak_s = (ros::Time::now() - ed_->target_fail_streak_start_).toSec();
++      ROS_WARN_THROTTLE(0.5, "[FSM] planned trajectory rejected (streak %d over %.1f s): %s",
++                        ed_->target_fail_streak_, streak_s, why.c_str());
++      if (ed_->target_fail_streak_ >= ep_->target_fail_limit_ &&
++          streak_s >= ep_->target_fail_min_seconds_) {
++        ROS_WARN("[FSM] no clear trajectory to target %d cycles over %.1f s; releasing it.",
++                 ed_->target_fail_streak_, streak_s);
++        frontier_finder_->requestRetireFrontierNear(next_pos);
++        ed_->has_last_target_ = false;
+         ed_->target_fail_streak_ = 0;
+       }
+       return FAIL;
+--- a/catkin_ws/src/fuel/fuel_planner/exploration_manager/launch/algorithm.xml
++++ b/catkin_ws/src/fuel/fuel_planner/exploration_manager/launch/algorithm.xml
+@@ -168,7 +168,12 @@
+     <param name="exploration/top_view_num" value="15" type="int"/>
+     <param name="exploration/vm" value="$(eval 1.0 * arg('max_vel'))" type="double"/>
+     <param name="exploration/am" value="$(eval 1.0 * arg('max_acc'))" type="double"/>
+-    <param name="exploration/yd" value="$(eval 60 * 3.1415926 / 180.0)" type="double"/>
++    <!-- 2026-11-22: 60 -> 45 deg/s. traj_server flies yaw at most 0.8 rad/s (45.8 deg/s) and the
++         guard 0.5 rad/s near walls, but the yaw time lower bound (time_lb) and the tour costs were
++         computed at 60 deg/s, so on a large heading change the position trajectory ended while the
++         nose was still turning: the vehicle flew sideways/backwards into the LiDAR's rear blind
++         band (the 18/23 rear impacts). Plan with the rate that is actually flown. -->
++    <param name="exploration/yd" value="$(eval 45 * 3.1415926 / 180.0)" type="double"/>
+     <param name="exploration/ydd" value="$(eval 90 * 3.1415926 / 180.0)" type="double"/>
+     <param name="exploration/w_dir" value="1.5" type="double"/>
+     <param name="exploration/tsp_dir" value="$(find lkh_tsp_solver)/resource" type="string"/>
+@@ -212,7 +217,7 @@
+     <!-- Yaw rate limit for the yaw B-spline. Was never set, so planner_manager defaulted it
+          to -1 and generated yaw trajectories with NO rate limit: measured peak 111 deg/s
+          against a 60 deg/s airframe limit. -->
+-    <param name="manager/max_yawdot" value="$(eval 60 * 3.1415926 / 180.0)" type="double"/>;
++    <param name="manager/max_yawdot" value="$(eval 45 * 3.1415926 / 180.0)" type="double"/>;
+     <param name="exploration/target_switch_margin" value="3.0" type="double"/>
+     <param name="exploration/target_reached_dist" value="0.4" type="double"/>
+     <param name="exploration/target_match_dist" value="3.5" type="double"/>
+@@ -372,6 +377,19 @@
+     <param name="manager/use_optimization" value="true" type="bool"/>
+     <param name="manager/use_active_perception" value="true" type="bool"/>
+     <param name="manager/min_time" value="true" type="bool"/>
++    <!-- 2026-11-22: validate every optimised trajectory BEFORE it is published
++         (FastPlannerManager::validateLocalTraj). Rejects any trajectory that enters the
++         obstacles_inflation band outside an active escape zone, or that moves closer to a wall
++         while starting inside the band. The previous trajectory keeps flying; the FSM replans.
++         Watch the "[FSM] planned trajectory rejected" count in fuel.log during the batch. -->
++    <param name="manager/validate_traj" value="true" type="bool"/>
++    <param name="manager/validate_dt" value="0.02" type="double"/>
++    <param name="manager/validate_band_tol" value="0.03" type="double"/>
++    <!-- true also rejects trajectories through UNKNOWN cells: safer, but expect more replans
++         near frontiers. Try it in a sim batch before the final test. -->
++    <param name="manager/validate_reject_unknown" value="false" type="bool"/>
++    <!-- false: only log "[validate] trajectory over limits"; true: reject (uses accept_vel/acc). -->
++    <param name="manager/validate_enforce_feasibility" value="false" type="bool"/>
+ 
+   <!-- kinodynamic path searching -->
+     <param name="search/max_tau" value="0.8" type="double"/>

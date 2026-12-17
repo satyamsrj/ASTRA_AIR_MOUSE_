@@ -1,0 +1,396 @@
+--- a/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/cache.py
++++ b/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/cache.py
+@@ -42,6 +42,7 @@
+         self.note_cb = None           # set by MissionContext: logs one note
+         self.mode = ''
+         self.pilot_latched = False
++        self.touched_down = False     # the landing leaf saw the floor / ground this flight
+         self.offboard_seen = False    # OFFBOARD was active this flight (AUTO.TAKEOFF precedes it)
+         self.rc_t = None
+         self.armed_since = None       # mission clock anchor (EDM: first armed report)
+@@ -121,6 +122,7 @@
+         if not armed:
+             self.pilot_latched = False
+             self.offboard_seen = False
++            self.touched_down = False
+ 
+     def _freeze_floor(self, t):
+         """Arming: freeze the floor reading (median of the last ~2 s of on-ground samples)."""
+@@ -155,32 +157,37 @@
+         return min(self.p.land_range_lost_low_m,
+                    self.floor_ref + self.p.land_ground_margin + 0.05)
+ 
+-    def on_rc(self, t, any_nonzero):
+-        """/mavros/rc/in: RC input is present when a message with a nonzero channel is fresh."""
+-        if any_nonzero:
++    def on_rc(self, t, any_nonzero, rssi=None):
++        """/mavros/rc/in: RC input is present when a fresh message carries a valid channel (not 0,
++        not 65535 = unused) and its rssi is not 0. PX4 stops the RC_CHANNELS stream when frames
++        stop, and reports rssi 0 when no channel is valid (RCInput.cpp:269-271); a receiver that
++        keeps sending failsafe frames is not distinguishable beyond that (no failsafe flag in
++        RC_CHANNELS), so a missed stale/failsafe frame errs on the side of the pilot."""
++        if any_nonzero and rssi != 0:
+             self.rc_t = t
+ 
+     def rc_present(self):
+         return self.rc_t is not None and self.now - self.rc_t <= 1.0
+ 
+-    def update_pilot(self, pad_z, land_requested=False):
++    def update_pilot(self, pad_z=None, land_requested=False):
+         """A pilot who takes the sticks wins for the rest of the flight (latched until disarm):
+-        autonomy then changes no mode, forces no disarm and cuts no vision. Only a real takeover
+-        counts: armed, RC input present, airborne and either a pilot mode or any switch away from
+-        OFFBOARD (after OFFBOARD was seen this flight, so AUTO.TAKEOFF at start does not count)
+-        into a mode the autonomy did not ask for (Hold, RTL, MISSION, a pilot-chosen AUTO.LAND).
+-        `land_requested`: the autonomy itself asked for AUTO.LAND, so that mode is not a takeover.
+-        Without RC, ALTCTL/POSCTL/... is a PX4 fallback (e.g. after touchdown when the flow stops)
+-        and all safety logic stays on."""
++        autonomy then changes no mode, forces no disarm and cuts no vision. A takeover is: armed,
++        RC input present and a mode the autonomy did not ask for: a manual mode (any time, also during
++        AUTO.TAKEOFF, unless the landing already touched down), or any switch away from OFFBOARD
++        after OFFBOARD was seen this flight (Hold, RTL, MISSION, a pilot-chosen AUTO.LAND; the
++        commander's AUTO.TAKEOFF/LOITER before OFFBOARD does not count). No airborne check: near the ground the pilot's
++        mode change must not be overridden either. `land_requested`: the autonomy itself asked for
++        AUTO.LAND, so that mode is not a takeover. Without RC, ALTCTL/POSCTL/... is a PX4
++        fallback and all safety logic stays on."""
+         if self.pilot_latched or not self.armed or not self.mode:
+             return
+-        if self.mode not in PILOT_MODES:
+-            if self.mode == 'OFFBOARD' or not self.offboard_seen or \
+-                    (land_requested and self.mode.startswith('AUTO.LAND')):
++        if self.mode in PILOT_MODES:
++            if self.touched_down:       # PX4's flow-loss fallback after touchdown, not a pilot
+                 return
+-        airborne = self.pose is not None and pad_z is not None and \
+-            self.pose[2] - pad_z > 0.3 and self.landed_state != 1
+-        if airborne and self.rc_present():
++        elif self.mode == 'OFFBOARD' or not self.offboard_seen or \
++                (land_requested and self.mode.startswith('AUTO.LAND')):
++            return
++        if self.rc_present():
+             self.pilot_latched = True
+ 
+     def on_extended_state(self, t, landed_state):
+--- a/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/behaviours.py
++++ b/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/behaviours.py
+@@ -51,6 +51,14 @@
+ 
+     def request_land(self):
+         self._note('request_land')
++        self._mark_land()
++
++    def _mark_land(self):
++        """Every autonomy AUTO.LAND request is marked here, so the pilot logic never reads the
++        autonomy's own landing as a pilot action."""
++        ctx = getattr(self, 'ctx', None)
++        if ctx is not None:
++            ctx.mode_land_requested = True
+ 
+     def restart_planner(self):
+         """Restart FUEL's traj_server (roslaunch respawns it), so a respawned exploration_node's
+@@ -73,6 +81,7 @@
+         self.p = params
+         self.c = cache
+         self.out = outputs or NullOutputs()
++        self.out.ctx = self
+         self.active = not params.shadow and motion is not None
+         self.motion = motion            # motion.Motion in active mode
+         self.dt = 1.0 / params.tick_hz
+@@ -592,6 +601,8 @@
+             on_ground = ((c.landed_state == 1 or (settled and calm)) and
+                          self._range_allows_disarm(settled, lost_low))
+             on_floor = (fresh and c.range <= c.ground_range()) or lost_low
++            if on_floor or on_ground:
++                c.touched_down = True
+             self.watch.check(descending=not self.braking, on_floor=on_floor)
+             # Armed on the floor and nothing disarmed it: let PX4's land detector do it (AUTO.LAND).
+             self.floor_since = (self.floor_since or c.now) if (on_floor and c.armed) else None
+--- a/catkin_ws/src/nidar_mission_bt/scripts/mission_bt_node.py
++++ b/catkin_ws/src/nidar_mission_bt/scripts/mission_bt_node.py
+@@ -37,7 +37,7 @@
+ 
+ from nidar_mission_bt import params as params_mod
+ from nidar_mission_bt.behaviours import MissionContext, NullOutputs
+-from nidar_mission_bt.cache import StateCache
++from nidar_mission_bt.cache import StateCache, PILOT_MODES
+ from nidar_mission_bt.logic import command_owner, TickGuard
+ from nidar_mission_bt.motion import Motion
+ from nidar_mission_bt.tree import build, active_leaf
+@@ -76,6 +76,24 @@
+                           "(ignored: %s)", what)
+         return True
+ 
++    def _blocked(self, what):
++        """True when the autonomy must not change mode or disarm: a latched pilot, or RC present
++        while the mode is one the autonomy does not own (not OFFBOARD / AUTO.LAND): the pilot
++        has just changed it and the latch has not caught up yet."""
++        if self._pilot(what):
++            return True
++        c = self.node.c
++        owned = c.touched_down or not (c.mode in PILOT_MODES or (
++            c.offboard_seen and c.mode not in ('OFFBOARD', 'AUTO.LAND')))
++        if owned or not c.rc_present():
++            self._mode_logged = False
++            return False
++        if not getattr(self, '_mode_logged', False):
++            self._mode_logged = True
++            rospy.logwarn("[BT] RC present and mode %s is not autonomy-owned: refusing %s",
++                          c.mode, what)
++        return True
++
+     def pos_cmd(self, c):
+         m = PositionCommand()
+         m.header.stamp = rospy.Time.now()
+@@ -142,7 +160,7 @@
+         PX4 refuses a plain disarm while its land detector says IN_AIR, which it can keep saying on
+         the ground in OFFBOARD (verify trial 1, 2026-10-22). The tree only asks once the vehicle has
+         settled at the floor command (ExecuteFailsafe)."""
+-        if self._pilot('request_disarm'):
++        if self._blocked('request_disarm'):
+             return
+         self._note('request_disarm')
+ 
+@@ -150,6 +168,8 @@
+             try:
+                 from mavros_msgs.srv import CommandLong
+                 rospy.wait_for_service('/mavros/cmd/command', timeout=2.0)
++                if self._blocked('request_disarm'):     # the pilot may have acted meanwhile
++                    return
+                 r = rospy.ServiceProxy('/mavros/cmd/command', CommandLong)(
+                     broadcast=False, command=400, confirmation=0, param1=0.0, param2=21196.0,
+                     param3=0.0, param4=0.0, param5=0.0, param6=0.0, param7=0.0)
+@@ -160,11 +180,12 @@
+         threading.Thread(target=call, daemon=True).start()
+ 
+     def request_land(self):
+-        if self._pilot('request_land'):
++        if self._blocked('request_land'):
+             self.land_wanted = False
+             return
+         if not self.land_wanted:
+             self._note('request_land')
++        self._mark_land()
+         self.land_wanted = True
+ 
+     def rearm_trigger(self):
+@@ -196,7 +217,7 @@
+             self.trigger_left -= 1
+             if self.trigger_left == 0:
+                 rospy.loginfo("[EDM] FUEL Trigger Published Successfully! (BT)")
+-        if self._pilot('set_mode') if self.land_wanted else False:
++        if self._blocked('set_mode') if self.land_wanted else False:
+             self.land_wanted = False
+         if self.land_wanted and not self.land_accepted:
+             busy = self.land_thread is not None and self.land_thread.is_alive()
+@@ -209,6 +230,9 @@
+     def _land_call(self):
+         try:
+             self.set_mode.wait_for_service(timeout=5.0)
++            if self._blocked('set_mode'):               # re-check right before the call
++                self.land_wanted = False
++                return
+             if self.set_mode(custom_mode='AUTO.LAND').mode_sent:
+                 self.land_accepted = True
+                 rospy.logwarn("[EDM] LAND: AUTO.LAND accepted; waiting for touchdown. (BT)")
+@@ -239,7 +263,8 @@
+         S('/mavros/state', State, lambda m: self.c.on_state(self.t(), m.armed, m.mode), queue_size=1)
+         S('/mavros/extended_state', ExtendedState,
+           lambda m: self.c.on_extended_state(self.t(), m.landed_state), queue_size=1)
+-        S('/mavros/rc/in', RCIn, lambda m: self.c.on_rc(self.t(), any(ch != 0 for ch in m.channels)),
++        S('/mavros/rc/in', RCIn, lambda m: self.c.on_rc(self.t(), any(ch not in (0, 65535) for ch in m.channels),
++                                 m.rssi),
+           queue_size=1)
+         S('/mavros/battery', BatteryState, lambda m: self.c.on_battery(self.t(), m.voltage),
+           queue_size=1)
+--- a/catkin_ws/src/nidar_mission_bt/test/test_active.py
++++ b/catkin_ws/src/nidar_mission_bt/test/test_active.py
+@@ -57,8 +57,6 @@
+         """The sim rangefinder: 20 Hz with 1 cm noise, so never exactly constant; the real driver
+         drops readings under 0.10 m, modelled as nothing below 0.5 m of height."""
+         z = (self.c.pose[2] if self.c.pose is not None else 0.0) - (self.ctx.pad_z or 0.0)
+-        if getattr(self, 'rc', False):
+-            self.c.on_rc(self.c.now, True)
+         if self.range_feed and z > 0.5 and self.c.range_t != self.c.now:
+             self._rn = getattr(self, '_rn', 0) + 1
+             self.c.on_range(self.c.now, z + 0.1 + 0.001 * (self._rn % 7))
+@@ -987,6 +985,8 @@
+             if odom:
+                 s.c.on_odom(s.t)
+             s.c.on_pose(s.t, s.pose[0], s.pose[1], s.pose[2], 0.0, tilt)
++            if getattr(s, 'rc', False):
++                s.c.on_rc(s.c.now, True)
+             if rng == 'feed':
+                 s.feed_range()
+             elif rng is not None:
+@@ -1255,11 +1255,6 @@
+         self.assertFalse(s.c.pilot_latched)
+         s = self.airborne()
+         s.rc = True
+-        s.ctx.pad_z = s.pose[2]                  # "airborne" false: at the takeoff height
+-        s.c.on_extended_state(s.t, 1)
+-        s.c.on_state(s.t, True, 'POSCTL')
+-        self.go(s, 2.0)
+-        self.assertFalse(s.c.pilot_latched)
+         s.c.rc_t = s.t - 5.0                     # stale RC does not count either
+         self.assertFalse(s.c.rc_present())
+ 
+@@ -1378,6 +1373,159 @@
+         self.assertIsNone(s.ctx.safety_reason)
+         self.assertTrue(s.ctx.relay_noted)
+ 
++    # review fixes (pt2)
++    def test_pilot_posctl_takeover_near_ground_is_latched_and_respected(self):
++        s = self.airborne()
++        s.c.on_abort(s.t, True)
++        s.step(5)
++        s.rc = True
++        s.pose = (s.pose[0], s.pose[1], (s.ctx.pad_z or 0) + 0.25)
++        s.c.on_state(s.t, True, 'POSCTL')
++        self.go(s, 6.0, rng=0.2)
++        self.assertTrue(s.c.pilot_latched)
++        self.assertEqual(s.out.would.count('request_land'), 0)
++        self.assertEqual(s.out.would.count('request_disarm'), 0)
++
++    def test_localisation_lost_landing_does_not_latch_pilot(self):
++        s = self.airborne()
++        s.rc = True
++        self.go(s, 0.5)
++        self.go(s, 6.0, odom=False)
++        self.assertIn('localisation lost', s.ctx.safety_reason)
++        self.assertTrue(s.ctx.mode_land_requested)
++        s.c.on_state(s.t, True, 'AUTO.LAND')     # PX4 obeys the autonomy's own request
++        self.go(s, 2.0, odom=False)
++        self.assertFalse(s.c.pilot_latched)
++
++    def test_stale_or_zero_rssi_rc_is_not_present(self):
++        c = StateCache(params.load(get))
++        c.now = 10.0
++        c.on_rc(10.0, True, 0)                   # PX4 reports rssi 0 when no channel is valid
++        self.assertFalse(c.rc_present())
++        c.on_rc(10.0, False, 255)                # all channels 0 / 65535
++        self.assertFalse(c.rc_present())
++        c.on_rc(10.0, True, 255)
++        self.assertTrue(c.rc_present())
++        c.now = 11.5                             # stream stopped (PX4 sends only on new frames)
++        self.assertFalse(c.rc_present())
++
++    def test_land_thread_race_pilot_switches_to_hold_no_auto_land_sent(self):
++        import importlib.util
++        from unittest import mock
++        mods = ['rospkg', 'rospy', 'geometry_msgs', 'geometry_msgs.msg', 'mavros_msgs',
++                'mavros_msgs.msg', 'mavros_msgs.srv', 'nav_msgs', 'nav_msgs.msg',
++                'quadrotor_msgs', 'quadrotor_msgs.msg', 'tf2_msgs', 'tf2_msgs.msg',
++                'sensor_msgs', 'sensor_msgs.msg', 'std_msgs', 'std_msgs.msg', 'tf',
++                'tf.transformations']
++        with mock.patch.dict(sys.modules, {m: mock.MagicMock() for m in mods}):
++            spec = importlib.util.spec_from_file_location(
++                'mbn', os.path.join(os.path.dirname(__file__), '..', 'scripts',
++                                    'mission_bt_node.py'))
++            mbn = importlib.util.module_from_spec(spec)
++            spec.loader.exec_module(mbn)
++            c = StateCache(params.load(get))
++            node = mock.MagicMock()
++            node.c = c
++            out = mbn.ActiveOutputs(node)
++            out.ctx = mock.MagicMock()
++            c.now = 5.0
++            c.on_state(5.0, True, 'OFFBOARD')
++            c.on_rc(5.0, True, 100)
++            sent = []
++            out.set_mode = mock.MagicMock(side_effect=lambda **k: sent.append(k))
++            out.request_land()
++            self.assertTrue(out.land_wanted)
++            c.on_state(5.0, True, 'AUTO.LOITER')     # pilot hits Hold before the thread calls
++            out._land_call()
++            self.assertEqual(sent, [])
++            self.assertFalse(out.land_wanted)
++            # a later request while the pilot's mode stands is refused too
++            out.request_land()
++            self.assertFalse(out.land_wanted)
++            # the same land goes through when the mode is still ours
++            c.on_state(5.0, True, 'OFFBOARD')
++            out.request_land()
++            out._land_call()
++            self.assertEqual(len(sent), 1)
++
++    def _outputs(self, c):
++        import importlib.util
++        from unittest import mock
++        mods = ['rospkg', 'rospy', 'geometry_msgs', 'geometry_msgs.msg', 'mavros_msgs',
++                'mavros_msgs.msg', 'mavros_msgs.srv', 'nav_msgs', 'nav_msgs.msg',
++                'quadrotor_msgs', 'quadrotor_msgs.msg', 'tf2_msgs', 'tf2_msgs.msg',
++                'sensor_msgs', 'sensor_msgs.msg', 'std_msgs', 'std_msgs.msg', 'tf',
++                'tf.transformations']
++        with mock.patch.dict(sys.modules, {m: mock.MagicMock() for m in mods}):
++            spec = importlib.util.spec_from_file_location(
++                'mbn2', os.path.join(os.path.dirname(__file__), '..', 'scripts',
++                                     'mission_bt_node.py'))
++            mbn = importlib.util.module_from_spec(spec)
++            spec.loader.exec_module(mbn)
++            node = mock.MagicMock()
++            node.c = c
++            out = mbn.ActiveOutputs(node)
++            out.ctx = mock.MagicMock()
++            sent = []
++            out.set_mode = mock.MagicMock(side_effect=lambda **k: sent.append(k))
++            return out, sent
++
++    def test_auto_land_goes_through_during_takeoff_wait(self):
++        c = StateCache(params.load(get))
++        c.now = 5.0
++        out, sent = self._outputs(c)
++        c.on_rc(5.0, True, 100)
++        for mode in ('AUTO.TAKEOFF', 'AUTO.LOITER'):    # before OFFBOARD: the commander's
++            c.on_state(5.0, True, mode)
++            c.update_pilot(0.0)
++            self.assertFalse(c.pilot_latched)
++            out.land_wanted = False
++            out.request_land()
++            self.assertTrue(out.land_wanted, mode)
++            out._land_call()
++            self.assertEqual(len(sent), 1, mode)
++            sent[:] = []
++            out.land_accepted = False
++
++    def test_manual_mode_with_rc_latches_before_offboard(self):
++        c = StateCache(params.load(get))
++        c.now = 5.0
++        c.on_rc(5.0, True, 100)
++        c.on_state(5.0, True, 'AUTO.TAKEOFF')
++        c.update_pilot(0.0)
++        self.assertFalse(c.pilot_latched)
++        c.on_state(5.0, True, 'POSCTL')
++        c.update_pilot(0.0)
++        self.assertTrue(c.pilot_latched)
++
++    def test_posctl_after_touchdown_is_fallback_disarm_still_allowed(self):
++        s = self.airborne()
++        s.c.on_abort(s.t, True)
++        floor = s.ctx.pad_z - s.p.land_floor_below_pad
++        s.pose = (s.pose[0], s.pose[1], floor)
++        s.rc = True
++        self.go(s, 6.0, rng=0.2)                 # OFFBOARD descent finished: on the floor
++        self.assertTrue(s.c.touched_down)
++        s.c.on_state(s.t, True, 'POSCTL')        # PX4 flow-loss fallback
++        self.go(s, 12.0, rng=0.2)
++        self.assertFalse(s.c.pilot_latched)
++        self.assertGreaterEqual(s.out.would.count('request_disarm'), 1)
++        out, sent = self._outputs(s.c)
++        self.assertFalse(out._blocked('request_disarm'))
++
++    def test_block_log_rearms_when_condition_clears(self):
++        c = StateCache(params.load(get))
++        c.now = 5.0
++        out, _ = self._outputs(c)
++        c.on_rc(5.0, True, 100)
++        c.on_state(5.0, True, 'OFFBOARD')
++        c.on_state(5.0, True, 'AUTO.LOITER')
++        self.assertTrue(out._blocked('x'))
++        self.assertTrue(out._mode_logged)
++        c.on_state(5.0, True, 'OFFBOARD')
++        self.assertFalse(out._blocked('x'))
++        self.assertFalse(out._mode_logged)
++
+ 
+ if __name__ == '__main__':
+     unittest.main()

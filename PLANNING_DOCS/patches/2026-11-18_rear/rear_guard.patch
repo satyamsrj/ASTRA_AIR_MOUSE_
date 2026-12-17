@@ -1,0 +1,887 @@
+--- a/catkin_ws/src/nidar_safety/scripts/clearance.py
++++ b/catkin_ws/src/nidar_safety/scripts/clearance.py
+@@ -534,3 +534,201 @@
+ 
+ def scan_is_fresh(age_s, stale_s):
+     return age_s is not None and 0.0 <= age_s <= stale_s
++
++
++# ---------------------------------------------------------------------------------------------
++# 2026-11-18 rear: rear blind spot of the 20 deg nose-down Mid-360.
++# Behind the vehicle the lowest ray is ~+13 deg, so a wall directly behind returns in-band
++# (z < 0.15 m) points only within ~0.45 m of the sensor; 0.45-0.85 m behind is invisible to the
++# guard (run 20261117_184516: strike at t~494 s flying backwards, the guard read 0.72-0.79 m).
++# Three layers, all neutral-able from the yaml:
++#   1. crop_scan_rear: in a rear cone (|bearing| >= rear_cone) the band top is rear_z_max_m (0.30)
++#      instead of z_max (0.15): the arena walls are vertical, so their upper part implies the
++#      part at rotor height. Live data, no pose dependence.
++#   2. RearMemory: a short-lived world-frame (camera_init) obstacle memory of in-band points,
++#      used only in rear-cone bins the live scan has no in-band points in.
++#   3. rear_cap_sectors: a commanded velocity more than ~110 deg off the heading into a sector
++#      with no in-band data (live or memory) is capped (virtual cap sector), unless the memory
++#      shows that sector's wall beyond slow_m.
++# ---------------------------------------------------------------------------------------------
++
++def crop_scan_rear(xyz, rear_cone_rad, rear_z_max_m, body_half_m=0.12, z_min_m=-0.30,
++                   z_max_m=0.15, r_min_m=0.20, r_max_m=2.0):
++    """2026-11-18 rear. crop_scan with the band top raised to rear_z_max_m for points whose
++    bearing |atan2(y, x)| >= rear_cone_rad (behind the vehicle). rear_z_max_m <= z_max_m (or
++    rear_cone_rad > pi) is exactly crop_scan."""
++    if rear_z_max_m <= z_max_m or rear_cone_rad > math.pi:
++        return crop_scan(xyz, body_half_m, z_min_m, z_max_m, r_min_m, r_max_m)
++    xyz = np.asarray(xyz, dtype=np.float64).reshape(-1, 3)
++    if xyz.shape[0] == 0:
++        return np.zeros((0, 2))
++    xyz = xyz[np.isfinite(xyz).all(axis=1)]
++    x, y, z = xyz[:, 0], xyz[:, 1], xyz[:, 2]
++    r = np.hypot(x, y)
++    # |bearing| >= cone  <=>  x <= r cos(cone)  (no atan2 per point)
++    rear = x <= r * math.cos(rear_cone_rad)
++    top = np.where(rear, rear_z_max_m, z_max_m)
++    keep = (z > z_min_m) & (z < top) & (r >= r_min_m) & (r <= r_max_m)
++    keep &= ~((np.abs(x) < body_half_m) & (np.abs(y) < body_half_m))
++    return xyz[keep, :2]
++
++
++def _world_to_body(xy, pose):
++    x0, y0, yaw = pose
++    c, s = math.cos(yaw), math.sin(yaw)
++    dx, dy = xy[:, 0] - x0, xy[:, 1] - y0
++    return np.stack([c * dx + s * dy, -s * dx + c * dy], axis=1)
++
++
++def _body_to_world(pts, pose):
++    x0, y0, yaw = pose
++    c, s = math.cos(yaw), math.sin(yaw)
++    return np.stack([x0 + c * pts[:, 0] - s * pts[:, 1], y0 + s * pts[:, 0] + c * pts[:, 1]],
++                    axis=1)
++
++
++def _bin_index(pts, n_bins):
++    return _sector_index(pts, n_bins)
++
++
++class RearMemory(object):
++    """2026-11-18 rear. World-frame (camera_init) 2D obstacle memory for the rear blind cone.
++
++    update(live_pts, pose, now_s) once per scan with the cropped in-band body-frame points and the
++    LIO pose (x, y, yaw):
++      * voxels older than keep_s or farther than radius_m from the vehicle are dropped;
++      * a voxel is cleared when the live scan sees THROUGH it: its clear_bins bearing bin holds
++        live points, the nearest of them farther than the voxel + clear_margin_m;
++      * the live points (within radius_m) are inserted, one representative point per voxel_m
++        cell (the measured point, not the cell centre), stamped now;
++      * at most max_voxels are kept (newest first).
++    points_body(pose, live_pts) returns the remembered points in the current body frame that lie
++    in the rear cone (|bearing| >= cone_rad) AND in a use_bins bin where the live scan has fewer
++    than live_min_pts points -- memory never overrides a live view. The caller resets() on a
++    pose jump. Pure numpy, no KD-tree: sort/unique on int64 cell keys."""
++
++    def __init__(self, voxel_m=0.05, keep_s=20.0, radius_m=2.0, max_voxels=4000,
++                 clear_margin_m=0.10, clear_bins=180, cone_deg=110.0, use_bins=36,
++                 live_min_pts=1, body_half_m=0.12):
++        self.voxel_m = float(voxel_m)
++        self.keep_s = float(keep_s)
++        self.radius_m = float(radius_m)
++        self.max_voxels = int(max_voxels)
++        self.clear_margin_m = float(clear_margin_m)
++        self.clear_bins = int(clear_bins)
++        self.cone_rad = math.radians(float(cone_deg))
++        self.use_bins = int(use_bins)
++        self.live_min_pts = int(live_min_pts)
++        self.body_half_m = float(body_half_m)
++        self.reset()
++
++    def reset(self):
++        self.keys = np.zeros(0, dtype=np.int64)
++        self.xy = np.zeros((0, 2))
++        self.t = np.zeros(0)
++        self.n_cleared = 0
++
++    def size(self):
++        return int(self.keys.shape[0])
++
++    def _keys(self, xy):
++        ij = np.floor(xy / self.voxel_m).astype(np.int64)
++        return (ij[:, 0] << 32) + (ij[:, 1] & 0xffffffff)
++
++    def update(self, live_pts, pose, now_s):
++        if pose is None or self.keep_s <= 0.0:
++            self.reset()
++            return 0
++        live = np.asarray(live_pts, dtype=np.float64).reshape(-1, 2)
++        if self.keys.shape[0]:
++            body = _world_to_body(self.xy, pose)
++            rv = np.hypot(body[:, 0], body[:, 1])
++            keep = ((now_s - self.t) <= self.keep_s) & (self.t <= now_s + 0.5) & \
++                   (rv <= self.radius_m)
++            if live.shape[0] and keep.any():
++                # Seen through: the live scan has points in the voxel's bearing bin, all of
++                # them farther than the voxel (+ margin) -> that cell is free now.
++                nb = self.clear_bins
++                rmin = np.full(nb, np.inf)
++                np.minimum.at(rmin, _bin_index(live, nb), np.hypot(live[:, 0], live[:, 1]))
++                through = rmin[_bin_index(body, nb)] > rv + self.clear_margin_m
++                through &= np.isfinite(rmin[_bin_index(body, nb)])
++                self.n_cleared = int((keep & through).sum())
++                keep &= ~through
++            self.keys, self.xy, self.t = self.keys[keep], self.xy[keep], self.t[keep]
++        if live.shape[0]:
++            lr = np.hypot(live[:, 0], live[:, 1])
++            w = _body_to_world(live[lr <= self.radius_m], pose)
++            if w.shape[0]:
++                k = self._keys(w)
++                keys = np.concatenate([self.keys, k])
++                xy = np.concatenate([self.xy, w], axis=0)
++                t = np.concatenate([self.t, np.full(k.shape[0], float(now_s))])
++                # one entry per cell, the newest (stable sort: later = live points win ties)
++                order = np.lexsort((-t, keys))
++                ks = keys[order]
++                first = np.ones(ks.shape[0], dtype=bool)
++                first[1:] = ks[1:] != ks[:-1]
++                sel = order[first]
++                self.keys, self.xy, self.t = keys[sel], xy[sel], t[sel]
++        if self.keys.shape[0] > self.max_voxels:
++            sel = np.argsort(-self.t, kind='stable')[:self.max_voxels]
++            self.keys, self.xy, self.t = self.keys[sel], self.xy[sel], self.t[sel]
++        return self.size()
++
++    def points_body(self, pose, live_pts, now_s=None):
++        """Remembered points (body frame at pose) for the rear-cone bins the live scan cannot
++        see. (M,2); empty without memory or pose."""
++        if pose is None or self.keys.shape[0] == 0:
++            return np.zeros((0, 2))
++        xy, t = self.xy, self.t
++        if now_s is not None:
++            ok = (now_s - t) <= self.keep_s
++            xy = xy[ok]
++        if xy.shape[0] == 0:
++            return np.zeros((0, 2))
++        b = _world_to_body(xy, pose)
++        r = np.hypot(b[:, 0], b[:, 1])
++        keep = (b[:, 0] <= r * math.cos(self.cone_rad)) & (r <= self.radius_m)
++        keep &= ~((np.abs(b[:, 0]) < self.body_half_m) & (np.abs(b[:, 1]) < self.body_half_m))
++        b = b[keep]
++        if b.shape[0] == 0:
++            return b
++        live = np.asarray(live_pts, dtype=np.float64).reshape(-1, 2)
++        if live.shape[0]:
++            cnt = np.bincount(_bin_index(live, self.use_bins), minlength=self.use_bins)
++            b = b[cnt[_bin_index(b, self.use_bins)] < self.live_min_pts]
++        return b
++
++
++def rear_cap_sectors(vel_xy, live_pts, mem_pts, r_hard, r_slow, gain, v_cap, cos_back,
++                     n_sectors=12, live_min_pts=3):
++    """2026-11-18 rear. Backward-motion limit as a virtual cap sector.
++
++    vel_xy: commanded body-frame velocity. If its direction is more than acos(cos_back) off the
++    heading (+x), faster than v_cap, and the n_sectors sector it points into has fewer than
++    live_min_pts live in-band points (blind) and the memory does not show that sector's nearest
++    point beyond r_slow, returns [(d_v, -u)] with d_v = r_hard + v_cap / gain, so that
++    cap_velocity_sectors / cap_displacement_sectors limit the speed component along u to v_cap.
++    Otherwise []. It is a speed cap only: never fed to the clamp, push or brake; motion with no
++    component along u (e.g. away from a visible wall) is untouched."""
++    if v_cap <= 0.0 or gain <= 0.0:
++        return []
++    vx, vy = float(vel_xy[0]), float(vel_xy[1])
++    sp = math.hypot(vx, vy)
++    if sp <= v_cap or sp < 1e-6:
++        return []
++    ux, uy = vx / sp, vy / sp
++    if ux > cos_back:
++        return []
++    u = np.array([[ux, uy]])
++    sct = int(_sector_index(u, n_sectors)[0])
++    live = np.asarray(live_pts, dtype=np.float64).reshape(-1, 2)
++    if live.shape[0] and int((_sector_index(live, n_sectors) == sct).sum()) >= live_min_pts:
++        return []
++    mem = np.asarray(mem_pts, dtype=np.float64).reshape(-1, 2)
++    if mem.shape[0]:
++        m = mem[_sector_index(mem, n_sectors) == sct]
++        if m.shape[0] and float(np.hypot(m[:, 0], m[:, 1]).min()) >= r_slow:
++            return []
++    return [(r_hard + v_cap / gain, (-ux, -uy))]
+--- a/catkin_ws/src/nidar_safety/scripts/flight_envelope_guard.py
++++ b/catkin_ws/src/nidar_safety/scripts/flight_envelope_guard.py
+@@ -205,6 +205,9 @@
+         # (nidar/guard/clearance in mission_config.yaml) turns the smoothing on.
+         for name in self._SMOOTH_B_PARAMS:
+             setattr(self, name, rospy.get_param(param_ns + name, getattr(type(self), name)))
++        # 2026-11-18 rear: rear blind spot of the pitched Mid-360 (class defaults below = off).
++        for name in self._REAR_PARAMS:
++            setattr(self, name, rospy.get_param(param_ns + name, getattr(type(self), name)))
+         self.clearance_pts = np.zeros((0, 2))
+         self.clearance_near = (float('inf'), None)   # nearest_obstacle(clearance_pts), per scan
+         self.clearance_sectors = []                  # clr.sector_obstacles, per scan
+@@ -350,6 +353,7 @@
+             'clr_dmin', 'clr_nx', 'clr_ny', 'clr_scan_age_s', 'clr_npts',
+             'clr_brake_ax', 'clr_brake_ay', 'clr_vn',
+             'fuel_yaw', 'sent_yaw', 'gap_hold', 'clr_brake_urgent', 'clr_pos_off_m',
++            'clr_rear_mem_n', 'clr_rear_cap',
+         ])
+         rospy.loginfo(f"[FlightEnvelopeGuard] Diagnostic log: {log_path}")
+ 
+@@ -413,6 +417,22 @@
+         'clearance_cap_rise_mps', 'clearance_cap_alpha_up', 'clearance_cap_hyst_m',
+         'clearance_pos_lead_s', 'clearance_pos_blend_tau_s', 'clearance_ff_vel_rate',
+         'clearance_ff_jerk')
++    # 2026-11-18 rear: rear blind spot (Mid-360 pitched 20 deg nose-down: behind the vehicle the
++    # lowest ray is ~+13 deg, so a wall 0.45-0.85 m behind leaves no point in the z band). The
++    # defaults are neutral (= 17 Nov behaviour); the yaml turns the layers on. See clearance.py.
++    clearance_rear_cone_deg = 110.0      # |bearing| from the nose at which "rear" starts
++    clearance_rear_z_max_m = 0.15        # band top in the rear cone; <= z_max = off
++    clearance_rear_mem_s = 0.0           # s world-frame rear memory retention; 0 = off
++    clearance_rear_mem_voxel_m = 0.05    # m memory cell
++    clearance_rear_mem_radius_m = 2.0    # m kept around the vehicle
++    clearance_rear_mem_max = 4000        # cells, newest kept
++    clearance_rear_mem_clear_m = 0.10    # m a live return must lie beyond a cell to clear it
++    clearance_rear_cap_mps = 0.0         # m/s backward speed cap into a blind sector; 0 = off
++    clearance_rear_cap_deg = 110.0       # command direction this far off the heading = backward
++    _REAR_PARAMS = (
++        'clearance_rear_cone_deg', 'clearance_rear_z_max_m', 'clearance_rear_mem_s',
++        'clearance_rear_mem_voxel_m', 'clearance_rear_mem_radius_m', 'clearance_rear_mem_max',
++        'clearance_rear_mem_clear_m', 'clearance_rear_cap_mps', 'clearance_rear_cap_deg')
+ 
+     def _init_clearance_runtime(self):
+         """Runtime state of the wall-contact fixes (also called by the unit tests)."""
+@@ -440,6 +460,12 @@
+         self.ff_vel_sm = clr.VectorSmoother()
+         self.ff_acc_sm = clr.VectorSmoother()
+         self.ff_time = None
++        # 2026-11-18 rear runtime state
++        self.clearance_live_pts = np.zeros((0, 2))   # live crop of the last scan (before memories)
++        self.clr_rear_mem = clr.RearMemory()
++        self._rear_mem_last = None        # (stamp_s, (x, y, yaw)) of the last memory update
++        self.clr_rear_mem_n = 0           # remembered points merged into the last scan (diag)
++        self.clr_rear_cap = False         # backward cap applied on the last filter call (diag)
+ 
+     _DIAG_BASE_COLS = 24     # columns before the clr_* ones; short REJECT rows are padded to it
+ 
+@@ -461,14 +487,17 @@
+ 
+     def _diag_row(self, row, fuel_yaw='', sent_yaw='', gap_hold=0):
+         """Base columns (padded), clr_* fields, then (2026-11-17 smooth B) fuel_yaw, sent_yaw,
+-        gap_hold (1 = timer_cb hold publish), clr_brake_urgent, clr_pos_off_m."""
++        gap_hold (1 = timer_cb hold publish), clr_brake_urgent, clr_pos_off_m, and (2026-11-18
++        rear) clr_rear_mem_n, clr_rear_cap."""
+         row = list(row) + [''] * (self._DIAG_BASE_COLS - len(row))
+         off = getattr(self, 'clr_pos_off', None)
+         tail = [round(fuel_yaw, 4) if fuel_yaw != '' else '',
+                 round(sent_yaw, 4) if sent_yaw != '' else '',
+                 int(gap_hold),
+                 int(bool(getattr(self, 'clr_brake_urgent', False))),
+-                round(math.hypot(*off), 4) if off is not None else '']
++                round(math.hypot(*off), 4) if off is not None else '',
++                int(getattr(self, 'clr_rear_mem_n', 0)),           # 2026-11-18 rear
++                int(bool(getattr(self, 'clr_rear_cap', False)))]
+         self.diag_writer.writerow(row + self._clr_diag_fields() + tail)
+ 
+     def camera_to_world(self, xc, yc, zc):
+@@ -575,17 +604,60 @@
+         h = self.current_pose.pose.position.z if self.current_pose is not None else None
+         self.clearance_z_min_used = clr.effective_z_min(
+             self.clearance_z_min_m, h, self.clearance_low_alt_m)
+-        self.clearance_pts = clr.crop_scan(cloud_to_xyz(msg),
+-                                           body_half_m=self.clearance_body_half_m,
+-                                           z_min_m=self.clearance_z_min_used,
+-                                           z_max_m=self.clearance_z_max_m,
+-                                           r_min_m=self.clearance_r_min_m)
++        # 2026-11-18 rear: in the rear cone the band top is clearance_rear_z_max_m (crop_scan_rear;
++        # equal to crop_scan while that is <= z_max).
++        live = clr.crop_scan_rear(cloud_to_xyz(msg), math.radians(self.clearance_rear_cone_deg),
++                                  self.clearance_rear_z_max_m,
++                                  body_half_m=self.clearance_body_half_m,
++                                  z_min_m=self.clearance_z_min_used,
++                                  z_max_m=self.clearance_z_max_m,
++                                  r_min_m=self.clearance_r_min_m)
+         stamp = msg.header.stamp
+         self.clearance_scan_time = stamp if stamp.to_sec() > 0.0 else rospy.Time.now()
++        self._process_scan(live)
++
++    def _process_scan(self, live):
++        """Per-scan work after the crop: 1 s scan memory, 2026-11-18 rear memory, nearest point,
++        sectors. live: (M,2) cropped body-frame points of this scan (stamp already set)."""
++        self.clearance_live_pts = live
++        self.clearance_pts = live
+         self._remember_and_merge_scan()
++        self._rear_memory_merge()
+         self.clearance_near = clr.nearest_obstacle(self.clearance_pts)
+         self._update_sectors()
+ 
++    def _rear_memory_merge(self):
++        """2026-11-18 rear. Update the world-frame rear memory (clr.RearMemory) with this scan's
++        live in-band points at the LIO pose and append the remembered points for the rear-cone
++        bins the live scan has no point in. Reset on a pose jump (_pose_consistent), on a scan gap
++        over 1 s and without a pose. clearance_rear_mem_s <= 0 = off."""
++        mem = self.clr_rear_mem
++        self.clr_rear_mem_n = 0
++        pose = self._body_pose_c()
++        if self.clearance_rear_mem_s <= 0.0 or pose is None:
++            mem.reset()
++            self._rear_mem_last = None
++            return
++        mem.keep_s = self.clearance_rear_mem_s
++        mem.voxel_m = self.clearance_rear_mem_voxel_m
++        mem.radius_m = self.clearance_rear_mem_radius_m
++        mem.max_voxels = int(self.clearance_rear_mem_max)
++        mem.clear_margin_m = self.clearance_rear_mem_clear_m
++        mem.cone_rad = math.radians(self.clearance_rear_cone_deg)
++        mem.body_half_m = self.clearance_body_half_m
++        now_s = self.clearance_scan_time.to_sec()
++        last = self._rear_mem_last
++        if last is not None and (not 0.0 <= now_s - last[0] <= 1.0
++                                 or not self._pose_consistent(last[1], last[0], pose, now_s)):
++            mem.reset()
++        self._rear_mem_last = (now_s, pose)
++        live = self.clearance_live_pts
++        mem.update(live, pose, now_s)
++        extra = mem.points_body(pose, live, now_s)
++        self.clr_rear_mem_n = int(extra.shape[0])
++        if extra.shape[0]:
++            self.clearance_pts = np.concatenate([self.clearance_pts, extra], axis=0)
++
+     def _update_sectors(self):
+         """Per-scan sector obstacles. clearance_sectors (raw, d < slow_m) feed the clamp, brake,
+         accel cap and yaw cap exactly as before. 2026-11-17 smooth B: with clearance_cap_rise_mps
+@@ -733,12 +805,27 @@
+             cap_base = self.clearance_sectors_cap
+             r_slow_cap = self.clearance_slow_m + max(0.0, self.clearance_cap_hyst_m)
+         cap_sectors = clr.predict_sectors(cap_base, vm_b, self.clearance_lookahead_s)
++        # 2026-11-18 rear: backward-motion limit. A command more than clearance_rear_cap_deg off
++        # the heading into a sector with no live in-band data (and no remembered wall beyond
++        # slow_m there) gets a virtual cap sector: speed along it <= clearance_rear_cap_mps. Speed
++        # cap only (velocity FF, position lead, FF limiter); never the clamp, push or brake; not
++        # while a push is due (motion away from a wall inside hard_m is never capped).
++        r_push = self.clearance_hard_m + (self.clearance_release_m if self.clr_latched else 0.0)
++        rear_cap = []
++        if self.clearance_rear_cap_mps > 0.0 and self.clearance_near[0] >= r_push:
++            rear_cap = clr.rear_cap_sectors(
++                vel_b, getattr(self, 'clearance_live_pts', self.clearance_pts), self.clearance_pts,
++                self.clearance_hard_m, self.clearance_slow_m, self.clearance_gain,
++                self.clearance_rear_cap_mps, math.cos(math.radians(self.clearance_rear_cap_deg)))
++        self.clr_rear_cap = bool(rear_cap)
++        if rear_cap:
++            cap_sectors = list(cap_sectors) + rear_cap
+         cmd_o, vel_o, code = clr.apply_clearance(
+             self.clearance_pts, cmd_b, vel_b,
+             self.clearance_hard_m, r_slow_cap, self.clearance_gain,
+             near=self.clearance_near, sectors=cap_sectors,
+             release_m=self.clearance_release_m, latched=self.clr_latched)
+-        self._clr_pos_ctx = (c, s, cap_sectors, vel_b, r_slow_cap, sectors)
++        self._clr_pos_ctx = (c, s, cap_sectors, vel_b, r_slow_cap, list(sectors) + rear_cap)
+         self.clr_latched = code == clr.CODE_PUSH      # only the push is latched (doors stay passable)
+         self.clr_near_wall = self.clearance_near[0] < self.clearance_yaw_cap_m
+         if code is not None:
+@@ -875,7 +962,9 @@
+         return px, py
+ 
+     def _world_sectors(self):
+-        """Raw sector walls (d < slow_m) of the last filter call with normals in world axes."""
++        """Raw sector walls (d < slow_m) of the last filter call with normals in world axes, plus
++        (2026-11-18 rear) the virtual backward-cap sector when it applied, so the FF limiter passes
++        that slow-down at once like any other protective change."""
+         ctx = getattr(self, '_clr_pos_ctx', None)
+         if ctx is None:
+             return []
+@@ -922,14 +1011,15 @@
+             return xw, yw          # on the ground / not flying: the pre-flight stream is untouched
+         # Own state: a hold call must not touch the FUEL path's latch / near-wall / brake state.
+         keep = (self.clr_latched, self.clr_near_wall, self.clr_brake_w, self.clr_diag_brake,
+-                self._clr_brake_ctx, getattr(self, '_clr_pos_ctx', None))
++                self._clr_brake_ctx, getattr(self, '_clr_pos_ctx', None),
++                getattr(self, 'clr_rear_cap', False))
+         self.clr_latched = self.clr_hold_latched
+         try:
+             xw2, yw2, _, _, _, _, _ = self._clearance_filter(pose_w, xw, yw, 0.0, 0.0)
+             self.clr_hold_latched = self.clr_latched
+         finally:
+             (self.clr_latched, self.clr_near_wall, self.clr_brake_w, self.clr_diag_brake,
+-             self._clr_brake_ctx, self._clr_pos_ctx) = keep
++             self._clr_brake_ctx, self._clr_pos_ctx, self.clr_rear_cap) = keep
+         # A push must not move the hold point past the world envelope.
+         xw2 = min(max(xw2, self.eff_xw_min), self.eff_xw_max)
+         yw2 = min(max(yw2, self.eff_yw_min), self.eff_yw_max)
+--- a/catkin_ws/src/nidar_safety/test/test_clearance.py
++++ b/catkin_ws/src/nidar_safety/test/test_clearance.py
+@@ -593,5 +593,132 @@
+                                                       0.1), (0.4, 0.3))
+ 
+ 
++class RearBlindSpotTest(unittest.TestCase):
++    """2026-11-18 rear: crop_scan_rear, RearMemory, rear_cap_sectors."""
++
++    @staticmethod
++    def wall_x(x, y0=-1.0, y1=1.0, n=81):
++        y = np.linspace(y0, y1, n)
++        return np.stack([np.full_like(y, x), y], axis=1)
++
++    def test_crop_scan_rear_raises_band_only_behind(self):
++        pts = np.array([[-0.7, 0.0, 0.20],     # behind, above 0.15: kept with rear top 0.30
++                        [0.7, 0.0, 0.20],      # ahead, above 0.15: dropped
++                        [-0.7, 0.0, 0.32],     # behind, above 0.30: dropped
++                        [-0.3, -0.6, 0.20],    # 117 deg off the nose: rear
++                        [-0.1, 0.6, 0.20],     # 99 deg: not rear
++                        [-0.7, 0.0, 0.0]])     # in the normal band
++        out = clr.crop_scan_rear(pts, math.radians(110), 0.30)
++        self.assertEqual(sorted(map(tuple, np.round(out, 3))),
++                         sorted([(-0.7, 0.0), (-0.3, -0.6), (-0.7, 0.0)]))
++        # neutral: identical to crop_scan
++        np.testing.assert_array_equal(clr.crop_scan_rear(pts, math.radians(110), 0.15),
++                                      clr.crop_scan(pts))
++        self.assertEqual(clr.crop_scan_rear(np.zeros((0, 3)), 2.0, 0.3).shape, (0, 2))
++
++    def test_memory_holds_wall_seen_ahead_once_behind(self):
++        m = clr.RearMemory(keep_s=20.0)
++        m.update(self.wall_x(0.8), (0.0, 0.0, 0.0), 0.0)        # wall 0.8 m ahead (world x 0.8)
++        self.assertGreater(m.size(), 20)
++        # turned around (yaw pi): the wall is 0.8 m behind; live scan sees nothing there
++        live = self.wall_x(1.5)[:0]
++        pts = m.points_body((0.0, 0.0, math.pi), live, 1.0)
++        self.assertGreater(pts.shape[0], 20)
++        d, n = clr.nearest_obstacle(pts)
++        self.assertAlmostEqual(d, 0.8, delta=0.03)
++        self.assertGreater(n[0], 0.9)                             # push away = forward
++        # not facing it: nothing from memory ahead (only the rear cone is served)
++        self.assertEqual(m.points_body((0.0, 0.0, 0.0), live, 1.0).shape[0], 0)
++
++    def test_memory_never_overrides_live_bins(self):
++        m = clr.RearMemory(keep_s=20.0)
++        m.update(self.wall_x(0.8), (0.0, 0.0, 0.0), 0.0)
++        live = -self.wall_x(0.8)               # live sees the same wall behind: memory not needed
++        self.assertEqual(m.points_body((0.0, 0.0, math.pi), live, 1.0).shape[0], 0)
++
++    def test_memory_expires(self):
++        m = clr.RearMemory(keep_s=20.0)
++        m.update(self.wall_x(0.8), (0.0, 0.0, 0.0), 0.0)
++        empty = np.zeros((0, 2))
++        self.assertGreater(m.points_body((0.0, 0.0, math.pi), empty, 19.9).shape[0], 0)
++        self.assertEqual(m.points_body((0.0, 0.0, math.pi), empty, 20.1).shape[0], 0)
++        m.update(empty, (0.0, 0.0, math.pi), 20.1)
++        self.assertEqual(m.size(), 0)
++
++    def test_memory_cleared_when_seen_through(self):
++        m = clr.RearMemory(keep_s=20.0)
++        m.update(self.wall_x(0.8, -0.2, 0.2, 17), (0.0, 0.0, 0.0), 0.0)
++        n0 = m.size()
++        # the same bearings now return 1.6 m: the 0.8 m cells are free
++        m.update(self.wall_x(1.6, -0.4, 0.4, 33), (0.0, 0.0, 0.0), 0.1)
++        self.assertGreater(m.n_cleared, 0.8 * n0)
++        far = m.xy[:, 0] > 1.2
++        self.assertEqual(int((~far).sum()), 0)
++        # a nearer live return (occluder) does not clear what is behind it
++        m.update(self.wall_x(0.5, -0.4, 0.4, 33), (0.0, 0.0, 0.0), 0.2)
++        self.assertGreater(int((m.xy[:, 0] > 1.2).sum()), 0)
++
++    def test_memory_bounded_radius_and_size(self):
++        m = clr.RearMemory(keep_s=20.0, radius_m=2.0, max_voxels=50)
++        m.update(self.wall_x(1.0, -1.5, 1.5, 301), (0.0, 0.0, 0.0), 0.0)
++        self.assertLessEqual(m.size(), 50)
++        m = clr.RearMemory(keep_s=20.0, radius_m=2.0)
++        m.update(self.wall_x(1.0), (0.0, 0.0, 0.0), 0.0)
++        m.update(np.zeros((0, 2)), (-3.0, 0.0, 0.0), 0.1)          # moved 3 m away
++        self.assertEqual(m.size(), 0)
++
++    def test_memory_one_point_per_voxel(self):
++        m = clr.RearMemory(keep_s=20.0, voxel_m=0.05)
++        w = self.wall_x(0.8, -0.5, 0.5, 1001)                        # 1 mm spacing
++        m.update(w, (0.0, 0.0, 0.0), 0.0)
++        self.assertLessEqual(m.size(), 22)
++        m.update(w, (0.0, 0.0, 0.0), 0.1)                           # re-observed: no growth
++        self.assertLessEqual(m.size(), 22)
++        self.assertTrue(np.all(m.t == 0.1))
++
++    def test_memory_reset_and_off(self):
++        m = clr.RearMemory(keep_s=20.0)
++        m.update(self.wall_x(0.8), (0.0, 0.0, 0.0), 0.0)
++        m.reset()
++        self.assertEqual(m.size(), 0)
++        m.keep_s = 0.0
++        m.update(self.wall_x(0.8), (0.0, 0.0, 0.0), 0.0)
++        self.assertEqual(m.size(), 0)
++        m.keep_s = 20.0
++        m.update(self.wall_x(0.8), None, 0.0)
++        self.assertEqual(m.size(), 0)
++
++    COS110 = math.cos(math.radians(110))
++
++    def cap(self, vel, live=np.zeros((0, 2)), mem=np.zeros((0, 2))):
++        return clr.rear_cap_sectors(vel, live, mem, 0.40, 0.85, 1.2, 0.25, self.COS110)
++
++    def test_rear_cap_blind_backward_only(self):
++        r = self.cap((-0.6, 0.0))
++        self.assertEqual(len(r), 1)
++        v = clr.cap_velocity_sectors((-0.6, 0.0), r, 0.40, 0.85, 1.2)
++        self.assertAlmostEqual(v[0], -0.25, places=6)
++        self.assertAlmostEqual(v[1], 0.0, places=6)
++        v = clr.cap_velocity_sectors((-0.6, 0.3), self.cap((-0.6, 0.3)), 0.40, 0.85, 1.2)
++        self.assertAlmostEqual(math.hypot(*v), 0.25, places=6)   # along the command direction
++        self.assertEqual(self.cap((0.6, 0.0)), [])                # forward
++        self.assertEqual(self.cap((0.0, 0.6)), [])                # sideways (90 deg)
++        self.assertEqual(self.cap((-0.2, 0.6)), [])               # 108 deg: below the threshold
++        self.assertEqual(self.cap((-0.2, 0.0)), [])               # already slow
++        self.assertEqual(clr.rear_cap_sectors((-0.6, 0), [], [], 0.4, 0.85, 1.2, 0.0,
++                                              self.COS110), [])    # off
++
++    def test_rear_cap_not_when_seen_or_confirmed(self):
++        behind = -self.wall_x(1.2, -0.2, 0.2, 9)                     # live in-band points 1.2 m behind
++        self.assertEqual(self.cap((-0.6, 0.0), live=behind), [])
++        mem_far = -self.wall_x(1.2, -0.2, 0.2, 9)
++        self.assertEqual(self.cap((-0.6, 0.0), mem=mem_far), [])     # memory: wall beyond slow
++        mem_near = -self.wall_x(0.7, -0.2, 0.2, 9)
++        self.assertEqual(len(self.cap((-0.6, 0.0), mem=mem_near)), 1)
++        # live points in another (side) sector do not count
++        side = np.array([[0.0, 0.5], [0.05, 0.5], [0.1, 0.5]])
++        self.assertEqual(len(self.cap((-0.6, 0.0), live=side)), 1)
++
++
+ if __name__ == '__main__':
+     unittest.main()
+--- a/catkin_ws/src/nidar_safety/test/test_flight_envelope_guard.py
++++ b/catkin_ws/src/nidar_safety/test/test_flight_envelope_guard.py
+@@ -730,14 +730,14 @@
+         g.clearance_scan_time = rospy.Time.from_sec(self.t - 0.1)
+         g.fuel_cb(self.cmd(0.0, 0.3, 1.5))
+         row = rows[-1]
+-        self.assertEqual(len(row), 37)                     # 2026-11-17 smooth B: was 32
++        self.assertEqual(len(row), 39)                     # 2026-11-18 rear: was 37 (smooth B: 32)
+         self.assertAlmostEqual(row[24], 0.80, places=3)
+         self.assertAlmostEqual(row[25], -1.0, places=3)    # away from the wall: body -x
+         self.assertAlmostEqual(row[26], 0.0, places=3)
+         self.assertAlmostEqual(row[27], 0.1, places=3)
+         self.assertEqual(row[28], 81)
+         g._diag_row([1.0, 'REJECT', 'X'])                  # short rows are padded, clr at the end
+-        self.assertEqual(len(rows[-1]), 37)                # 2026-11-17 smooth B: was 32
++        self.assertEqual(len(rows[-1]), 39)                # 2026-11-18 rear: was 37 (smooth B: 32)
+         self.assertEqual(rows[-1][3:24], [''] * 21)
+         self.assertEqual(rows[-1][28], 81)
+ 
+@@ -950,7 +950,7 @@
+         self.set_vel(0.5)
+         g.fuel_cb(self.cmd(0.0, 0.0, 1.5))
+         row = rows[-1]
+-        self.assertEqual(len(row), 37)                          # 2026-11-17 smooth B: was 32
++        self.assertEqual(len(row), 39)                          # 2026-11-18 rear: was 37 (smooth B: 32)
+         self.assertAlmostEqual(row[29], -0.25 / 0.46, places=3)     # clr_brake_ax (camera_init x)
+         self.assertAlmostEqual(row[30], 0.0, places=3)
+         self.assertAlmostEqual(row[31], 0.5, places=3)              # clr_vn
+@@ -1258,7 +1258,7 @@
+     GUARD_YAML = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..',
+                               'nidar_config', 'config', 'flight_envelope_guard.yaml')
+ 
+-    def smooth_on(self, smooth=True):
++    def smooth_on(self, smooth=True, rear=False):
+         """Shipped config (generated flight_envelope_guard.yaml): hard 0.40 / slow 0.85 etc.,
+         and with smooth=True the 2026-11-17 smoothing parameters too (False: 12 Nov defaults)."""
+         import yaml
+@@ -1271,6 +1271,9 @@
+         if smooth:
+             for k in feg.FlightEnvelopeGuard._SMOOTH_B_PARAMS:
+                 setattr(g, k, cfg[k])
++        if rear:                                    # 2026-11-18 rear
++            for k in feg.FlightEnvelopeGuard._REAR_PARAMS:
++                setattr(g, k, cfg[k])
+         return cfg
+ 
+     def scan_pts(self, pts):
+@@ -1295,12 +1298,14 @@
+                 out.append(np.stack([s, np.full_like(s, d)], axis=1))
+         return np.concatenate(out)
+ 
+-    def closed_loop(self, fuel, walls_fn, v0, steps, px4=True, noise=0.0, vnoise=0.0, seed=1):
++    def closed_loop(self, fuel, walls_fn, v0, steps, px4=True, noise=0.0, vnoise=0.0, seed=1,
++                    scan_fn=None):
+         """Guard in the loop with a PX4-like vehicle at 100 Hz (yaw 0: body x = world +y, body
+         left = world -x). PX4 model: v_sp = v_ff + MPC_XY_P 0.95 (p_sp - p),
+         a = a_ff + MPC_XY_VEL_P_ACC 1.8 (v_sp - v), |a| <= 4.6 (25 deg tilt), 0.05 s attitude
+         lag. px4=False: the vehicle realises only the guard's acceleration feed-forward
+         (worst case for the brake: no velocity loop, no velocity cap). Scans at 10 Hz.
++        scan_fn(p): optional scan source instead of scan_pts(walls_body(...)) (2026-11-18 rear).
+         Returns dict(dmin, sent (N,2 world xy), brake_x (world x of clr_brake_w), acc (N,2))."""
+         g = self.g
+         rng = np.random.default_rng(seed)
+@@ -1315,7 +1320,10 @@
+             walls = walls_fn(p)
+             dmin = min(dmin, min(d for _, d in walls))
+             if i % 10 == 0:
+-                self.scan_pts(self.walls_body(walls, rng, noise))
++                if scan_fn is None:
++                    self.scan_pts(self.walls_body(walls, rng, noise))
++                else:
++                    scan_fn(p)
+             pf, vf = fuel(i * 0.01, p)
+             m = self.cmd(pf[0], pf[1], 1.5)
+             m.velocity.x, m.velocity.y = vf[1], -vf[0]
+@@ -1363,18 +1371,20 @@
+         self.assertLess(jerk(smooth['acc']), 0.2 * jerk(legacy['acc']))
+         self.assertGreater(smooth['dmin'], 0.40)
+ 
+-    def approach(self, smooth, v0, angle_deg=0.0, px4=True, wall_y=1.33):
++    def approach(self, smooth, v0, angle_deg=0.0, px4=True, wall_y=1.33, rear=None):
+         """Straight at a wall (world y = wall_y) at v0, FUEL keeps commanding v0 and a point
+-        0.5 m further on (it ignores the wall)."""
++        0.5 m further on (it ignores the wall). rear (2026-11-18): None = old scan path;
++        False / True = scans through _process_scan (both memories) with the rear layers off / on."""
+         self.setUp()
+-        self.smooth_on(smooth)
++        self.smooth_on(smooth, rear=bool(rear))
+         a = math.radians(angle_deg)
+         u = np.array([math.sin(a), math.cos(a)])
+ 
+         def fuel(t, p):
+             return tuple(p + 0.5 * u), tuple(v0 * u)
+-        return self.closed_loop(fuel, lambda p: [('front', wall_y - p[1])], tuple(v0 * u), 500,
+-                                px4=px4)
++        walls = lambda p: [('front', wall_y - p[1])]
++        scan_fn = None if rear is None else (lambda p: self.scan_live(self.walls_body(walls(p))))
++        return self.closed_loop(fuel, walls, tuple(v0 * u), 500, px4=px4, scan_fn=scan_fn)
+ 
+     def test_smooth_stops_before_hard_m_at_1mps(self):
+         for v0 in (0.6, 1.0, 1.1):
+@@ -1589,7 +1599,7 @@
+         m.yaw = 0.4
+         g.fuel_cb(m)
+         row = rows[-1]
+-        self.assertEqual(len(row), 37)
++        self.assertEqual(len(row), 39)                             # 2026-11-18 rear: was 37
+         self.assertAlmostEqual(row[32], 0.4)                       # fuel_yaw
+         self.assertAlmostEqual(row[33], self.all_sent[-1].yaw, places=4)   # sent_yaw (slewed)
+         self.assertEqual(row[34], 0)                               # not a gap hold
+@@ -1601,5 +1611,173 @@
+         self.assertEqual(row[32], '')
+ 
+ 
++    # -- 2026-11-18 rear: rear blind spot ------------------------------------------------------
++    def pose_yaw(self, xw, yw, zw, yaw_c):
++        """Pose at world (xw, yw, zw) with camera_init yaw yaw_c (0: nose = world +y)."""
++        self.pose(yw, -xw, zw)
++        q = self.g.current_pose.pose.orientation
++        q.z, q.w = math.sin(yaw_c / 2.0), math.cos(yaw_c / 2.0)
++
++    def scan_live(self, pts):
++        """One scan of (already cropped) live points through the guard's per-scan path."""
++        g = self.g
++        g.clearance_scan_time = rospy.Time.from_sec(self.t)
++        g._process_scan(np.asarray(pts, dtype=float).reshape(-1, 2))
++
++    def scan_rear_wall(self, p, yaw_c, wall_yw, vis_r=0.45):
++        """Live scan of a wall along world y = wall_yw (x in [-1.5, 1.5]) from world p, nose at
++        camera yaw yaw_c, as the pitched Mid-360 sees it: in the rear cone (|bearing| >= 110 deg)
++        only within vis_r (band top 0.15 m: ~0.45 m), crop 0.20-2.0 m, body box 0.12 m."""
++        xs = np.linspace(-1.5, 1.5, 121)
++        wc = np.stack([np.full_like(xs, wall_yw) - p[1], -(xs - p[0])], axis=1)   # camera, rel.
++        c, s = math.cos(yaw_c), math.sin(yaw_c)
++        b = np.stack([c * wc[:, 0] + s * wc[:, 1], -s * wc[:, 0] + c * wc[:, 1]], axis=1)
++        r = np.hypot(b[:, 0], b[:, 1])
++        rear = b[:, 0] <= r * math.cos(math.radians(110))
++        keep = (r >= 0.20) & (r <= 2.0) & (~rear | (r <= vis_r))
++        self.scan_live(b[keep])
++
++    def see_then_turn(self, wall_yw):
++        """Facing the wall (yaw pi), then a 180 deg turn at 1 rad/s to yaw 0 (wall behind)."""
++        self.set_vel(0.0, 0.0)
++        for k in range(36):
++            self.t += 0.1
++            yaw = math.pi - min(k * 0.1, math.pi)
++            self.pose_yaw(0.0, 0.0, 1.5, yaw)
++            self.set_vel(0.0, 0.0)
++            self.scan_rear_wall((0.0, 0.0), yaw, wall_yw)
++
++    def rear_approach(self, mem=True, cap=False, v0=0.6, d0=1.3):
++        """Backward (world -y, nose +y) at v0 toward a wall d0 behind, FUEL ignoring it; the
++        wall was seen ahead before a 180 deg turn. Shipped yaml with the rear layers; the 2D scan
++        emulates the band top 0.15 (rear_z_max not modelled here)."""
++        self.setUp()
++        self.smooth_on(True, rear=True)
++        g = self.g
++        if not mem:
++            g.clearance_rear_mem_s = 0.0
++        if not cap:
++            g.clearance_rear_cap_mps = 0.0
++        self.see_then_turn(-d0)
++        u = np.array([0.0, -1.0])
++
++        def fuel(t, p):
++            return tuple(p + 0.5 * u), tuple(v0 * u)
++        return self.closed_loop(fuel, lambda p: [('rear', p[1] + d0)], tuple(v0 * u), 600,
++                                scan_fn=lambda p: self.scan_rear_wall(p, 0.0, -d0))
++
++    def test_rear_shipped_yaml_turns_layers_on(self):
++        cfg = self.smooth_on(True, rear=True)
++        self.assertGreater(cfg['clearance_rear_mem_s'], 0.0)
++        self.assertGreater(cfg['clearance_rear_cap_mps'], 0.0)
++        self.assertLess(cfg['clearance_rear_cap_mps'],
++                        cfg['clearance_gain'] * (cfg['clearance_slow_m'] - cfg['clearance_hard_m']))
++        self.assertGreater(cfg['clearance_rear_z_max_m'], cfg['clearance_z_max_m'])
++        self.assertEqual((cfg['clearance_hard_m'], cfg['clearance_slow_m']), (0.40, 0.85))
++
++    def test_rear_backward_approach_to_wall_seen_earlier_stops(self):
++        for v0 in (0.6, 1.0):
++            r = self.rear_approach(mem=True, v0=v0)
++            self.assertGreater(r['dmin'], 0.40, msg='memory on, v0=%.1f' % v0)
++            self.assertGreater(self.g.clr_rear_mem_n, 0)
++        # the blind spot itself: without the memory the guard sees the wall only inside 0.45 m
++        self.assertLess(self.rear_approach(mem=False, v0=1.0)['dmin'], 0.40)
++
++    def test_rear_cap_alone_slows_blind_backward_approach(self):
++        # memory off, only the backward cap: 0.25 m/s into the blind sector, braked in time
++        r = self.rear_approach(mem=False, cap=True, v0=1.0)
++        self.assertGreater(r['dmin'], 0.40)
++
++    def test_rear_memory_expires_and_resets(self):
++        g = self.g
++        self.smooth_on(True, rear=True)
++        self.see_then_turn(-0.8)
++        self.assertGreater(g.clr_rear_mem_n, 0)
++        n_keep = int(g.clearance_rear_mem_s * 10) + 5        # scans past the retention
++        for _ in range(n_keep):
++            self.t += 0.1
++            self.pose_yaw(0.0, 0.0, 1.5, 0.0)
++            self.scan_rear_wall((0.0, 0.0), 0.0, -0.8)
++        self.assertEqual(g.clr_rear_mem_n, 0)
++        self.assertEqual(g.clr_rear_mem.size(), 0)
++        # pose jump (LIO reset): memory dropped at once
++        self.see_then_turn(-0.8)
++        self.assertGreater(g.clr_rear_mem.size(), 0)
++        self.t += 0.1
++        self.pose_yaw(0.0, 0.6, 1.5, 0.0)                     # 0.6 m in 0.1 s at rest
++        self.scan_rear_wall((0.0, 0.6), 0.0, -0.8)
++        self.assertEqual(g.clr_rear_mem_n, 0)
++        self.assertEqual(g.clr_rear_mem.size(), 0)
++        # scan gap over 1 s: dropped too
++        self.see_then_turn(-0.8)
++        self.t += 1.5
++        self.pose_yaw(0.0, 0.0, 1.5, 0.0)
++        self.scan_rear_wall((0.0, 0.0), 0.0, -0.8)
++        self.assertEqual(g.clr_rear_mem_n, 0)
++        # off: nothing stored
++        g.clearance_rear_mem_s = 0.0
++        self.see_then_turn(-0.8)
++        self.assertEqual(g.clr_rear_mem.size(), 0)
++
++    def fuel_once(self, vxw, vyw):
++        """One FUEL command at the vehicle (0, 0) with world velocity (vxw, vyw); returns the sent
++        world velocity."""
++        m = self.cmd(0.5 * vxw, 0.5 * vyw, 1.5)
++        m.velocity.x, m.velocity.y = vyw, -vxw
++        self.g.fuel_cb(m)
++        t = self.all_sent[-1]
++        return -t.velocity.y, t.velocity.x
++
++    def rear_cap_setup(self, pts):
++        self.smooth_on(True, rear=True)
++        self.g.clearance_rear_mem_s = 0.0
++        self.g.last_vision_time = self.g.last_range_time = rospy.Time.from_sec(self.t)
++        self.world_pose(0.0, 0.0, 1.5)
++        self.set_vel(0.0, 0.0)
++        self.scan_live(pts)
++
++    def test_rear_cap_only_blind_sectors_backward(self):
++        g = self.g
++        self.rear_cap_setup(np.zeros((0, 2)))                 # nothing in band anywhere
++        vx, vy = self.fuel_once(0.0, -0.6)                     # backward (nose = world +y)
++        self.assertTrue(g.clr_rear_cap)
++        self.assertGreaterEqual(vy, -g.clearance_rear_cap_mps - 1e-6)
++        self.assertAlmostEqual(vx, 0.0, places=6)
++        self.setUp()
++        self.rear_cap_setup(np.zeros((0, 2)))
++        vx, vy = self.fuel_once(0.0, 0.6)                      # forward: untouched
++        self.assertFalse(self.g.clr_rear_cap)
++        self.assertAlmostEqual(vy, 0.6, places=6)
++        self.setUp()
++        self.rear_cap_setup(np.zeros((0, 2)))
++        vx, vy = self.fuel_once(-0.6, 0.0)                     # sideways (90 deg): untouched
++        self.assertFalse(self.g.clr_rear_cap)
++        self.assertAlmostEqual(vx, -0.6, places=6)
++        # rear sector seen live (points 1.2 m behind, beyond slow_m): no cap
++        self.setUp()
++        behind = np.stack([np.full(9, -1.2), np.linspace(-0.2, 0.2, 9)], axis=1)
++        self.rear_cap_setup(behind)
++        vx, vy = self.fuel_once(0.0, -0.6)
++        self.assertFalse(self.g.clr_rear_cap)
++        self.assertAlmostEqual(vy, -0.6, places=6)
++
++    def test_rear_cap_never_on_push(self):
++        # inside hard_m of a wall ahead: the push and any motion away are never rear-capped
++        ahead = np.stack([np.full(41, 0.35), np.linspace(-0.5, 0.5, 41)], axis=1)
++        self.rear_cap_setup(ahead)
++        vx, vy = self.fuel_once(0.0, -0.6)
++        self.assertFalse(self.g.clr_rear_cap)
++        self.assertAlmostEqual(vy, -0.6, places=6)
++
++    def test_rear_layers_no_effect_on_forward_flight(self):
++        for v0, ang in ((0.6, 0.0), (1.0, 0.0), (1.0, 30.0)):
++            off = self.approach(True, v0, ang, rear=False)
++            on = self.approach(True, v0, ang, rear=True)
++            np.testing.assert_allclose(on['sent'], off['sent'], atol=1e-9)
++            np.testing.assert_allclose(on['acc'], off['acc'], atol=1e-9)
++            self.assertEqual(on['dmin'], off['dmin'])
++            self.assertGreater(on['dmin'], 0.40)
++
++
+ if __name__ == '__main__':
+     unittest.main()
+--- a/catkin_ws/src/nidar_config/config/flight_envelope_guard.yaml
++++ b/catkin_ws/src/nidar_config/config/flight_envelope_guard.yaml
+@@ -106,6 +106,16 @@
+   clearance_pos_blend_tau_s: 0.25
+   clearance_ff_vel_rate: 1.5
+   clearance_ff_jerk: 3.0
++  # 2026-11-18 rear: rear blind spot (GENERATED from nidar/guard/clearance by apply_mission_config.py)
++  clearance_rear_cone_deg: 110.0
++  clearance_rear_z_max_m: 0.3
++  clearance_rear_mem_s: 20.0
++  clearance_rear_mem_voxel_m: 0.05
++  clearance_rear_mem_radius_m: 2.0
++  clearance_rear_mem_max: 4000
++  clearance_rear_mem_clear_m: 0.1
++  clearance_rear_cap_mps: 0.25
++  clearance_rear_cap_deg: 110.0
+   # Acceleration feed-forward limits (GENERATED from nidar/guard by apply_mission_config.py)
+   max_accel_ff_xy: 1.0
+   max_accel_ff_z: 0.5
+--- a/catkin_ws/src/nidar_config/config/mission_config.yaml
++++ b/catkin_ws/src/nidar_config/config/mission_config.yaml
+@@ -923,6 +923,20 @@
+       pos_blend_tau_s: 0.25     # s blend of the sent position (no PUSH/CLAMP jumps); 0 = off
+       ff_vel_rate: 1.5          # m/s^2 max change of the velocity FF, except toward safety; 0 = off
+       ff_jerk: 3.0              # m/s^3 max change of the accel FF, except toward safety; 0 = off
++      # 2026-11-18 rear: rear blind spot. The Mid-360 is pitched 20 deg nose-down, so behind the
++      # vehicle its lowest ray is ~+13 deg and a wall 0.45-0.85 m behind leaves NO point in the
++      # z band above (run 20261117_184516: strike flying backwards, guard read 0.72-0.79 m).
++      # Rollback notes: PLANNING_DOCS/patches/2026-11-18_rear/rear_notes.md. Neutral values
++      # (17 Nov behaviour): rear_z_max_m 0.15, rear_mem_s 0, rear_cap_mps 0.
++      rear_cone_deg: 110.0      # |bearing| from the nose at which "rear" starts (band top + memory)
++      rear_z_max_m: 0.30        # band top in the rear cone (vertical walls: upper part => wall below)
++      rear_mem_s: 20.0          # s world-frame (LIO) memory of in-band points, used only in rear bins
++      rear_mem_voxel_m: 0.05    # m memory cell (one measured point kept per cell)
++      rear_mem_radius_m: 2.0    # m memory kept around the vehicle
++      rear_mem_max: 4000        # cells kept at most (newest)
++      rear_mem_clear_m: 0.10    # m a live return must lie beyond a cell to clear it (seen through)
++      rear_cap_mps: 0.25        # m/s backward speed cap into a sector with no in-band data; 0 = off
++      rear_cap_deg: 110.0       # command direction this far off the heading = backward
+ 
+   # ---------------------------------------------------------------------------
+   # SURVIVOR DETECTION  (Phase 4)
+--- a/catkin_ws/src/nidar_config/scripts/apply_mission_config.py
++++ b/catkin_ws/src/nidar_config/scripts/apply_mission_config.py
+@@ -893,12 +893,17 @@
+     e.sub(r'^\s*clearance_release_m:\s*([0-9.]+)', cl['release_m'], 'clearance_release_m')
+     e.sub(r'^\s*clearance_yaw_rate_max:\s*([0-9.]+)', cl['yaw_rate_max'], 'clearance_yaw_rate_max')
+     e.sub(r'^\s*clearance_yaw_cap_m:\s*([0-9.]+)', cl['yaw_cap_m'], 'clearance_yaw_cap_m')
+-    # 2026-11-17 smooth B keys (all optional in mission_config.yaml; absent = left as is).
++    # 2026-11-17 smooth B and 2026-11-18 rear keys (all optional in mission_config.yaml;
++    # absent = left as is).
+     for key in ('brake_v_dead', 'brake_dead_s_m', 'brake_a_on', 'brake_a_full', 'brake_t_lag_s',
+                 'brake_tau_s', 'brake_jerk_on', 'brake_jerk_off', 'brake_urgent_ttc_s',
+                 'brake_ahead_cos0', 'brake_ahead_cos1', 'accel_ramp', 'cap_rise_mps',
+                 'cap_alpha_up', 'cap_hyst_m', 'pos_lead_s', 'pos_blend_tau_s', 'ff_vel_rate',
+-                'ff_jerk'):
++                'ff_jerk',
++                # 2026-11-18 rear keys (optional as well)
++                'rear_cone_deg', 'rear_z_max_m', 'rear_mem_s', 'rear_mem_voxel_m',
++                'rear_mem_radius_m', 'rear_mem_max', 'rear_mem_clear_m', 'rear_cap_mps',
++                'rear_cap_deg'):
+         if key not in cl:
+             continue
+         val = str(bool(cl[key])).lower() if isinstance(cl[key], bool) else cl[key]

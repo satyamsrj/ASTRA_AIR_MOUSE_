@@ -1,0 +1,153 @@
+--- a/catkin_ws/src/nidar_mission_bt/scripts/mission_bt_node.py
++++ b/catkin_ws/src/nidar_mission_bt/scripts/mission_bt_node.py
+@@ -409,7 +409,9 @@
+     def tick(self, _evt):
+         w0 = time.perf_counter()
+         self.c.now = self.t()
+-        self.c.update_pilot(self.ctx.pad_z)
++        out = self.ctx.out
++        self.c.update_pilot(self.ctx.pad_z, self.ctx.mode_land_requested or
++                            getattr(out, 'land_wanted', False) or getattr(out, 'land_accepted', False))
+         try:
+             self.tree.root.tick_once()  # BehaviourTree.tick() would also walk the tree for visitors
+             self.tick_guard.ok()
+--- a/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/behaviours.py
++++ b/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/behaviours.py
+@@ -400,7 +400,7 @@
+ 
+     def update(self):
+         ctx, c, p = self.ctx, self.ctx.c, self.ctx.p
+-        c.update_pilot(ctx.pad_z)
++        c.update_pilot(ctx.pad_z, ctx.mode_land_requested)
+         if ctx.safety_reason is None and not ctx.complete:
+             ms = c.mission_s()
+             airborne = c.armed and c.pose is not None and ctx.pad_z is not None and \
+@@ -552,7 +552,7 @@
+     def update(self):
+         self.enter_phase()
+         ctx, c, p = self.ctx, self.ctx.c, self.ctx.p
+-        c.update_pilot(ctx.pad_z)
++        c.update_pilot(ctx.pad_z, ctx.mode_land_requested)
+         confirm_touchdown(ctx)
+         if self.descend and not ctx.complete:
+             if self.braking:
+@@ -806,7 +806,7 @@
+     def update(self):
+         self.enter_phase()
+         c, p = self.ctx.c, self.ctx.p
+-        c.update_pilot(self.ctx.pad_z)
++        c.update_pilot(self.ctx.pad_z, self.ctx.mode_land_requested)
+         if self.watch.check():
+             return Status.SUCCESS       # AUTO.LAND requested: hand over to LandAndConfirm
+         d = c.dist_to_pad()
+--- a/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/cache.py
++++ b/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/cache.py
+@@ -42,6 +42,7 @@
+         self.note_cb = None           # set by MissionContext: logs one note
+         self.mode = ''
+         self.pilot_latched = False
++        self.offboard_seen = False    # OFFBOARD was active this flight (AUTO.TAKEOFF precedes it)
+         self.rc_t = None
+         self.armed_since = None       # mission clock anchor (EDM: first armed report)
+         self.landed_state = 0         # mavros ExtendedState.landed_state (1 = on ground)
+@@ -115,8 +116,11 @@
+             self.armed_since = t
+         self.armed = armed
+         self.mode = mode
++        if armed and mode == 'OFFBOARD':
++            self.offboard_seen = True
+         if not armed:
+             self.pilot_latched = False
++            self.offboard_seen = False
+ 
+     def _freeze_floor(self, t):
+         """Arming: freeze the floor reading (median of the last ~2 s of on-ground samples)."""
+@@ -159,13 +163,21 @@
+     def rc_present(self):
+         return self.rc_t is not None and self.now - self.rc_t <= 1.0
+ 
+-    def update_pilot(self, pad_z):
++    def update_pilot(self, pad_z, land_requested=False):
+         """A pilot who takes the sticks wins for the rest of the flight (latched until disarm):
+         autonomy then changes no mode, forces no disarm and cuts no vision. Only a real takeover
+-        counts: armed, a pilot mode, RC input present and airborne. Without RC, ALTCTL/POSCTL is a
+-        PX4 fallback (e.g. after touchdown when the flow stops) and all safety logic stays on."""
+-        if self.pilot_latched or not self.armed or self.mode not in PILOT_MODES:
++        counts: armed, RC input present, airborne and either a pilot mode or any switch away from
++        OFFBOARD (after OFFBOARD was seen this flight, so AUTO.TAKEOFF at start does not count)
++        into a mode the autonomy did not ask for (Hold, RTL, MISSION, a pilot-chosen AUTO.LAND).
++        `land_requested`: the autonomy itself asked for AUTO.LAND, so that mode is not a takeover.
++        Without RC, ALTCTL/POSCTL/... is a PX4 fallback (e.g. after touchdown when the flow stops)
++        and all safety logic stays on."""
++        if self.pilot_latched or not self.armed or not self.mode:
+             return
++        if self.mode not in PILOT_MODES:
++            if self.mode == 'OFFBOARD' or not self.offboard_seen or \
++                    (land_requested and self.mode.startswith('AUTO.LAND')):
++                return
+         airborne = self.pose is not None and pad_z is not None and \
+             self.pose[2] - pad_z > 0.3 and self.landed_state != 1
+         if airborne and self.rc_present():
+--- a/catkin_ws/src/nidar_mission_bt/test/test_active.py
++++ b/catkin_ws/src/nidar_mission_bt/test/test_active.py
+@@ -1194,6 +1194,60 @@
+         s.c.on_state(s.t, False, 'AUTO.LOITER')
+         self.assertFalse(s.c.pilot_latched)
+ 
++    def test_auto_mode_switch_with_rc_is_a_pilot_takeover(self):
++        for mode in ('AUTO.LOITER', 'AUTO.RTL', 'AUTO.MISSION'):
++            s = self.airborne()
++            s.c.on_abort(s.t, True)              # landing in OFFBOARD
++            s.step(5)
++            s.rc = True
++            s.c.on_state(s.t, True, mode)
++            self.go(s, 6.0)
++            self.assertTrue(s.c.pilot_latched, mode)
++            self.assertEqual(s.out.would.count('request_land'), 0, mode)
++            self.assertEqual(s.out.would.count('request_disarm'), 0, mode)
++
++    def test_auto_mode_switch_without_rc_is_not_a_pilot(self):
++        for mode in ('AUTO.LOITER', 'AUTO.RTL', 'AUTO.MISSION'):
++            s = self.airborne()
++            s.c.on_abort(s.t, True)
++            s.step(5)
++            s.c.on_state(s.t, True, mode)
++            self.go(s, 3.0)
++            self.assertFalse(s.c.pilot_latched, mode)
++            self.assertEqual(s.out.would.count('request_land'), 1, mode)
++
++    def test_autonomy_requested_auto_land_is_not_a_pilot(self):
++        s = self.airborne()
++        s.c.on_abort(s.t, True)
++        s.rc = True
++        s.ctx.mode_land_requested = True
++        s.c.on_state(s.t, True, 'AUTO.LAND')
++        self.go(s, 3.0)
++        self.assertFalse(s.c.pilot_latched)
++
++    def test_pilot_selected_auto_land_is_a_pilot(self):
++        s = self.airborne()
++        s.c.on_abort(s.t, True)
++        s.step(5)
++        s.rc = True
++        s.c.on_state(s.t, True, 'AUTO.LAND')
++        self.go(s, 3.0)
++        self.assertTrue(s.c.pilot_latched)
++        self.assertEqual(s.out.would.count('request_land'), 0)
++
++    def test_auto_takeoff_before_offboard_is_not_a_pilot(self):
++        s = self.airborne()
++        s.c.on_state(s.t, False, 'AUTO.TAKEOFF')     # disarm resets the flight
++        s.c.on_state(s.t, True, 'AUTO.TAKEOFF')
++        s.rc = True
++        self.go(s, 1.0)
++        self.assertFalse(s.c.offboard_seen)
++        self.assertFalse(s.c.pilot_latched)
++        s.c.on_state(s.t, True, 'OFFBOARD')
++        self.go(s, 0.2)
++        self.assertTrue(s.c.offboard_seen)
++        self.assertFalse(s.c.pilot_latched)
++
+     def test_no_rc_or_on_floor_is_a_px4_fallback_not_a_pilot(self):
+         s = self.airborne()
+         s.c.on_state(s.t, True, 'ALTCTL')       # no RC input at all (sim)

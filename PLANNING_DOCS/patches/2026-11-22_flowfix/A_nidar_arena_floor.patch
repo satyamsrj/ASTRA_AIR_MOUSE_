@@ -1,0 +1,33 @@
+diff --git a/catkin_ws/src/nidar_sim/models/nidar_arena/model.sdf b/catkin_ws/src/nidar_sim/models/nidar_arena/model.sdf
+index 7561bb24..5795ae0c 100644
+--- a/catkin_ws/src/nidar_sim/models/nidar_arena/model.sdf
++++ b/catkin_ws/src/nidar_sim/models/nidar_arena/model.sdf
+@@ -39,6 +39,28 @@
+           </mesh>
+         </geometry>
+       </visual>
++      <!-- 2026-11-22 fix A: the mesh has a flat untextured floor (269.5 m2 at z=0) over the
++           textured venue_floor, so the downward optical-flow camera saw plain grey and gave
++           garbage flow -> false "localisation diverged" SAFETY landings (runs 20261122_103104,
++           103414, 113252; FAST-LIO error <= 0.13 m in all three). Same textured plane as
++           arina_nidar / arina_v3_tough, 1 mm above this arena's floor. Visual only. -->
++      <visual name="floor_texture">
++        <cast_shadows>false</cast_shadows>
++        <pose>0 0 0.001 0 0 0</pose>
++        <geometry>
++          <plane>
++            <normal>0 0 1</normal>
++            <size>15 15</size>
++          </plane>
++        </geometry>
++        <material>
++          <script>
++            <uri>model://venue_floor/materials/scripts</uri>
++            <uri>model://venue_floor/materials/textures</uri>
++            <name>NIDAR/VenueFloorArena</name>
++          </script>
++        </material>
++      </visual>
+     </link>
+   </model>
+ </sdf>

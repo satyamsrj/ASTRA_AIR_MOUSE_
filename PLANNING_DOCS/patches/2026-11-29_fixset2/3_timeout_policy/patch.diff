@@ -1,0 +1,441 @@
+--- a/catkin_ws/src/nidar_config/config/mission_config.yaml
++++ b/catkin_ws/src/nidar_config/config/mission_config.yaml
+@@ -1507,8 +1507,15 @@
+     # RETURN deadline (return.max_duration) hit farther than return_extend_min_m from the pad:
+     # once, return_extend_s more along the remaining waypoints instead of DESCEND flying straight
+     # at the pad (3 of the 22 Nov runs). 0 = hand over at the deadline as before.
++    # 29 Nov (slow_return_rca: run 2 timed out 1.82 m / 8.01 m off the pad and descended in place, 0.006 m
++    # from a wall): the extension now repeats in return_extend_s steps while the return progresses (path
++    # index advanced, or return_extend_progress_m closer to the pad) up to the mission hard cap
++    # (mission_bt.clock_limit_s). A stalled step replans from the current pose first. No hand-over to
++    # DESCEND farther than return_extend_min_m (default 0.5 m; 1.0 = the old rollback) from the pad before the cap.
+     return_extend_s: 60.0
+-    return_extend_min_m: 1.0
++    return_extend_min_m: 0.5
++    return_extend_progress_m: 1.0
++    land_allow_s: 60.0             # extensions stop this long before the mission cap (time for DESCEND + LAND)
+     land_corr_tau_s: 0.4
+     land_xy_freeze_m: 0.25
+     land_lio_stale_s: 0.5
+--- a/catkin_ws/src/nidar_config/scripts/apply_mission_config.py
++++ b/catkin_ws/src/nidar_config/scripts/apply_mission_config.py
+@@ -579,6 +579,15 @@
+     if not 0 <= int(mbe.get('stuck_escape_max', 4)) <= 8:
+         errors.append('mission_bt.stuck_escape_max %s must be 0..8' % mbe.get('stuck_escape_max'))
+ 
++    if float(mbe.get('return_extend_min_m', 0.5)) < 0.0:
++        errors.append('mission_bt.return_extend_min_m %s must be >= 0' % mbe.get('return_extend_min_m'))
++    if not 20.0 <= float(mbe.get('land_allow_s', 60.0)) <= 300.0:
++        errors.append('mission_bt.land_allow_s %s must be 20..300 s (time for DESCEND + LAND before '
++                      'the mission cap)' % mbe.get('land_allow_s'))
++    if float(mbe.get('return_extend_s', 60.0)) < 0.0 or \
++            float(mbe.get('return_extend_progress_m', 1.0)) <= 0.0:
++        errors.append('mission_bt.return_extend_s must be >= 0 and return_extend_progress_m > 0')
++
+     # Advisory, not an error: the fixed-altitude architecture (see
+     # PLANNING_DOCS/fixed_altitude_2d_flight_architecture_2026-09-03.md) deliberately runs a
+     # z box thinner than the inflation cube. Stated out loud so nobody rediscovers it as a bug.
+--- /dev/null
++++ b/catkin_ws/src/nidar_config/test/test_return_extend_validation.py
+@@ -0,0 +1,51 @@
++#!/usr/bin/env python3
++"""29 Nov fix 3: apply_mission_config.validate keeps the return-deadline policy bounded."""
++import copy
++import os
++import sys
++import unittest
++
++import yaml
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++sys.path.insert(0, os.path.join(HERE, '..', 'scripts'))
++import apply_mission_config as amc  # noqa: E402
++
++CFG = yaml.safe_load(open(os.path.join(HERE, '..', 'config', 'mission_config.yaml')))['nidar']
++
++
++def errs(cfg):
++    return [e for e in amc.validate(cfg)[0] if 'return_extend' in e]
++
++
++class ReturnExtendValidation(unittest.TestCase):
++    def test_shipped_values(self):
++        mb = CFG['mission_bt']
++        self.assertEqual(errs(CFG), [])
++        self.assertEqual((mb['return_extend_s'], mb['return_extend_min_m'],
++                          mb['return_extend_progress_m']), (60.0, 0.5, 1.0))
++        self.assertEqual(mb['clock_limit_s'] if 'clock_limit_s' in mb else 1800.0, 1800.0)
++
++    def test_min_m_1_is_allowed_as_a_rollback_negative_is_not(self):
++        c = copy.deepcopy(CFG)
++        c['mission_bt']['return_extend_min_m'] = 1.0
++        self.assertEqual(errs(c), [])
++        c['mission_bt']['return_extend_min_m'] = -1.0
++        self.assertTrue(errs(c))
++
++    def test_land_allow_bounded(self):
++        for v in (5.0, 900.0):
++            c = copy.deepcopy(CFG)
++            c['mission_bt']['land_allow_s'] = v
++            self.assertTrue([e for e in amc.validate(c)[0] if 'land_allow_s' in e], v)
++        self.assertEqual(CFG['mission_bt']['land_allow_s'], 60.0)
++
++    def test_bad_step_or_progress_rejected(self):
++        for k, v in (('return_extend_s', -1.0), ('return_extend_progress_m', 0.0)):
++            c = copy.deepcopy(CFG)
++            c['mission_bt'][k] = v
++            self.assertTrue(errs(c), k)
++
++
++if __name__ == '__main__':
++    unittest.main()
+--- a/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/behaviours.py
++++ b/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/behaviours.py
+@@ -1483,7 +1483,12 @@
+         self.escape_next = 'replan'     # alternates replan -> back-off -> replan ...
+         self.escape = None              # (target x, y, start t, start nearest-wall m) while backing off
+         self._escape_spent = False
+-        self.extended = False           # return_extend_s used
++        self.extended = False           # return_extend_s used at least once
++        self.ret_ms0 = ctx.c.mission_s()    # mission clock when the return started
++        self.extensions = 0             # return_extend_s steps taken (2026-11-29: stepped)
++        pad_d = None if ctx.c.pose is None else math.hypot(self.pad0[0] - ctx.c.pose[0],
++                                                           self.pad0[1] - ctx.c.pose[1])
++        self.ext_ref = (0, pad_d)       # (path index, pad distance) at the last extension step
+         # 2026-11-27 route planner (return_planner.enabled; off = the trail exactly as before).
+         self.source = 'trail'           # 'map' | 'crumb-graph' | 'trail'
+         self.pending = None             # (request, sent t, initial?, goal) while it is answered
+@@ -1587,6 +1592,7 @@
+         self.source = source
+         self.stuck_since = None
+         self.corners, self.dwell = set(), None
++        self.ext_ref = (0, self.ext_ref[1])         # a new route counts its index from 0
+ 
+     def _use_plan(self, pts, initial, note=None):
+         ctx, c, rp = self.ctx, self.ctx.c, self.ctx.p.return_planner
+@@ -1683,6 +1689,11 @@
+         r = self.path.update(c.now, c.pose[0], c.pose[1])
+         if r == 'timeout' and self._extend():
+             r = self.path.update(c.now, c.pose[0], c.pose[1])
++            if self.pending is not None:        # stalled: replanning from here, hold meanwhile
++                self._hold_for_plan()
++                return Status.RUNNING
++            if self.escape is not None:
++                return Status.RUNNING
+         if r == 'timeout':
+             ctx.note('RETURN timeout at waypoint %d/%d' % (self.path.i, len(self.path.wps)))
+         if r != 'running':
+@@ -1874,20 +1885,63 @@
+             self.dwell = None
+ 
+     def _extend(self):
+-        """RETURN deadline hit while still far from the pad: once, give return_extend_s more along
+-        the remaining waypoints instead of handing a straight line to the pad to AlignOverPad (run
+-        20261122_183152 flew 4.4 m that way through the passages, 152801 ended 2.94 m off)."""
++        """RETURN deadline hit while still far from the pad: give return_extend_s more along the
++        remaining waypoints instead of handing a straight line to the pad to AlignOverPad (run
++        20261122_183152 flew 4.4 m that way through the passages, 152801 ended 2.94 m off).
++        2026-11-29: repeated in return_extend_s steps while the return progresses (path index advanced
++        or >= return_extend_progress_m closer to the pad since the last step), up to
++        min(clock_limit_s, max(camera_search.max_mission_s, return start + max_return_duration +
++        return_extend_s)) - land_allow_s. A stalled step replans from the current pose first (or backs off the wall
++        when no planner answers) and continues. Never hands over farther than return_extend_min_m
++        from the pad before the cap: descending in place there is the last resort."""
+         ctx, c, p = self.ctx, self.ctx.c, self.ctx.p
+-        if self.extended or p.return_extend_s <= 0.0:
++        if p.return_extend_s <= 0.0:
+             return False
+         pad = self.path.wps[-1]
+         d = math.hypot(pad[0] - c.pose[0], pad[1] - c.pose[1])
+         if d <= p.return_extend_min_m:
+             return False
++        step = p.return_extend_s
++        ms = c.mission_s()
++        if ms is not None:
++            t0 = self.ret_ms0 if self.ret_ms0 is not None else ms
++            cap = min(p.clock_limit_s, max(float(p.camera_search['max_mission_s']),
++                                           t0 + p.max_return_duration + p.return_extend_s)) \
++                - p.land_allow_s
++            left = cap - ms
++            if left <= 0.0:
++                ctx.note('RETURN deadline at waypoint %d/%d, %.1f m from the pad: mission cap %.0f s '
++                         '(hard limit %.0f s less %.0f s to land) reached, no more extensions (last '
++                         'resort)' % (self.path.i, len(self.path.wps), d, cap, p.clock_limit_s,
++                                      p.land_allow_s))
++                return False
++            step = min(step, left)
++        elif self.extensions >= 10:
++            return False
++        ref_i, ref_d = self.ext_ref
++        adv = self.path.i - ref_i
++        drop = None if ref_d is None else ref_d - d
++        progress = ref_d is None or adv > 0 or drop >= p.return_extend_progress_m
++        self.ext_ref = (self.path.i, d)
+         self.extended = True
+-        self.path.deadline = c.now + p.return_extend_s
+-        ctx.note('RETURN deadline at waypoint %d/%d, %.1f m from the pad: %.0f s more along the '
+-                 'remaining waypoints' % (self.path.i, len(self.path.wps), d, p.return_extend_s))
++        self.extensions += 1
++        self.path.deadline = c.now + step
++        head = 'RETURN deadline at waypoint %d/%d, %.1f m from the pad' % (
++            self.path.i, len(self.path.wps), d)
++        if progress:
++            ctx.note('%s: %.0f s more along the remaining waypoints (extension %d, progress: %d '
++                     'waypoints, %s m closer)' % (head, step, self.extensions, adv,
++                                                    '%.1f' % drop if drop is not None else '?'))
++            return True
++        ctx.note('%s: stalled (%d waypoints, %s m closer since the last step): %.0f s more after a '
++                 'replan (extension %d)' % (head, adv, '%.1f' % drop if drop is not None else '?',
++                                            step, self.extensions))
++        self.slow_since = None
++        if ctx.p.return_planner.get('enabled', False) and self.pending is None and \
++                self._request_plan(initial=False) is None:
++            ctx.note('RETURN stalled at the deadline: replanning from the current pose (plan_home)')
++        elif self.pending is None and self.escape is None:
++            self._start_escape_backoff('RETURN stalled at the deadline')
+         return True
+ 
+     def _refresh(self):
+--- a/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/params.py
++++ b/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/params.py
+@@ -37,8 +37,19 @@
+     # 2026-11-22 p2: RETURN timed out in 3/29 runs (106-125 waypoints at ~2 s each) and DESCEND then
+     # flew straight at the pad through the passages. One extension along the remaining waypoints
+     # when still farther than return_extend_min_m from the pad (0 s = off: hand over as before).
++    # 2026-11-29 (slow_return_rca: run 2 timed out 1.82 m and 8.01 m off the pad and descended in place,
++    # 0.006 m from a wall): the extension repeats in return_extend_s steps while the return makes progress
++    # (path index advanced, or >= 1.0 m closer to the pad, since the last step) up to the mission hard
++    # cap (clock_limit_s). A stalled step first replans from the current pose (or backs off the wall
++    # without a planner), then continues. The vehicle never hands over to DESCEND farther than
++    # return_extend_min_m (<= 0.5 m) from the pad before the hard cap; at the cap it does (last resort,
++    # the clock_limit_s safety latch lands it anyway).
+     return_extend_s: float = 60.0
+-    return_extend_min_m: float = 1.0
++    return_extend_min_m: float = 0.5
++    return_extend_progress_m: float = 1.0
++    # Extensions stop land_allow_s before min(clock_limit_s, max(camera_search.max_mission_s, return start +
++    # max_return_duration + return_extend_s)) so DESCEND / AlignOverPad / LAND still have time.
++    land_allow_s: float = 60.0
+     descend_accept: float = 0.40            # EDM descend_accept
+     descend_settle_speed: float = 0.15      # m/s, smoothed pose speed: stopped over the pad...
+     descend_settle_s: float = 1.0           # ...for this long, then AUTO.LAND
+@@ -487,7 +498,7 @@
+               'align_settle_speed', 'align_settle_s', 'align_timeout_s', 'align_chase_max_m', 'drift_apply_m', 'land_corr_tau_s',
+               'land_xy_freeze_m', 'land_lio_stale_s', 'align_avg_s', 'align_far_extra_s',
+               'align_near_m', 'align_corr_tau_near_s', 'align_target_rate_mps', 'align_trim_gain',
+-              'align_trim_max_m', 'return_extend_s', 'return_extend_min_m',
++              'align_trim_max_m', 'return_extend_s', 'return_extend_min_m', 'return_extend_progress_m', 'land_allow_s',
+               'dwell_revive_coverage_pct', 'dwell_revive_margin_s', 'dwell_revive_info_s',
+               'dwell_revive_lookback_s'):
+         setattr(p, k, float(bt.get(k, getattr(p, k))))
+--- a/catkin_ws/src/nidar_mission_bt/test/test_padreturn.py
++++ b/catkin_ws/src/nidar_mission_bt/test/test_padreturn.py
+@@ -271,7 +271,7 @@
+     def straight(self, n=40):
+         return [(2.5 + 0.5 * k, 0.0) for k in range(n)]        # laid outward from the door
+ 
+-    def test_timeout_far_from_the_pad_extends_once_along_the_trail(self):
++    def test_timeout_far_from_the_pad_extends_along_the_trail(self):
+         s = return_sim(self.straight())
+         s.p.max_return_duration = 10.0
+         r, t, leaf, pos = fly_return(s, (22.0, 0.0), 10.5)
+@@ -281,6 +281,9 @@
+         s = return_sim(self.straight())
+         s.p.max_return_duration = 10.0
+         s.p.return_extend_s = 20.0
++        s.c.armed_since = s.t               # 29 Nov: steps while it progresses, up to the hard cap
++        s.p.clock_limit_s = 30.0
++        s.p.land_allow_s = 0.0
+         r, t, leaf, pos = fly_return(s, (22.0, 0.0), 40.0)
+         self.assertEqual(r, Status.SUCCESS)
+         self.assertGreater(t, 29.9)
+@@ -290,7 +293,7 @@
+     def test_timeout_near_the_pad_or_disabled_hands_over(self):
+         s = return_sim([(0.6, 0.0)], door=(0.3, 0.0))
+         s.p.max_return_duration = 0.5
+-        r, t, leaf, pos = fly_return(s, (0.6, 0.0), 2.0, kp=0.0)
++        r, t, leaf, pos = fly_return(s, (0.4, 0.0), 2.0, kp=0.0)    # 29 Nov: <= 0.5 m (was 1.0)
+         self.assertEqual(r, Status.SUCCESS)
+         self.assertFalse(leaf.extended)
+         s = return_sim(self.straight())
+--- /dev/null
++++ b/catkin_ws/src/nidar_mission_bt/test/test_return_timeout.py
+@@ -0,0 +1,178 @@
++#!/usr/bin/env python3
++"""29 Nov fix 3 (slow_return_rca): the RETURN deadline extends in return_extend_s steps while the return
++progresses (path index advanced, or >= 1.0 m closer to the pad), up to the mission hard cap; a stalled
++step replans from the current pose first; never a hand-over to DESCEND (descending in place) farther than
++0.5 m from the pad before the hard cap, which still ends the return so the landing happens."""
++import os
++import sys
++import unittest
++
++sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'src'))
++sys.path.insert(0, os.path.dirname(__file__))
++
++from py_trees.common import Status                                          # noqa: E402
++
++from nidar_mission_bt import params as params_mod                           # noqa: E402
++from test_planhome import (FakePlanner, Req, planner_sim, start_leaf, tick,  # noqa: E402
++                           notes, line)
++
++PAD_D = 3.8                      # run 2 style: 3.8 m from the pad (pad = (0, 0))
++
++
++def timeout_sim(enabled=True, cap=1800.0, deadline=20.0, x0=PAD_D + 2.5, y0=0.0, ms0=0.0, land_allow_s=0.0, **p):
++    s = planner_sim(trail=line((2.5, 0.0), (8.0, 0.0)), enabled=enabled)
++    s.p.stuck_check = False
++    s.p.stuck_escape = False                    # isolate the deadline policy
++    s.p.max_return_duration = deadline
++    s.p.clock_limit_s = cap
++    s.p.land_allow_s = land_allow_s
++    for k, v in p.items():
++        setattr(s.p, k, v)
++    s.c.armed_since = s.t - ms0
++    s.c.ground_speed = lambda: 0.3
++    fake = s.out.plan_home = FakePlanner(Req(line((PAD_D, 0.0), (2.6, 0.0))))
++    leaf = start_leaf(s, (x0, y0))
++    return s, fake, leaf
++
++
++def walk(s, leaf, x0, x1, seconds):
++    n = int(seconds / s.ctx.dt)
++    r = None
++    for k in range(n):
++        r = tick(s, leaf, (x0 + (x1 - x0) * (k + 1) / n, 0.0))
++        if r != Status.RUNNING:
++            break
++    return r
++
++
++class TestTimeoutPolicy(unittest.TestCase):
++    def test_progress_extends_again_and_again(self):
++        s, fake, leaf = timeout_sim()
++        x = PAD_D + 2.5
++        for step in range(3):
++            r = walk(s, leaf, x, x - 1.5, 20.0 if step == 0 else 60.0)
++            x -= 1.5
++            self.assertEqual(r, Status.RUNNING, step)
++        self.assertGreaterEqual(leaf.extensions, 2)
++        self.assertFalse(notes(s, 'RETURN timeout'))
++
++    def test_run2_geometry_3p8_m_from_the_pad_with_progress_extends_not_descends(self):
++        s, fake, leaf = timeout_sim(deadline=20.0)
++        r = walk(s, leaf, PAD_D + 2.5, PAD_D, 21.0)       # 2.5 m closer in the first 20 s
++        self.assertEqual(r, Status.RUNNING)
++        self.assertEqual(leaf.extensions, 1)
++        self.assertTrue(leaf.extended)
++        self.assertAlmostEqual(leaf.path.deadline - s.t, 60.0, delta=1.5)
++        self.assertTrue(notes(s, 'extension 1, progress'))
++        self.assertFalse(notes(s, 'RETURN timeout'))
++
++    def test_stalled_step_replans_from_the_current_pose_and_continues(self):
++        s, fake, leaf = timeout_sim(deadline=20.0, x0=PAD_D, y0=0.6)
++        tick(s, leaf, (PAD_D, 0.6), 3)                    # the initial plan is answered
++        n0 = len(fake.calls)
++        r = tick(s, leaf, (PAD_D, 0.6), int(21.0 / s.ctx.dt))      # held 0.6 m beside the route
++        self.assertEqual(r, Status.RUNNING)
++        self.assertEqual(leaf.extensions, 1)
++        self.assertEqual(len(fake.calls), n0 + 1, 'one replan at the stalled deadline')
++        self.assertEqual(fake.calls[-1][0], (PAD_D, 0.6), 'from where the vehicle is')
++        self.assertTrue(notes(s, 'stalled'))
++        self.assertTrue(notes(s, 'replanning from the current pose'))
++
++    def test_stalled_without_a_planner_backs_off_the_wall(self):
++        s, fake, leaf = timeout_sim(enabled=False, deadline=20.0, x0=PAD_D, y0=0.6)
++        s.c.on_map(s.t, [(PAD_D + 0.3, 0.6 + 0.05 * k) for k in range(-6, 7)])
++        tick(s, leaf, (PAD_D, 0.6), int(21.0 / s.ctx.dt))
++        self.assertEqual(leaf.extensions, 1)
++        self.assertIsNotNone(leaf.escape, 'back-off started')
++        self.assertTrue(notes(s, 'RETURN stalled at the deadline'))
++
++    def test_never_hands_over_before_the_hard_cap_when_stalled(self):
++        s, fake, leaf = timeout_sim(deadline=20.0, cap=600.0, x0=PAD_D, y0=0.6)
++        r = tick(s, leaf, (PAD_D, 0.6), int(560.0 / s.ctx.dt))      # held 3.8 m from the pad
++        self.assertEqual(r, Status.RUNNING)
++        self.assertFalse(notes(s, 'RETURN timeout'))
++
++    def test_hard_cap_still_ends_the_return(self):
++        s, fake, leaf = timeout_sim(deadline=20.0, cap=300.0, x0=PAD_D, y0=0.6)
++        r = None
++        t0 = s.t
++        for _ in range(int(400.0 / s.ctx.dt)):
++            r = tick(s, leaf, (PAD_D, 0.6))
++            if r != Status.RUNNING:
++                break
++        self.assertEqual(r, Status.SUCCESS, 'handed to DESCEND (and the latch lands it)')
++        self.assertLessEqual(s.t - t0, 301.0)
++        self.assertGreaterEqual(s.t - t0, 299.0)
++        self.assertTrue(notes(s, 'mission cap'))
++        self.assertTrue(notes(s, 'RETURN timeout'))
++
++    def test_extension_is_clipped_to_the_cap(self):
++        s, fake, leaf = timeout_sim(deadline=20.0, cap=50.0)
++        walk(s, leaf, PAD_D + 2.5, PAD_D, 21.0)
++        self.assertAlmostEqual(leaf.path.deadline - s.t, 29.0, delta=1.5)    # 50 - 21, not 60
++        self.assertLessEqual(leaf.path.deadline - s.c.armed_since, 50.0 + 1e-6)
++
++    def test_within_0p5_m_hands_over_as_before(self):
++        s, fake, leaf = timeout_sim(deadline=5.0)
++        r = tick(s, leaf, (0.4, 0.0), int(6.0 / s.ctx.dt))
++        self.assertEqual(r, Status.SUCCESS)
++        self.assertEqual(leaf.extensions, 0)
++
++    def test_just_over_0p5_m_extends(self):
++        s, fake, leaf = timeout_sim(deadline=5.0)
++        r = tick(s, leaf, (0.6, 0.0), int(6.0 / s.ctx.dt))
++        self.assertEqual(r, Status.RUNNING)
++        self.assertEqual(leaf.extensions, 1)
++
++    def test_off_switch(self):
++        s, fake, leaf = timeout_sim(deadline=5.0, return_extend_s=0.0)
++        r = tick(s, leaf, (PAD_D, 0.0), int(6.0 / s.ctx.dt))
++        self.assertEqual(r, Status.SUCCESS)
++
++    def test_no_clock_is_bounded(self):
++        s, fake, leaf = timeout_sim(deadline=5.0, x0=PAD_D, y0=0.6)
++        s.c.armed_since = None                           # mission_s() None: 10 steps at most
++        r = None
++        for _ in range(int(800.0 / s.ctx.dt)):
++            r = tick(s, leaf, (PAD_D, 0.6))
++            if r != Status.RUNNING:
++                break
++        self.assertEqual(r, Status.SUCCESS)
++        self.assertEqual(leaf.extensions, 10)
++
++    def test_cap_leaves_land_allow_s_before_the_1500_s_sweep_limit(self):
++        """Return started at mission 1000 s, held 3.8 m out: extensions stop at 1500 - 60 = 1440 s so
++        DESCEND/LAND still have time (hard limit 1800)."""
++        s, fake, leaf = timeout_sim(deadline=240.0, ms0=1000.0, land_allow_s=60.0, x0=PAD_D, y0=0.6)
++        r = None
++        for _ in range(int(500.0 / s.ctx.dt)):
++            r = tick(s, leaf, (PAD_D, 0.6))
++            if r != Status.RUNNING:
++                break
++        self.assertEqual(r, Status.SUCCESS)
++        self.assertAlmostEqual(s.c.mission_s(), 1440.0, delta=1.0)
++        self.assertTrue(notes(s, 'mission cap 1440 s'))
++
++    def test_cap_follows_a_late_return_deadline(self):
++        """A return that only started at 1450 s: the cap is start + 240 + 60 (1750), less 60 = 1690."""
++        s, fake, leaf = timeout_sim(deadline=240.0, ms0=1450.0, land_allow_s=60.0, x0=PAD_D, y0=0.6)
++        for _ in range(int(400.0 / s.ctx.dt)):
++            r = tick(s, leaf, (PAD_D, 0.6))
++            if r != Status.RUNNING:
++                break
++        self.assertEqual(r, Status.SUCCESS)
++        self.assertAlmostEqual(s.c.mission_s(), 1690.0, delta=1.0)
++
++    def test_min_m_stays_configurable_1m_is_the_old_rollback(self):
++        s, fake, leaf = timeout_sim(deadline=5.0, return_extend_min_m=1.0)
++        r = tick(s, leaf, (0.8, 0.0), int(6.0 / s.ctx.dt))
++        self.assertEqual(r, Status.SUCCESS)
++
++    def test_params(self):
++        p = params_mod.MissionParams()
++        self.assertEqual((p.return_extend_s, p.return_extend_min_m, p.return_extend_progress_m,
++                          p.land_allow_s), (60.0, 0.5, 1.0, 60.0))
++
++
++if __name__ == '__main__':
++    unittest.main()

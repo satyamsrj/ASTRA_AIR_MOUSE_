@@ -1,0 +1,241 @@
+# =============================================================================
+# NIDAR - REAL DRONE configuration (Jetson Orin Nano + Agam v6X-RT/PX4 + Mid-360 + TFmini
+# Plus + PMW3901 + SIYI A8 mini). PLANNING_DOCS/jetson_orin_hardware_implementation_guide_2026-10-23.md
+# =============================================================================
+# The simulation never reads this file. What lives where:
+#   mission_config.yaml  the arena, the mission, and the mounts the simulation shares with the
+#                        drone, because one generator derives FAST-LIO, the URDF and PX4's lever
+#                        arms from them for both: lidar_mid360 (mount_height, mount_x/y,
+#                        mount_pitch_deg), rangefinder.mount_offset, flow_sensor.mount.
+#                        On the drone, measure them (guide section 12) and edit them there.
+#   this file            what only the real vehicle has: links, ports, addresses, the camera,
+#                        the detector model, PX4 failsafes and limits.
+#
+# Placements are relative to base_link = the flight controller's IMU, ROS FLU axes (+x forward,
+# +y LEFT, +z UP), metres and degrees.
+#
+# On the Jetson this directory is mounted from the host (scripts/jetson_onboard.sh init-config),
+# so edits survive image updates. hw_bringup.sh regenerates on every start:
+#     python3 catkin_ws/src/nidar_config/scripts/apply_hardware_config.py
+# which runs apply_mission_config.py and then writes, into config/generated/:
+#     nidar_hw.params      PX4 parameters: load in QGroundControl, reboot the FC (guide 7.4)
+#     extras.txt           FC SD card etc/extras.txt: DISTANCE_SENSOR at 50 Hz (guide 7.5)
+#     MID360_config.json   Livox driver network config (guide 8.3)
+# =============================================================================
+
+hardware:
+  vehicle_name: NIDAR-01
+
+  # ---------------------------------------------------------------------------
+  # NETWORK  (guide section 4). Three subnets meet on the Jetson; keep them apart.
+  # ---------------------------------------------------------------------------
+  network:
+    jetson_ip: 10.42.0.50         # the Jetson on the GCS Wi-Fi (ROS_IP onboard). VERIFY
+    gcs_ip: 10.42.0.1             # the GCS laptop. VERIFY
+
+  # ---------------------------------------------------------------------------
+  # FLIGHT CONTROLLER LINK  (Jetson <-> PX4 over MAVROS; guide 3.1, 3.2)
+  # ---------------------------------------------------------------------------
+  # Links to and from the drone (guide section 4):
+  #   Jetson <-> FC       UART on fcu.jetson_port (url below) for flight. USB-C only on the bench: it
+  #                       re-enumerates when the FC reboots, its plug works loose under vibration,
+  #                       and it ties the Jetson's 5 V to the FC's power rail.
+  #   GCS <-> Jetson      Wi-Fi, ROS (the web GCS: map, camera, checks, commands) and MAVLink over
+  #                       UDP (gcs_url below, for QGroundControl).
+  #   GCS <-> FC          telemetry radio on fcu.radio_port: MAVLink straight to PX4. The web
+  #                       GCS's second link (Connect dialog, TELEMETRY RADIO): telemetry, phase,
+  #                       survivors and LAND without the Wi-Fi or the Jetson; TAKEOFF and ABORT
+  #                       over it need commander.mavlink_commands: true.
+  fcu:
+    # FC port plan as wired 2026-11-05: TELEM1 = MTF-01P (flow.px4_port), TELEM2 = telemetry
+    # radio, TELEM3 = the Jetson. Each port takes one MAVLink instance: MAV_0 radio, MAV_1 Jetson,
+    # MAV_2 the MTF-01P.
+    # The Jetson's 40-pin UART (pins 8 TX -> FC RX, 10 RX <- FC TX, 6 GND; never the FC's 5 V):
+    # /dev/ttyTHS1 = 3100000.serial on JetPack 6 (checked 2026-11-05). Bench alternative: FC USB-C
+    # -> /dev/ttyACM0:115200 (baud ignored).
+    url: /dev/ttyTHS1:921600
+    jetson_port: TELEM3           # -> MAV_1_CONFIG (Onboard mode)
+    jetson_baud: 921600           # -> SER_TEL3_BAUD (jetson_port's); must equal the baud in `url`
+    # PX4's device for jetson_port, for the SD-card stream-rate line (extras.txt). `mavlink status`
+    # in the QGC MAVLink console shows it. Agam v6X-RT (PX4 1.16.2, read 2026-11-05): TELEM1 =
+    # /dev/ttyS2, TELEM2 = /dev/ttyS5, TELEM3 = /dev/ttyS6. "" = extras.txt gets no stream line.
+    jetson_device: /dev/ttyS6
+    # Forward the FC's MAVLink to the GCS laptop over Wi-Fi (UDP). "" disables it.
+    gcs_url: udp://@10.42.0.1:14550
+    radio_port: TELEM2            # -> MAV_0_CONFIG (Normal mode)
+    radio_baud: 57600             # -> SER_TEL2_BAUD (radio_port's); the radio's serial speed (SiK 57600)
+    # PX4 MAV_0_FORWARD / MAV_1_FORWARD: lets a radio GCS reach the commander (MAV_CMD_USER_1)
+    # and the commander's STATUSTEXT reach the radio GCS.
+    mavlink_forwarding: true
+
+  # ---------------------------------------------------------------------------
+  # LIDAR  (Livox Mid-360, Ethernet; guide section 8). Mount: mission_config.yaml lidar_mid360.
+  # ---------------------------------------------------------------------------
+  lidar:
+    # FAST-LIO on the drone (hw_bringup.sh) loads the simulation's nidar_sim_mid360.yaml (same 20 deg
+    # front-DOWN tilt) and nidar_slam/config/fast_lio/nidar_hw_mid360.yaml on top, which only turns
+    # unused publishers off. MEASURE the mount (x/y/height, guide 12) and put it in
+    # mission_config.yaml lidar_mid360 (the generator writes it into the sim file); sim values until then.
+    # mid360 or mid360s: picks the driver's config schema (they differ). The flight unit is a
+    # Mid-360S (verified on the Jetson 2026-11-02: 10 Hz points, 200 Hz IMU).
+    model: mid360s
+    # The Jetson's eno1 address. The Jetson's Wi-Fi is also on 192.168.1.x, so eno1 takes this as
+    # a /32 with a host route to lidar_ip only (nmcli: ipv4.addresses 192.168.1.50/32,
+    # ipv4.routes 192.168.1.187/32), which leaves the Wi-Fi route alone; ufw must allow eno1.
+    host_ip: 192.168.1.50
+    lidar_ip: 192.168.1.187       # the unit's address (found from its status broadcast on eno1)
+    # none     (2026-11-02) the driver publishes /livox/lidar and /livox/imu itself; livox_restamp.py
+    #          only monitors the clock and reports /nidar/livox/status (rates, clock_ok), and
+    #          hw_bringup.sh stops if the clock is > 0.1 s off ROS time. Measured on the Jetson:
+    #          offset 0.0001 s, and the Python re-publish of every scan cost 12-16% of a core.
+    #          Safe because /nidar/livox/status (mission_commander's lidar gate, the GCS bridge)
+    #          needs only lidar_hz >= 5 and imu_hz >= 100, which the monitor still reports.
+    # auto     re-stamp onto ROS time if the Mid-360's clock is > 1 s off it (no PTP); within 1 s
+    #          the stamps pass through, but still via the Python re-publish
+    # restamp  always re-stamp;  ptp  never (ptp4l on the Jetson host, guide 8.4)
+    # If the clock is ever off after a reboot or a unit swap, use restamp.
+    # auto for the first flights (2026-11-02): on the Jetson with the real Mid-360S, none saved
+    # almost nothing (livox_restamp 12% -> 10-11% of a core: rospy's per-message cost at 200 Hz IMU
+    # is most of it, not the cloud re-publish), and auto was the mode verified live that day.
+    time_sync: auto
+
+  # ---------------------------------------------------------------------------
+  # RANGEFINDER  (the MTF-01P's ToF, downward; was a TFmini Plus, guide section 9)
+  # ---------------------------------------------------------------------------
+  # Its height below base_link is mission_config.yaml rangefinder.mount_offset (FAST-LIO and
+  # EKF2_RNG_POS_Z come from it). x/y here feed EKF2_RNG_POS_X/Y.
+  rangefinder:
+    #   mtf01p  the MTF-01P's range over MAVLink (flow.type mtf01p, its port); SENS_TFMINI_CFG 0.
+    #           PX4 re-streams it as DISTANCE_SENSOR, MAVROS publishes it as for the TFmini
+    #   fcu     a TFmini on a PX4 serial port (rangefinder.px4_port -> SENS_TFMINI_CFG)
+    #   serial  a TFmini on the Jetson (USB-UART); nothing reaches PX4 (not the guide's plan)
+    source: mtf01p
+    px4_port: GPS2                # fcu only: TELEM3 | TELEM4 | GPS2 -> SENS_TFMINI_CFG
+    mavros_topic: /mavros/distance_sensor/hrlv_ez4_pub   # MAVROS's id-0 downward sensor
+    serial_port: /dev/ttyUSB0     # serial only
+    serial_baud: 115200           # serial only
+    # Lens, base_link. One unit with the flow sensor: same x/y as mission_config.yaml
+    # flow_sensor.mount (the generator warns if they differ). PLACEHOLDER: measure (guide 12.2)
+    mount: {x: 0.0, y: 0.045}
+    # MTF-01P reads 0.06 m on the floor of the real drone (measured 11 Nov), so 0.10 dropped every
+    # on-floor reading; 0.03 is a placeholder pending the MTF-01P datasheet minimum.
+    range_min: 0.03               # MTF-01P ToF: rated 12 m at 90% reflectance, about 8 m indoors
+    range_max: 8.0                # (ArduPilot's MTF-01 page); confirm on the arena floor
+    ground_reading: 0.06          # what the sensor reads with the drone on its gear (11 Nov) -> EKF2_MIN_RNG
+    min_strength: 100             # serial only: weaker returns are dropped
+
+  # ---------------------------------------------------------------------------
+  # OPTICAL FLOW  (MicoAir MTF-01P, flow + range in one unit; guide section 10). Mount and fusion
+  # settings: mission_config.yaml flow_sensor.
+  # ---------------------------------------------------------------------------
+  flow:
+    #   mtf01p   MAVLink (set to "mav_px4" in MicoAssistant): a MAVLink instance on px4_port,
+    #            Normal mode, no forwarding (PX4 re-streams flow and range from its own topics);
+    #            SENS_TFLOW_CFG 0
+    #   tflow    a ThoneFlow/PMW3901 UART module on px4_port (SENS_TFLOW_CFG)
+    type: mtf01p
+    px4_port: TELEM1              # -> MAV_2_CONFIG (mtf01p) or SENS_TFLOW_CFG (tflow)
+    baud: 115200                  # mtf01p: -> SER_TEL1_BAUD (px4_port's); the module's default
+    rotation: 0                   # SENS_FLOW_ROT: 0 = board front to vehicle front (guide 10.2)
+
+  # ---------------------------------------------------------------------------
+  # CAMERA  (SIYI A8 mini, Ethernet RTSP; guide section 11)
+  # ---------------------------------------------------------------------------
+  camera:
+    enabled: true
+    #   rtsp://...   IP camera (A8 mini: rtsp://<camera ip>:8554/main.264)
+    #   /dev/videoN  USB / UVC camera;  gst:<pipeline>  any GStreamer pipeline ending in appsink
+    source: rtsp://192.168.144.25:8554/main.264
+    width: 1280                   # what the stream delivers (SIYI Assistant: 1280x720, H.264)
+    height: 720
+    fps: 30
+    publish_fps: 10               # /camera/image_raw rate; the detector samples it
+    calibration_file: ""          # camera_calibration's ost.yaml (guide 11.5); "" = from the FOV
+    horizontal_fov_deg: 81.0
+    # Optical centre and look direction, ROS roll/pitch/yaw in degrees. pitch POSITIVE = lens
+    # DOWN (15 = 15 deg down, as in the simulation). Gimbal in a body-fixed mode (guide 11.3).
+    mount: {x: 0.05, y: 0.0, z: -0.02, roll: 0.0, pitch: 15.0, yaw: 0.0}   # PLACEHOLDER: measure
+    rotate_180: false             # true if the camera is mounted upside down
+    gcs_stream: {fps: 5, width: 640, jpeg_quality: 60}   # /nidar/gcs/camera/compressed
+
+  # ---------------------------------------------------------------------------
+  # SURVIVOR DETECTION  (nidar_perception/survivor_detector.py; guide 11.7)
+  # ---------------------------------------------------------------------------
+  perception:
+    #   trt  the YOLO forward pass on the GPU: nidar_hardware/scripts/trt_detector_server.py on the
+    #        HOST (JetPack's TensorRT; the 20.04 container has none), started by
+    #        scripts/jetson_onboard.sh bringup. Build trt_engine once: jetson_onboard.sh trt-engine.
+    #        G1 27 Oct: 10 Hz held, 40 ms per frame, boxes within 2.5 px of best.pt.
+    #   cpu  `model` (an *_ncnn_model directory) on cores 4-5: 2.6 Hz at most (G1 27 Oct).
+    device: trt
+    trt_engine: ~/nidar_onboard/models/yolo26s_drone_person_v1_640_fp16.engine   # host path
+    # Repo-relative. cpu runs it; trt-engine exports the engine from the .pt beside it.
+    model: catkin_ws/src/nidar_perception/models/detection/YOLO26S_DRONE_PERSON_V1/best_ncnn_model
+    detect_hz: 5.0                # as the simulation; cpu cannot hold more than 2
+
+  # ---------------------------------------------------------------------------
+  # ONBOARD MISSION COMMANDER  (TAKEOFF / ABORT / LAND; guide 6.2)
+  # ---------------------------------------------------------------------------
+  commander:
+    min_battery_pct: 60           # refuse TAKEOFF below this
+    offboard_delay_s: 1.0         # AUTO.TAKEOFF -> arm -> wait -> OFFBOARD (as test_takeoff.sh)
+    arm_attempts: 10
+    # Accept TAKEOFF / ABORT / LAND as MAV_CMD_USER_1 from the telemetry radio (the web GCS's radio
+    # link sends them when the Wi-Fi link is down). Costs a Python decode of every FC message on
+    # the safety chain's core: measure at gate G1/G2 before turning it on. Off, the radio still
+    # lands the drone (PX4 AUTO.LAND needs no commander) and ABORT over it falls back to that.
+    mavlink_commands: false
+
+  # ---------------------------------------------------------------------------
+  # FUEL VOXEL MAP  (Jetson guide 6.1 item 7). Centred on the pad in x/y, so x must reach the
+  # far end of the exploration box (16.3 m) with margin. z spans sdf_map ground_height 0.3 up.
+  # 2026-11-02: z 4.0 -> 2.0, what the simulation has flown since 29 Oct (36 x 16 x 2 m, z
+  # 0.3..2.3, nidar_fuel_upstream.launch). At the planner's 0.05 m resolution 36 x 16 x 4 m is
+  # ~18.4 M voxels, 36 x 16 x 2 m half of that (~9.2 M). A Jetson replay (2 Nov) showed that at z 4
+  # the single planner core falls 6x behind: 43 plans against 274 at z 2, in the same time.
+  # ---------------------------------------------------------------------------
+  fuel_map: {x: 36.0, y: 16.0, z: 2.0}
+
+  # ---------------------------------------------------------------------------
+  # RECORDING  (guide 6.1 item 6): every early flight should be replayable with tools/lio_replay.
+  # ---------------------------------------------------------------------------
+  recording:
+    raw_sensors: true             # /livox/lidar /livox/imu /flow/velocity /tfmini/range ... (~4 MB/s)
+    camera_hz: 2                  # throttled JPEG stream in the bag; 0 = none
+
+  # ---------------------------------------------------------------------------
+  # PX4 VALUES THAT DEPEND ON THIS VEHICLE  (-> generated/nidar_hw.params; guide 7.4)
+  # ---------------------------------------------------------------------------
+  px4:
+    ev_delay_ms: 60               # FAST-LIO pose age at PX4; tune from logs (guide 15.1)
+    mpc_thr_hover: 0.45           # bench estimate; PX4 refines it in flight (guide 15.2). VERIFY
+    max_climb_speed: 1.0          # MPC_Z_VEL_MAX_UP, first flights
+    takeoff_speed: 0.8            # MPC_TKO_SPEED
+    land_speed: 0.5               # MPC_LAND_SPEED
+    max_xy_speed: 1.0             # MPC_XY_VEL_MAX (the planner flies 0.6)
+    takeoff_alt: 1.5              # MIS_TAKEOFF_ALT (mission cruise height)
+    # Battery failsafe fractions: PX4 1.16.2 defaults, written explicitly so no SITL zero survives.
+    bat_low_thr: 0.15
+    bat_crit_thr: 0.07
+    bat_emergen_thr: 0.05
+    # Maximum tilt in every velocity/acceleration-controlled mode, deg (MPC_TILTMAX_AIR, default 45).
+    # 25 keeps a 3-3.5 kg drone from banking hard enough to hit a 2 m wall in the 36 x 16 m arena.
+    # MPC_TILTMAX_LND (12 deg, the takeoff/landing ramp limit) is left at its default.
+    tilt_max_air_deg: 25.0
+    # Height geofence: the drone lands when it climbs more than this above home (GF_MAX_VER_DIST, m;
+    # 0 = off). The arena walls are 2 m, the mission cruises at takeoff_alt. GF_ACTION is Land (5).
+    # CAUTION: PX4 evaluates this only with a global position and a home altitude, which a no-GPS
+    # vehicle has only after a global origin is sent to the EKF (MAVLink SET_GPS_GLOBAL_ORIGIN,
+    # MAVROS global_position/set_gp_origin). Nothing in the stack does that yet, so until it does
+    # this fence is INERT (first_flight_test_pipeline section 2.5).
+    geofence_max_height_m: 2.2
+    # RC kill switch channel (RC_MAP_KILL_SW; 0 = none): a 2-position switch on transmitter channel 5.
+    kill_switch_channel: 5
+    # Stick-move threshold (% of full travel) that hands control back to the pilot, in auto modes and
+    # in OFFBOARD (COM_RC_OVERRIDE 3, COM_RC_STICK_OV). PX4 default 30.
+    rc_stick_override_pct: 30.0
+    # Battery: 6S2P Samsung INR21700-50S (3.6 V nominal, 5000 mAh/cell, 9C; 2 parallel = 10000 mAh).
+    # Set on the FC 2026-11-14 (was 6S3P 15000 in this file; FC had 4S 5000).
+    # v_empty is conservative: under load a 50S can be taken to 3.0-3.2 V, 3.3 keeps a margin (PX4's
+    # 3.6 default is for LiPo). The voltage divider and amps-per-volt depend on the power module (by hand).
+    battery: {cells: 6, v_charged: 4.2, v_empty: 3.3, capacity_mah: 10000}

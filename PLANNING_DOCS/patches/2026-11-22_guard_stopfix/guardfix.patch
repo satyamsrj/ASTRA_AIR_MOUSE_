@@ -1,0 +1,545 @@
+diff -ruN orig/nidar_config/config/flight_envelope_guard.yaml new/nidar_config/config/flight_envelope_guard.yaml
+--- a/catkin_ws/src/nidar_config/config/flight_envelope_guard.yaml	2026-11-22 19:43:48.334133083 +0000
++++ b/catkin_ws/src/nidar_config/config/flight_envelope_guard.yaml	2026-11-22 19:51:51.505006774 +0000
+@@ -131,6 +131,15 @@
+   clearance_fit_margin_m: 0.0
+   # 2026-11-21 jerk fix (GENERATED from nidar/guard/clearance by apply_mission_config.py)
+   clearance_brake_t_min_s: 0.1
++  # 2026-11-22 stop fix (guardfix/guardfix.patch): stopping-distance position limit on every wall
++  # sector < slow_m, and outward velocity feed-forward + damping on a PUSH. false = rollback.
++  clearance_pos_stop: true
++  clearance_pos_stop_acc: 0.5
++  clearance_pos_stop_lat_s: 0.3
++  clearance_pos_stop_margin_m: 0.0
++  clearance_push_vel: true
++  clearance_push_vel_damp: 0.5
++  clearance_push_vel_max: 0.3
+   # Acceleration feed-forward limits (GENERATED from nidar/guard by apply_mission_config.py)
+   max_accel_ff_xy: 1.0
+   max_accel_ff_z: 0.5
+diff -ruN orig/nidar_config/config/mission_config.yaml new/nidar_config/config/mission_config.yaml
+--- a/catkin_ws/src/nidar_config/config/mission_config.yaml	2026-11-22 19:44:12.085078852 +0000
++++ b/catkin_ws/src/nidar_config/config/mission_config.yaml	2026-11-22 19:51:51.505006774 +0000
+@@ -1010,6 +1010,20 @@
+       # approach (v_n >= 0.4 m/s) still gets brake_acc_max. hard_m / slow_m / brake_acc_max unchanged.
+       # Notes: /home/developer/nidar_analysis/fix_2026-11-21/jerk/NOTES.md. 0 = off.
+       brake_t_min_s: 0.1
++      # 2026-11-22 stop fix (/home/developer/nidar_analysis/p1_2026-11-22/guardfix/). A FUEL
++      # hover point ahead with zero velocity was limited by the clamp alone (setpoint ON hard_m),
++      # and a PUSH was a position-only correction. (1) pos_stop: for every wall sector < slow_m
++      # the setpoint's toward-wall displacement <= d - hard_m - margin - (v lat + v^2 / 2 acc),
++      # v = measured / feed-forward speed toward it. (2) push_vel: on a PUSH the velocity FF gets
++      # >= min(push_vel_max, gain (r_push - d) + push_vel_damp v_toward) outward. Need ws2_enable.
++      # hard_m / slow_m unchanged, pos_stop_margin_m 0 (a margin needs the user's approval).
++      pos_stop: true            # false = rollback of (1)
++      pos_stop_acc: 0.5         # m/s^2 decel assumed for the stopping distance
++      pos_stop_lat_s: 0.3       # s latency term (EKF / PX4 / 10 Hz scan)
++      pos_stop_margin_m: 0.0    # m beyond hard_m; 0 = none
++      push_vel: true            # false = rollback of (2)
++      push_vel_damp: 0.5        # x measured inward speed added to the outward FF
++      push_vel_max: 0.3         # m/s cap of the outward FF on a PUSH
+ 
+   # ---------------------------------------------------------------------------
+   # SURVIVOR DETECTION  (Phase 4)
+Binary files orig/nidar_config/scripts/__pycache__/apply_mission_config.cpython-38.pyc and new/nidar_config/scripts/__pycache__/apply_mission_config.cpython-38.pyc differ
+diff -ruN orig/nidar_config/scripts/apply_mission_config.py new/nidar_config/scripts/apply_mission_config.py
+--- a/catkin_ws/src/nidar_config/scripts/apply_mission_config.py	2026-11-22 19:49:51.254691155 +0000
++++ b/catkin_ws/src/nidar_config/scripts/apply_mission_config.py	2026-11-22 19:49:51.269691613 +0000
+@@ -1230,7 +1230,10 @@
+                 'push_normal', 'pos_protect', 'pos_rate_mps', 'unseen_min_pts',
+                 'brake_in_stop_s', 'fit_margin_m',
+                 # 2026-11-21 jerk fix (optional as well)
+-                'brake_t_min_s'):
++                'brake_t_min_s',
++                # 2026-11-22 stop fix (optional as well)
++                'pos_stop', 'pos_stop_acc', 'pos_stop_lat_s', 'pos_stop_margin_m',
++                'push_vel', 'push_vel_damp', 'push_vel_max'):
+         if key not in cl:
+             continue
+         val = str(bool(cl[key])).lower() if isinstance(cl[key], bool) else cl[key]
+diff -ruN orig/nidar_safety/scripts/clearance.py new/nidar_safety/scripts/clearance.py
+--- a/catkin_ws/src/nidar_safety/scripts/clearance.py	2026-11-22 19:43:48.330133093 +0000
++++ b/catkin_ws/src/nidar_safety/scripts/clearance.py	2026-11-22 19:46:32.288779754 +0000
+@@ -513,6 +513,62 @@
+     return x, y
+ 
+ 
++
++def stop_distance(v, a_stop, t_lat):
++    """2026-11-22 stop fix. Distance to stop from speed v (>= 0): v t_lat + v^2 / (2 a_stop)
++    (no quadratic term for a_stop <= 0)."""
++    v = max(0.0, float(v))
++    return v * max(0.0, t_lat) + (v * v / (2.0 * a_stop) if a_stop > 0.0 else 0.0)
++
++
++def cap_displacement_stop(cmd_xy, sectors, vel_meas, vel_ff, r_hard, r_slow, a_stop, t_lat,
++                          margin_m=0.0, passes=3):
++    """2026-11-22 stop fix. Stopping-distance limit on the vehicle -> setpoint displacement, for
++    EVERY wall sector (d, n_away) with d < r_slow, whatever the feed-forward says: the part toward
++    that wall is at most max(0, d - r_hard - margin_m - stop_distance(v)), v = the larger of the
++    measured (vel_meas, None = unknown) and feed-forward (vel_ff) speeds toward it. With v = 0 the
++    setpoint may still reach hard_m (same as clamp_segment); the faster the vehicle closes, the
++    earlier the setpoint stops, so PX4's position term starts braking before hard_m.
++    Along-wall and away parts are untouched; a few passes settle corners. Returns (x, y)."""
++    x, y = float(cmd_xy[0]), float(cmd_xy[1])
++    lim = []
++    for d, n in sectors:
++        if n is None or not d < r_slow:
++            continue
++        v = toward_speed(vel_ff, n) if vel_ff is not None else 0.0
++        if vel_meas is not None:
++            v = max(v, toward_speed(vel_meas, n))
++        lim.append((n, max(0.0, d - r_hard - margin_m - stop_distance(v, a_stop, t_lat))))
++    for _ in range(passes):
++        moved = False
++        for n, allow in lim:
++            t = -(x * n[0] + y * n[1])
++            if t > allow + 1e-12:
++                x += (t - allow) * n[0]
++                y += (t - allow) * n[1]
++                moved = True
++        if not moved:
++            break
++    return x, y
++
++
++def push_velocity(vel_xy, walls, r_push, gain, damp, v_max, vel_meas=None):
++    """2026-11-22 stop fix. Velocity feed-forward on a PUSH: along the normal n of every wall
++    (d, n_away) with d < r_push the outward component is raised to at least
++    min(v_max, gain (r_push - d) + damp x measured speed toward that wall); FUEL's along-wall
++    part and any larger outward part stay. Returns (x, y)."""
++    x, y = float(vel_xy[0]), float(vel_xy[1])
++    for d, n in walls:
++        if n is None or not d < r_push:
++            continue
++        vt = toward_speed(vel_meas, n) if vel_meas is not None else 0.0
++        need = min(max(0.0, v_max), gain * (r_push - d) + max(0.0, damp) * vt)
++        out = x * n[0] + y * n[1]
++        if out < need:
++            x += (need - out) * n[0]
++            y += (need - out) * n[1]
++    return x, y
++
+ def filter_sectors(cur, prev, r_slow, hyst_m=0.0, alpha_up=0.3, rise_mps=0.5, dt=0.1,
+                    match_cos=0.866):
+     """2026-11-17 smooth B. Scan-to-scan filter of the sector obstacles used by the velocity cap.
+diff -ruN orig/nidar_safety/scripts/flight_envelope_guard.py new/nidar_safety/scripts/flight_envelope_guard.py
+--- a/catkin_ws/src/nidar_safety/scripts/flight_envelope_guard.py	2026-11-22 19:43:48.329133095 +0000
++++ b/catkin_ws/src/nidar_safety/scripts/flight_envelope_guard.py	2026-11-22 19:51:51.506006798 +0000
+@@ -222,6 +222,9 @@
+         # 2026-11-21 jerk fix: brake stopping-distance floor (class default 0 = off).
+         for name in self._JERK_PARAMS:
+             setattr(self, name, rospy.get_param(param_ns + name, getattr(type(self), name)))
++        # 2026-11-22 stop fix: stopping-distance position limit + PUSH velocity (class default off).
++        for name in self._STOP_PARAMS:
++            setattr(self, name, rospy.get_param(param_ns + name, getattr(type(self), name)))
+         self.clearance_pts = np.zeros((0, 2))
+         self.clearance_near = (float('inf'), None)   # nearest_obstacle(clearance_pts), per scan
+         self.clearance_sectors = []                  # clr.sector_obstacles, per scan
+@@ -479,6 +482,30 @@
+     # brake cannot ask more than v_n / (2 t_min) of a slow creep at the hard line. 0 = off.
+     clearance_brake_t_min_s = 0.0
+     _JERK_PARAMS = ('clearance_brake_t_min_s',)
++    # 2026-11-22 stop fix (/home/developer/nidar_analysis/p1_2026-11-22/guardfix/).
++    # (1) clearance_pos_stop: for EVERY wall sector within slow_m, the toward-wall part of the
++    # sent position's displacement from the vehicle is limited to
++    # d - hard_m - (v t_lat + v^2 / (2 a_stop)), v = max(measured, feed-forward) speed toward that
++    # wall (clr.cap_displacement_stop). The older cap_displacement_sectors only acts when FUEL's
++    # feed-forward toward the wall exceeds the speed cap, so a FUEL hover point ahead with zero
++    # velocity was limited by the clamp alone, which puts the setpoint ON hard_m.
++    # (2) clearance_push_vel: on a PUSH, the velocity feed-forward gets an outward component of at
++    # least min(push_vel_max, gain (r_push - d) + push_vel_damp x measured toward speed) along the
++    # normal of every wall inside r_push (clr.push_velocity) instead of FUEL's zero velocity, so
++    # PX4's velocity loop brakes the inward motion instead of a soft position-only correction.
++    # Both need clearance_ws2_enable (wall-normal sectors). Class defaults off (= behaviour
++    # before); the shipped yaml turns both on. hard_m / slow_m unchanged; no extra margin
++    # (clearance_pos_stop_margin_m 0).
++    clearance_pos_stop = False           # (1) on/off
++    clearance_pos_stop_acc = 0.5         # m/s^2: decel assumed for the stopping distance
++    clearance_pos_stop_lat_s = 0.3       # s: latency term of the stopping distance (EKF, PX4, scan)
++    clearance_pos_stop_margin_m = 0.0    # m: extra distance beyond hard_m (needs user approval)
++    clearance_push_vel = False           # (2) on/off
++    clearance_push_vel_damp = 0.5        # x measured toward speed added to the outward speed
++    clearance_push_vel_max = 0.3         # m/s: max outward feed-forward on a PUSH
++    _STOP_PARAMS = ('clearance_pos_stop', 'clearance_pos_stop_acc', 'clearance_pos_stop_lat_s',
++                    'clearance_pos_stop_margin_m', 'clearance_push_vel', 'clearance_push_vel_damp',
++                    'clearance_push_vel_max')
+ 
+     def _init_clearance_runtime(self):
+         """Runtime state of the wall-contact fixes (also called by the unit tests)."""
+@@ -934,6 +961,7 @@
+         self._clr_brake_ctx = None
+         self._clr_brake_margins = None
+         self._clr_pos_ctx = None
++        self._clr_stop_v = None
+         if not self.clearance_enable:
+             self.clearance_state = 'OFF'
+             self.clr_latched = False
+@@ -1009,6 +1037,16 @@
+             cap_shape=self._ws2_cap_shape(),
+             walls=list(sectors) if self._ws2_on('clearance_push_normal') else None)
+         self._clr_pos_ctx = (c, s, cap_sectors, vel_b, r_slow_cap, list(sectors) + rear_cap)
++        if code == clr.CODE_PUSH and self._ws2_on('clearance_push_vel'):
++            # 2026-11-22 stop fix (2): outward velocity feed-forward plus damping of the measured
++            # inward speed on every wall inside r_push (the nearest one always included).
++            d0, n0 = self.clearance_near
++            inside = [(d0, n0)] + [(d, n) for d, n in sectors if n is not None and d < r_push]
++            vel_o = clr.push_velocity(vel_o, inside, r_push, self.clearance_gain,
++                                      self.clearance_push_vel_damp, self.clearance_push_vel_max,
++                                      vm_b)
++        # 2026-11-22 stop fix (1): measured and sent (capped) velocity for _pos_stop_b.
++        self._clr_stop_v = (vm_b, vel_o)
+         self.clr_latched = code == clr.CODE_PUSH      # only the push is latched (doors stay passable)
+         self.clr_near_wall = self.clearance_near[0] < self.clearance_yaw_cap_m
+         if code is not None:
+@@ -1093,6 +1131,21 @@
+         self.clr_diag_brake = (self.clr_brake_w[1], -self.clr_brake_w[0], vn)
+         return self.clr_brake_w
+ 
++    def _pos_stop_b(self, b):
++        """2026-11-22 stop fix (1): clr.cap_displacement_stop on the body-frame displacement b
++        (vehicle -> setpoint), on the raw wall sectors of the last filter call, with the measured
++        velocity and the sent (capped) feed-forward. Unchanged when off or without that context."""
++        ctx = getattr(self, '_clr_brake_ctx', None)
++        sv = getattr(self, '_clr_stop_v', None)
++        # WS-2 only: the old (pre WS-2) sectors are the nearest points per 30 deg bin, so a side
++        # wall shows up as oblique "obstacles ahead" and the limit would cut along-wall motion.
++        if not self._ws2_on('clearance_pos_stop') or ctx is None or sv is None:
++            return b
++        return clr.cap_displacement_stop(
++            b, ctx[2], sv[0], sv[1], self.clearance_hard_m, self.clearance_slow_m,
++            self.clearance_pos_stop_acc, self.clearance_pos_stop_lat_s,
++            self.clearance_pos_stop_margin_m)
++
+     def _smooth_position(self, pose_w, p_fuel, p_clr, code):
+         """2026-11-17 smooth B (item 4). Continuous sent position for accepted commands.
+ 
+@@ -1127,6 +1180,7 @@
+         cmd_b = clr.cap_displacement_sectors(cmd_b, vel_b, cap_sectors, self.clearance_hard_m,
+                                              r_slow_cap, self.clearance_gain,
+                                              self.clearance_pos_lead_s)
++        cmd_b = self._pos_stop_b(cmd_b)
+         tx = pose_w[0] + c * cmd_b[0] - s * cmd_b[1]
+         ty = pose_w[1] + s * cmd_b[0] + c * cmd_b[1]
+         o_tgt = (tx - p_fuel[0], ty - p_fuel[1])
+@@ -1143,6 +1197,11 @@
+         # Backstop 1: same clamp as apply_clearance (never trade protection for smoothness).
+         dx, dy = px - pose_w[0], py - pose_w[1]
+         b = (c * dx + s * dy, -s * dx + c * dy)
++        b_st = self._pos_stop_b(b)           # 2026-11-22 stop fix (1) backstop
++        if b_st != b:
++            b = b_st
++            px = pose_w[0] + c * b[0] - s * b[1]
++            py = pose_w[1] + s * b[0] + c * b[1]
+         b2, clamped = clr.clamp_segment(self.clearance_pts, b, self.clearance_hard_m)
+         if clamped:
+             px = pose_w[0] + c * b2[0] - s * b2[1]
+@@ -1181,6 +1240,7 @@
+                                                  r_slow_cap, self.clearance_gain,
+                                                  self.clearance_pos_lead_s,
+                                                  cap_shape=self._ws2_cap_shape())
++            cmd_b = self._pos_stop_b(cmd_b)
+             tx = pose_w[0] + c * cmd_b[0] - s * cmd_b[1]
+             ty = pose_w[1] + s * cmd_b[0] + c * cmd_b[1]
+         normals = [rot(n) for _, n in walls if n is not None]
+@@ -1215,6 +1275,11 @@
+             if clamped:
+                 px, py = tx, ty
+         else:
++            b_st = self._pos_stop_b(b)       # 2026-11-22 stop fix (1) backstop
++            if b_st != b:
++                b = b_st
++                px = pose_w[0] + c * b[0] - s * b[1]
++                py = pose_w[1] + s * b[0] + c * b[1]
+             b2, clamped = clr.clamp_segment(self.clearance_pts, b, self.clearance_hard_m)
+             if clamped:
+                 px = pose_w[0] + c * b2[0] - s * b2[1]
+@@ -1280,14 +1345,14 @@
+         # Own state: a hold call must not touch the FUEL path's latch / near-wall / brake state.
+         keep = (self.clr_latched, self.clr_near_wall, self.clr_brake_w, self.clr_diag_brake,
+                 self._clr_brake_ctx, getattr(self, '_clr_pos_ctx', None),
+-                getattr(self, 'clr_rear_cap', False))
++                getattr(self, 'clr_rear_cap', False), getattr(self, '_clr_stop_v', None))
+         self.clr_latched = self.clr_hold_latched
+         try:
+             xw2, yw2, _, _, _, _, _ = self._clearance_filter(pose_w, xw, yw, 0.0, 0.0)
+             self.clr_hold_latched = self.clr_latched
+         finally:
+             (self.clr_latched, self.clr_near_wall, self.clr_brake_w, self.clr_diag_brake,
+-             self._clr_brake_ctx, self._clr_pos_ctx, self.clr_rear_cap) = keep
++             self._clr_brake_ctx, self._clr_pos_ctx, self.clr_rear_cap, self._clr_stop_v) = keep
+         # A push must not move the hold point past the world envelope.
+         xw2 = min(max(xw2, self.eff_xw_min), self.eff_xw_max)
+         yw2 = min(max(yw2, self.eff_yw_min), self.eff_yw_max)
+diff -ruN orig/nidar_safety/test/test_clearance.py new/nidar_safety/test/test_clearance.py
+--- a/catkin_ws/src/nidar_safety/test/test_clearance.py	2026-11-22 19:43:48.332133088 +0000
++++ b/catkin_ws/src/nidar_safety/test/test_clearance.py	2026-11-22 19:50:19.758540448 +0000
+@@ -1149,5 +1149,106 @@
+             prev = b
+ 
+ 
++
++class StopFixTest(unittest.TestCase):
++    """2026-11-22 stop fix: cap_displacement_stop (every wall < slow_m, stopping distance from the
++    measured / feed-forward toward speed) and push_velocity (outward FF + damping on a PUSH)."""
++    H, S, A, L = 0.40, 0.85, 0.5, 0.3
++    FRONT = (1.0, 0.0)      # displacement / velocity straight ahead (body x)
++    WALL_AHEAD = (-1.0, 0.0)   # n_away of a wall ahead
++
++    def cap(self, cmd, sectors, vm=None, vff=(0.0, 0.0), margin=0.0):
++        return clr.cap_displacement_stop(cmd, sectors, vm, vff, self.H, self.S, self.A, self.L,
++                                         margin)
++
++    def test_stop_distance(self):
++        self.assertEqual(clr.stop_distance(0.0, 0.5, 0.3), 0.0)
++        self.assertAlmostEqual(clr.stop_distance(0.2, 0.5, 0.3), 0.06 + 0.04)
++        self.assertAlmostEqual(clr.stop_distance(-0.3, 0.5, 0.3), 0.0)    # moving away
++        self.assertAlmostEqual(clr.stop_distance(0.2, 0.0, 0.3), 0.06)    # no decel term
++
++    def test_zero_feed_forward_still_limited(self):
++        """The 22 Nov gap: FUEL hover point 0.9 m ahead, zero velocity, wall ahead at 0.67 m.
++        cap_displacement_sectors leaves it alone (only the clamp binds, at hard_m); the stop cap
++        limits it by the measured approach speed."""
++        sec = [(0.67, self.WALL_AHEAD)]
++        old = clr.cap_displacement_sectors((0.9, 0.0), (0.0, 0.0), sec, self.H, self.S, 1.2, 0.1,
++                                           cap_shape=(0.05, 0.2, 0.05))
++        self.assertAlmostEqual(old[0], 0.9)                          # untouched before
++        at_rest = self.cap((0.9, 0.0), sec, vm=(0.0, 0.0))
++        self.assertAlmostEqual(at_rest[0], 0.67 - self.H)            # = the clamp, at hard_m
++        moving = self.cap((0.9, 0.0), sec, vm=(0.25, 0.0))
++        self.assertAlmostEqual(moving[0], 0.67 - self.H - (0.25 * 0.3 + 0.25 ** 2 / 1.0))
++        fast = self.cap((0.9, 0.0), sec, vm=(0.6, 0.0))
++        self.assertAlmostEqual(fast[0], 0.0)                         # no toward displacement
++
++    def test_feed_forward_speed_counts_too(self):
++        sec = [(0.67, self.WALL_AHEAD)]
++        a = self.cap((0.9, 0.0), sec, vm=(0.0, 0.0), vff=(0.25, 0.0))
++        b = self.cap((0.9, 0.0), sec, vm=(0.25, 0.0))
++        self.assertAlmostEqual(a[0], b[0])
++        c = self.cap((0.9, 0.0), sec, vm=None, vff=(0.0, 0.0))       # measured unknown
++        self.assertAlmostEqual(c[0], 0.67 - self.H)
++
++    def test_every_sector_not_only_the_nearest(self):
++        """Corner of run 20261122_172240: nearest wall on the side (0.58 m), the wall that is hit
++        ahead (0.67 m). The wall ahead is limited although it is not the nearest."""
++        sec = [(0.58, (0.0, -1.0)), (0.67, self.WALL_AHEAD)]
++        out = self.cap((0.9, 0.0), sec, vm=(0.2, 0.0))
++        self.assertAlmostEqual(out[0], 0.67 - self.H - (0.2 * 0.3 + 0.04))
++        self.assertAlmostEqual(out[1], 0.0)
++        # into the corner: both walls limited
++        out = self.cap((0.9, 0.5), sec, vm=(0.0, 0.0))
++        self.assertLessEqual(out[0], 0.67 - self.H + 1e-9)
++        self.assertLessEqual(out[1], 0.58 - self.H + 1e-9)
++
++    def test_along_and_away_untouched_and_far_walls_ignored(self):
++        sec = [(0.50, (0.0, -1.0))]                                   # wall on the left
++        self.assertEqual(self.cap((0.4, 0.0), sec, vm=(0.5, 0.0)), (0.4, 0.0))   # along
++        self.assertEqual(self.cap((0.0, -0.3), sec, vm=(0.0, 0.3)), (0.0, -0.3))  # away
++        self.assertEqual(self.cap((0.9, 0.0), [(0.86, self.WALL_AHEAD)], vm=(0.5, 0.0)),
++                         (0.9, 0.0))                                  # beyond slow_m
++        self.assertEqual(self.cap((0.9, 0.0), [(0.6, None)], vm=(0.5, 0.0)), (0.9, 0.0))
++
++    def test_door_jambs_do_not_block_passage(self):
++        """1.0 m door, centred: jambs 0.5 m each side. Motion through the door is along both jamb
++        normals, so neither the through-displacement nor the speed changes it."""
++        sec = [(0.5, (0.0, -1.0)), (0.5, (0.0, 1.0))]
++        self.assertEqual(self.cap((0.5, 0.0), sec, vm=(0.5, 0.0)), (0.5, 0.0))
++        # 3 cm off centre, drifting 0.05 m/s toward one jamb: only a small lateral limit
++        sec = [(0.47, (0.0, -1.0)), (0.53, (0.0, 1.0))]
++        out = self.cap((0.5, 0.1), sec, vm=(0.5, 0.05))
++        self.assertAlmostEqual(out[0], 0.5)
++        self.assertAlmostEqual(out[1], 0.47 - self.H - (0.05 * 0.3 + 0.0025))
++
++    def test_margin(self):
++        out = self.cap((0.9, 0.0), [(0.67, self.WALL_AHEAD)], vm=(0.0, 0.0), margin=0.05)
++        self.assertAlmostEqual(out[0], 0.67 - self.H - 0.05)
++
++    def test_push_velocity_outward_and_damping(self):
++        n = (-1.0, 0.0)                                               # wall ahead, inside hard_m
++        v = clr.push_velocity((0.0, 0.0), [(0.30, n)], 0.40, 1.2, 0.5, 0.3, (0.1, 0.0))
++        self.assertAlmostEqual(v[0], -(1.2 * 0.10 + 0.5 * 0.1))      # outward 0.17 m/s
++        self.assertAlmostEqual(v[1], 0.0)
++        v = clr.push_velocity((0.0, 0.0), [(0.10, n)], 0.40, 1.2, 0.5, 0.3, (0.3, 0.0))
++        self.assertAlmostEqual(v[0], -0.3)                           # capped
++        # along-wall FF kept, larger outward FF kept, walls outside r_push ignored
++        v = clr.push_velocity((0.0, 0.4), [(0.30, n)], 0.40, 1.2, 0.5, 0.3, None)
++        self.assertAlmostEqual(v[1], 0.4)
++        self.assertAlmostEqual(v[0], -0.12)
++        self.assertEqual(clr.push_velocity((-0.5, 0.0), [(0.30, n)], 0.40, 1.2, 0.5, 0.3, None),
++                         (-0.5, 0.0))
++        self.assertEqual(clr.push_velocity((0.2, 0.0), [(0.45, n)], 0.40, 1.2, 0.5, 0.3, None),
++                         (0.2, 0.0))
++        # continuous at r_push (no step when the push starts)
++        v = clr.push_velocity((0.0, 0.0), [(0.3999, n)], 0.40, 1.2, 0.5, 0.3, None)
++        self.assertLess(abs(v[0]), 1e-3)
++
++    def test_push_velocity_corner(self):
++        walls = [(0.30, (-1.0, 0.0)), (0.35, (0.0, -1.0))]
++        v = clr.push_velocity((0.0, 0.0), walls, 0.40, 1.2, 0.5, 0.3, None)
++        self.assertAlmostEqual(v[0], -0.12)
++        self.assertAlmostEqual(v[1], -0.06)
++
+ if __name__ == '__main__':
+     unittest.main()
+diff -ruN orig/nidar_safety/test/test_flight_envelope_guard.py new/nidar_safety/test/test_flight_envelope_guard.py
+--- a/catkin_ws/src/nidar_safety/test/test_flight_envelope_guard.py	2026-11-22 19:43:48.332133088 +0000
++++ b/catkin_ws/src/nidar_safety/test/test_flight_envelope_guard.py	2026-11-22 19:51:00.305678496 +0000
+@@ -2152,5 +2152,158 @@
+             self.assertAlmostEqual(res[(0.0, off)], res[(0.12, off)], places=6)
+ 
+ 
++    # -- 2026-11-22 stop fix -------------------------------------------------------------------
++    def stopfix_on(self, on=True):
++        """Shipped config (WS-2, rear, jerk fix) plus the stop-fix keys from the yaml; on=False
++        switches both stop-fix flags off (= behaviour before)."""
++        cfg = self.smooth_on(True, rear=True, ws2=True)
++        for k in feg.FlightEnvelopeGuard._JERK_PARAMS + feg.FlightEnvelopeGuard._STOP_PARAMS:
++            setattr(self.g, k, cfg[k])
++        if not on:
++            self.g.clearance_pos_stop = self.g.clearance_push_vel = False
++        return cfg
++
++    def test_stopfix_shipped_config_on_and_matches_mission_config(self):
++        import yaml
++        with open(self.GUARD_YAML) as fh:
++            cfg = yaml.safe_load(fh)['flight_envelope_guard']
++        with open(self.MISSION_YAML) as fh:
++            cl = yaml.safe_load(fh)['nidar']['guard']['clearance']
++        for k in feg.FlightEnvelopeGuard._STOP_PARAMS:
++            self.assertEqual(cl[k[len('clearance_'):]], cfg[k], msg=k)
++        self.assertIs(cfg['clearance_pos_stop'], True)
++        self.assertIs(cfg['clearance_push_vel'], True)
++        self.assertEqual(cfg['clearance_pos_stop_margin_m'], 0.0)      # no margin change
++        self.assertEqual((cfg['clearance_hard_m'], cfg['clearance_slow_m']), (0.4, 0.85))
++        self.assertFalse(feg.FlightEnvelopeGuard.clearance_pos_stop)   # class default: off
++        self.assertFalse(feg.FlightEnvelopeGuard.clearance_push_vel)
++
++    def _stopfix_one(self, on, walls, vel_fwd, cmd_w, n=5):
++        self.setUp()
++        g = self.g
++        self.stopfix_on(on)
++        for _ in range(n):
++            self.t += 0.05
++            g.last_vision_time = g.last_range_time = rospy.Time.from_sec(self.t)
++            self.world_pose(0.0, 0.0, 1.5)
++            self.set_vel(vel_fwd, 0.0)
++            self.scan_pts(self.walls_body(walls))
++            g.fuel_cb(self.cmd(cmd_w[0], cmd_w[1], 1.5))      # zero velocity feed-forward
++        return self.all_sent[-1]
++
++    def test_stopfix_hover_point_ahead_limited_by_stopping_distance(self):
++        """Run 20261122_172240 at -3..-2.3 s: nearest wall on the side (0.58 m), the wall that is
++        hit 0.67 m ahead, FUEL's hover point 0.9 m ahead with zero velocity, vehicle closing at
++        0.2 m/s. Before: only the clamp (setpoint on hard_m, ~0.27 m ahead). Now: d - hard_m -
++        stopping distance."""
++        walls = [('front', 0.67), ('left', 0.58)]
++        old = self._stopfix_one(False, walls, 0.2, (0.0, 0.9))
++        new = self._stopfix_one(True, walls, 0.2, (0.0, 0.9))
++        self.assertGreater(old.position.x, 0.25)                 # camera x = body forward
++        self.assertLessEqual(new.position.x, 0.67 - 0.40 - (0.2 * 0.3 + 0.04) + 0.01)
++        self.assertGreater(new.position.x, 0.10)                 # still flies toward FUEL
++        at_rest = self._stopfix_one(True, walls, 0.0, (0.0, 0.9))
++        self.assertGreater(at_rest.position.x, 0.25)             # at rest: as before (hard_m)
++
++    def test_stopfix_push_sends_outward_velocity(self):
++        walls = [('front', 0.30)]
++        old = self._stopfix_one(False, walls, 0.1, (0.0, 0.5))
++        new = self._stopfix_one(True, walls, 0.1, (0.0, 0.5))
++        self.assertGreaterEqual(old.velocity.x, -1e-9)           # before: zero velocity FF
++        self.assertAlmostEqual(new.velocity.x, -(1.2 * 0.15 + 0.5 * 0.1), places=6)  # latched r_push 0.45
++        self.assertAlmostEqual(new.velocity.y, 0.0, places=6)
++        self.assertLess(new.position.x, 0.0)                     # push point still outward
++
++    def test_stopfix_needs_ws2(self):
++        walls = [('front', 0.30)]
++        self.setUp()
++        g = self.g
++        self.stopfix_on(True)
++        g.clearance_ws2_enable = False
++        self.world_pose(0.0, 0.0, 1.5)
++        self.set_vel(0.1, 0.0)
++        self.scan_pts(self.walls_body(walls))
++        g.fuel_cb(self.cmd(0.0, 0.5, 1.5))
++        self.assertGreaterEqual(self.all_sent[-1].velocity.x, -1e-9)
++
++    def closed_loop_drift(self, fuel, walls_fn, steps, drift_mps, kp=0.6):
++        """PX4-like loop (MPC_XY_P kp, as the sim airframe's 0.6) on the EKF state, while the true
++        vehicle drifts drift_mps toward +y (world) unseen by the EKF (run 20261122_172240: EKF
++        y-velocity 0.03-0.07 m/s vs ground truth 0.14-0.15). Scans from the true position.
++        Returns the minimum true distance."""
++        g = self.g
++        pe, v, ar, off, dmin = np.zeros(2), np.zeros(2), np.zeros(2), np.zeros(2), 9.0
++        for i in range(steps):
++            self.t += 0.01
++            g.last_vision_time = g.last_range_time = rospy.Time.from_sec(self.t)
++            self.world_pose(pe[0], pe[1], 1.5)
++            self.set_vel(v[1], -v[0])
++            off[1] += drift_mps * 0.01
++            walls = walls_fn(pe + off)
++            dmin = min(dmin, min(d for _, d in walls))
++            if i % 10 == 0:
++                self.scan_pts(self.walls_body(walls))
++            pf, vf = fuel(pe)
++            m = self.cmd(pf[0], pf[1], 1.5)
++            m.velocity.x, m.velocity.y = vf[1], -vf[0]
++            g.fuel_cb(m)
++            t = self.all_sent[-1]
++            psp = np.array([-t.position.y, t.position.x])
++            vff = np.array([-t.velocity.y, t.velocity.x])
++            aff = np.array([-t.acceleration_or_force.y, t.acceleration_or_force.x])
++            a = aff + 1.8 * (vff + kp * (psp - pe) - v)
++            nrm = math.hypot(*a)
++            if nrm > 4.6:
++                a = a * 4.6 / nrm
++            ar += (a - ar) * 0.01 / 0.06
++            v = v + ar * 0.01
++            pe = pe + v * 0.01
++        return dmin
++
++    def test_stopfix_push_holds_against_unseen_drift(self):
++        """FUEL hover point 0.9 m ahead (zero velocity) behind a wall 0.67 m ahead, in a corner;
++        the vehicle drifts 0.1 m/s toward the wall unseen by the EKF. Before: the position-only
++        push lets it in to ~0.28 m (sim: guard dmin median 0.266 in PUSH). Now >= 0.34 m."""
++        fuel = lambda p: ((p[0] + 0.3, p[1] + 0.9), (0.0, 0.0))
++        walls = lambda p: [('front', 0.67 - p[1]), ('left', 0.58 + p[0])]
++        res = {}
++        for on in (False, True):
++            self.setUp()
++            self.stopfix_on(on)
++            res[on] = self.closed_loop_drift(fuel, walls, 600, 0.10)
++        self.assertLess(res[False], 0.30)
++        self.assertGreater(res[True], 0.34)
++        for on in (False, True):                               # no drift: never inside hard_m
++            self.setUp()
++            self.stopfix_on(on)
++            self.assertGreater(self.closed_loop_drift(fuel, walls, 600, 0.0), 0.40)
++
++    def test_stopfix_door_1m_still_passes(self):
++        """1.0 m door in a 0.15 m thick wall, FUEL straight through at 0.5 m/s, 0 / 3 / 6 cm off
++        the centre line, stop fix on: passes, never inside hard_m, not slower than without."""
++        step = 0.025
++        xs = np.arange(-2.0, 2.0 + 1e-9, step)
++        xs = xs[np.abs(xs) >= 0.5]
++        ys = np.arange(1.0, 1.15 + 1e-9, step)
++        W = np.concatenate([np.stack([xs, np.full_like(xs, 1.0)], 1),
++                            np.stack([xs, np.full_like(xs, 1.15)], 1)]
++                           + [np.stack([np.full_like(ys, sx), ys], 1) for sx in (-0.5, 0.5)])
++        for off in (0.0, 0.03, 0.06):
++            out = {}
++            for on in (False, True):
++                self.setUp()
++                self.stopfix_on(on)
++
++                def scan(p):
++                    b = np.stack([W[:, 1] - p[1], -(W[:, 0] - p[0])], 1)
++                    r = np.hypot(b[:, 0], b[:, 1])
++                    self.scan_pts(b[(r >= 0.2) & (r <= 2.0)])
++                walls = lambda p: [('door', float(np.hypot(W[:, 0] - p[0], W[:, 1] - p[1]).min()))]
++                out[on] = self.closed_loop(lambda t, p: ((off, p[1] + 0.4), (0.0, 0.5)), walls,
++                                           (0.0, 0.5), 600, scan_fn=scan)
++            self.assertGreater(out[True]['sent'][-1][1], 2.0, msg='off %.2f' % off)
++            self.assertGreater(out[True]['dmin'], 0.40, msg='off %.2f' % off)
++            self.assertGreater(out[True]['sent'][-1][1], out[False]['sent'][-1][1] - 0.10)
++
+ if __name__ == '__main__':
+     unittest.main()

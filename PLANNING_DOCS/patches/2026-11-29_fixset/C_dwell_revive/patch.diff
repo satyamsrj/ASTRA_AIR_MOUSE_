@@ -1,0 +1,561 @@
+--- a/catkin_ws/src/fuel/fuel_planner/active_perception/include/active_perception/frontier_finder.h
++++ b/catkin_ws/src/fuel/fuel_planner/active_perception/include/active_perception/frontier_finder.h
+@@ -109,6 +109,10 @@
+   // records the request; searchFrontiers() does the move, with fresh cost/path/viewpoint lists,
+   // exactly as for a newly found cluster. Returns nothing; the count is logged there.
+   void requestReviveRetiredSince(const ros::Time& since);
++  // 2026-11-29: how many dormant clusters were RETIRED by a watchdog (retired_at_ set) and so can
++  // be brought back by requestReviveRetiredSince(). Published by the FSM as
++  // /exploration/retired_count for the mission tree's dwell decision.
++  int getRetiredCount() const;
+   // Is ANY viewpoint of ANY live frontier within tol of pos? Used by the target hysteresis to
+   // ask "does my committed target still have something to see?" -- which must be answered
+   // against every sampled viewpoint, not against the one-representative-per-frontier list the
+--- a/catkin_ws/src/fuel/fuel_planner/active_perception/src/frontier_finder.cpp
++++ b/catkin_ws/src/fuel/fuel_planner/active_perception/src/frontier_finder.cpp
+@@ -190,6 +190,13 @@
+   ROS_WARN_THROTTLE(5.0, "Frontier t: %lf", (ros::Time::now() - t1).toSec());
+ }
+ 
++int FrontierFinder::getRetiredCount() const {
++  int n = 0;
++  for (const auto& f : dormant_frontiers_)
++    if (!f.retired_at_.isZero()) ++n;
++  return n;
++}
++
+ void FrontierFinder::requestReviveRetiredSince(const ros::Time& since) {
+   if (pending_revive_since_.isZero() || since < pending_revive_since_) pending_revive_since_ = since;
+ }
+--- a/catkin_ws/src/fuel/fuel_planner/exploration_manager/include/exploration_manager/fast_exploration_fsm.h
++++ b/catkin_ws/src/fuel/fuel_planner/exploration_manager/include/exploration_manager/fast_exploration_fsm.h
+@@ -7,6 +7,8 @@
+ #include <nav_msgs/Path.h>
+ #include <std_msgs/Empty.h>
+ #include <std_msgs/Bool.h>
++#include <std_msgs/Float64.h>
++#include <std_msgs/Int32.h>
+ #include <nav_msgs/Odometry.h>
+ #include <visualization_msgs/Marker.h>
+ 
+@@ -84,6 +86,11 @@
+   ros::NodeHandle node_;
+   ros::Timer exec_timer_, safety_timer_, vis_timer_, frontier_timer_;
+   ros::Subscriber trigger_sub_, odom_sub_, stop_sub_;
++  // 2026-11-29: the mission tree's dwell decision. /mission/revive_retired (Float64 lookback
++  // seconds, <= 0 = every retired cluster) brings retired clusters back; /exploration/retired_count
++  // (Int32, 2 Hz) says whether there are any.
++  ros::Subscriber revive_sub_;
++  ros::Publisher retired_count_pub_;
+   ros::Publisher replan_pub_, new_pub_, bspline_pub_, completed_pub_;
+   // The viewpoint this replan actually committed to. Published purely so a run can be analysed
+   // afterwards: "Next view:" already went to std::cout, but with no timestamp, which makes it
+@@ -116,6 +123,7 @@
+   void frontierCallback(const ros::TimerEvent& e);
+   void triggerCallback(const nav_msgs::PathConstPtr& msg);
+   void stopExplorationCallback(const std_msgs::BoolConstPtr& msg);
++  void reviveRetiredCallback(const std_msgs::Float64ConstPtr& msg);
+   void odometryCallback(const nav_msgs::OdometryConstPtr& msg);
+   // Runs on a detached thread, so it only ever touches the copies handed to it: reading the
+   // live local_data_/frontiers_ raced the next replan and aborted the node (2026-10-16).
+--- a/catkin_ws/src/fuel/fuel_planner/exploration_manager/src/fast_exploration_fsm.cpp
++++ b/catkin_ws/src/fuel/fuel_planner/exploration_manager/src/fast_exploration_fsm.cpp
+@@ -69,6 +69,10 @@
+   stop_sub_ = nh.subscribe("/mission/stop_exploration", 1,
+                            &FastExplorationFSM::stopExplorationCallback, this);
+ 
++  revive_sub_ = nh.subscribe("/mission/revive_retired", 1,
++                             &FastExplorationFSM::reviveRetiredCallback, this);
++  retired_count_pub_ = nh.advertise<std_msgs::Int32>("/exploration/retired_count", 1);
++
+   replan_pub_ = nh.advertise<std_msgs::Empty>("/planning/replan", 10);
+   new_pub_ = nh.advertise<std_msgs::Empty>("/planning/new", 10);
+   bspline_pub_ = nh.advertise<bspline::Bspline>("/planning/bspline", 10);
+@@ -612,6 +616,12 @@
+   static int delay = 0;
+   if (++delay < 5) return;
+ 
++  {
++    std_msgs::Int32 rc;
++    rc.data = expl_manager_->frontier_finder_->getRetiredCount();
++    retired_count_pub_.publish(rc);
++  }
++
+   if (state_ == WAIT_TRIGGER || state_ == FINISH) {
+     auto ft = expl_manager_->frontier_finder_;
+     auto ed = expl_manager_->ed_;
+@@ -659,6 +669,24 @@
+   // }
+ }
+ 
++void FastExplorationFSM::reviveRetiredCallback(const std_msgs::Float64ConstPtr& msg) {
++  // The mission tree saw a second dwell with coverage still low and retired clusters left: bring
++  // them back. Records the request only; searchFrontiers() does the move (see
++  // requestReviveRetiredSince). The stall clocks restart so the revived targets are not retired
++  // again before the vehicle has had a chance to fly to them.
++  const double lookback = std::isfinite(msg->data) ? msg->data : 0.0;
++  const double now_s = ros::Time::now().toSec();
++  const ros::Time since(lookback > 0.0 ? std::max(1e-3, now_s - lookback) : 1e-3);
++  auto ed = expl_manager_->ed_;
++  expl_manager_->frontier_finder_->requestReviveRetiredSince(since);
++  if (!ed->last_progress_time_.isZero()) ed->last_progress_time_ = ros::Time::now();
++  ed->target_progress_time_ = ros::Time::now();
++  ed->target_best_dist_ = 1e9;
++  ed->has_last_target_ = false;
++  ROS_WARN("[FSM] mission layer asked to revive retired clusters (lookback %.0f s, %d retired).",
++           lookback, expl_manager_->frontier_finder_->getRetiredCount());
++}
++
+ void FastExplorationFSM::stopExplorationCallback(const std_msgs::BoolConstPtr& msg) {
+   if (!msg->data || stop_requested_) return;
+   stop_requested_ = true;
+--- a/catkin_ws/src/nidar_config/config/mission_config.yaml
++++ b/catkin_ws/src/nidar_config/config/mission_config.yaml
+@@ -1463,6 +1463,18 @@
+     dwell_check: true
+     dwell_s: 60.0
+     dwell_radius_m: 1.2
++    # 29 Nov (batch10 run 5, 20261128_233921: DWELL 2 at 876 s ended exploration with 22+ frontier
++    # retirements and the NE quadrant never entered): a SECOND dwell no longer ends the exploration
++    # while coverage is under dwell_revive_coverage_pct, FUEL reports retired clusters
++    # (/exploration/retired_count) and the mission clock is under (clock_limit_s -
++    # clock_return_margin_s - dwell_revive_margin_s): the retired clusters are revived
++    # (/mission/revive_retired) and the target abandoned instead. At most dwell_revive_max times;
++    # 0 = the old behaviour. The 25 min cap (clock reserve return at 1500 s) is untouched.
++    dwell_revive_max: 2
++    dwell_revive_coverage_pct: 85.0   # keep equal to complete_min_coverage_pct
++    dwell_revive_margin_s: 120.0
++    dwell_revive_info_s: 10.0
++    dwell_revive_lookback_s: 0.0      # <= 0: revive every retired cluster
+     # Final approach and landing. land_mode offboard: align over the recorded pad on FAST-LIO's
+     # distance, then descend in OFFBOARD onto it (xy = pad + low-passed EKF-minus-LIO, frozen
+     # under land_xy_freeze_m of range; AUTO.LAND if FAST-LIO goes stale). auto: the old EKF
+Binary files /dev/null and b/catkin_ws/src/nidar_config/scripts/__pycache__/apply_mission_config.cpython-38.pyc differ
+--- a/catkin_ws/src/nidar_config/scripts/apply_mission_config.py
++++ b/catkin_ws/src/nidar_config/scripts/apply_mission_config.py
+@@ -339,6 +339,22 @@
+                           'props (needs > %.4f)' % (float(m3['mount_height']), low,
+                                                    float(m3.get('mount_pitch_deg', 0.0)), need))
+ 
++    # Dwell revive (29 Nov fix C): bounded, and the revive window must close before the return
++    # reserve so the 25 min cap (clock_limit_s - clock_return_margin_s) still wins.
++    mb = cfg.get('mission_bt') or {}
++    ms_cfg = cfg.get('mission') or {}
++    if int(mb.get('dwell_revive_max', 0)) < 0 or int(mb.get('dwell_revive_max', 0)) > 5:
++        errors.append('mission_bt.dwell_revive_max %s must be 0..5' % mb.get('dwell_revive_max'))
++    if float(mb.get('dwell_revive_margin_s', 120.0)) < 0 or float(mb.get('dwell_revive_margin_s', 120.0)) > \
++            float(ms_cfg.get('clock_limit_s', 1800.0)) - float(ms_cfg.get('clock_return_margin_s', 300.0)):
++        errors.append('mission_bt.dwell_revive_margin_s out of range (0 .. return-reserve time)')
++    if 'dwell_revive_coverage_pct' in mb and \
++            float(mb['dwell_revive_coverage_pct']) > float(mb.get('complete_min_coverage_pct', 85.0)):
++        errors.append('mission_bt.dwell_revive_coverage_pct %.1f above complete_min_coverage_pct '
++                      '%.1f: a dwell would revive where FUEL "completed" already counts as done' % (
++                          float(mb['dwell_revive_coverage_pct']),
++                          float(mb.get('complete_min_coverage_pct', 85.0))))
++
+     # Vehicle profile (own frame, own prop geometry): exact lowest-ray / prop-disc test, and the
+     # rangefinder must read on the pad (the iris lost its height pin when it could not).
+     if cfg['vehicle']['model'] in VEHICLE_PROFILES:
+--- /dev/null
++++ b/catkin_ws/src/nidar_config/test/test_dwell_revive_validation.py
+@@ -0,0 +1,42 @@
++#!/usr/bin/env python3
++"""29 Nov fix C: apply_mission_config.validate bounds the dwell revive."""
++import copy
++import os
++import sys
++import unittest
++
++import yaml
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++sys.path.insert(0, os.path.join(HERE, '..', 'scripts'))
++import apply_mission_config as amc  # noqa: E402
++
++CFG = yaml.safe_load(open(os.path.join(HERE, '..', 'config', 'mission_config.yaml')))['nidar']
++
++
++def errs(cfg):
++    return [e for e in amc.validate(cfg)[0] if 'dwell_revive' in e]
++
++
++class DwellReviveValidation(unittest.TestCase):
++    def test_shipped_clean(self):
++        self.assertEqual(errs(CFG), [])
++
++    def test_unbounded_max_rejected(self):
++        c = copy.deepcopy(CFG)
++        c['mission_bt']['dwell_revive_max'] = 50
++        self.assertTrue(errs(c))
++
++    def test_margin_past_the_return_reserve_rejected(self):
++        c = copy.deepcopy(CFG)
++        c['mission_bt']['dwell_revive_margin_s'] = 5000.0
++        self.assertTrue(errs(c))
++
++    def test_gate_above_completion_gate_rejected(self):
++        c = copy.deepcopy(CFG)
++        c['mission_bt']['dwell_revive_coverage_pct'] = 99.0
++        self.assertTrue(errs(c))
++
++
++if __name__ == '__main__':
++    unittest.main()
+--- a/catkin_ws/src/nidar_mission_bt/scripts/mission_bt_node.py
++++ b/catkin_ws/src/nidar_mission_bt/scripts/mission_bt_node.py
+@@ -32,7 +32,7 @@
+ from quadrotor_msgs.msg import PositionCommand
+ from tf2_msgs.msg import TFMessage
+ from sensor_msgs.msg import BatteryState, PointCloud2, Range
+-from std_msgs.msg import Bool, Float32, Float64, Float64MultiArray, String
++from std_msgs.msg import Bool, Float32, Float64, Float64MultiArray, Int32, String
+ from tf.transformations import euler_from_quaternion
+ 
+ from nidar_mission_bt import params as params_mod
+@@ -67,6 +67,7 @@
+         self.pub_trigger = rospy.Publisher('/waypoint_generator/waypoints', Path, queue_size=1)
+         self.pub_stop = rospy.Publisher('/mission/stop_exploration', Bool, queue_size=1,
+                                         latch=True)
++        self.pub_revive = rospy.Publisher('/mission/revive_retired', Float64, queue_size=1)
+         self.set_mode = rospy.ServiceProxy('/mavros/set_mode', SetMode)
+         self.trigger_left = 0
+         self.trigger_msg = None
+@@ -237,6 +238,13 @@
+         self.trigger_msg = None
+         self.trigger_left = 0
+ 
++    def revive_retired(self, lookback_s=0.0):
++        """29 Nov: FUEL revives the clusters it retired (lookback_s <= 0: all of them)."""
++        self._note('revive_retired')
++        rospy.logwarn("[BT] asking FUEL to revive its retired clusters (lookback %.0f s).",
++                      lookback_s)
++        self.pub_revive.publish(Float64(data=float(lookback_s)))
++
+     def restart_planner(self):
+         """Shut down FUEL's traj_server; roslaunch respawns it (nidar_fuel_upstream.launch). A
+         respawned exploration_node numbers trajectories from 1 again and the old traj_server
+@@ -321,6 +329,8 @@
+           queue_size=1)
+         S('/exploration/stuck_clear', Bool,
+           lambda m: self.c.on_fuel_stuck_clear(self.t(), m.data), queue_size=1)
++        S('/exploration/retired_count', Int32,
++          lambda m: self.c.on_retired_count(self.t(), m.data), queue_size=1)
+         cs = self.p.camera_search
+         if cs['enabled'] and self.active:
+             # Camera sweep (CameraSweep leaf): the tracker's JSON Strings, parsed in the cache.
+--- a/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/behaviours.py
++++ b/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/behaviours.py
+@@ -72,6 +72,11 @@
+         """Allow one more FUEL trigger (after a FUEL restart)."""
+         self._note('rearm_trigger')
+ 
++    def revive_retired(self, lookback_s=0.0):
++        """Ask FUEL (/mission/revive_retired) to bring back the clusters its stall clocks / A*
++        failures retired to dormant (lookback_s <= 0: all of them)."""
++        self._note('revive_retired')
++
+     def pos_cmd(self, cmd):
+         pass                        # shadow: dropped silently (20 Hz; not worth listing)
+ 
+@@ -124,6 +129,7 @@
+         self.relocalising = False       # the tree holds the vehicle (lease: mission)
+         self.reloc = DriftMonitor(self)
+         self.dwell_trips = 0
++        self.dwell_revives = 0          # 29 Nov: dwells answered with a revive of retired clusters
+         self.slip_trips = 0
+         self.starve_trips = 0          # of slip_trips, those started by match starvation
+         self.stuck_backoffs = 0
+@@ -317,7 +323,11 @@
+     On the return leg an alarm is only logged: the estimate keeps integrating. An estimate over
+     drift_land_m lands in place (AnyCritical). The dwell watchdog shares the back-off: the vehicle
+     inside dwell_radius_m for dwell_s while exploring abandons the current target (back off, FUEL
+-    replans from a clear start); a second dwell in the same place ends the exploration.
++    replans from a clear start); a second dwell in the same place ends the exploration, EXCEPT
++    (29 Nov) while coverage is under dwell_revive_coverage_pct, FUEL reports retired clusters,
++    fewer than dwell_revive_max revives were made and the mission clock still has
++    dwell_revive_margin_s before its return reserve: then the clusters are revived and the target
++    abandoned (back-off) instead.
+     Nothing here acts while a pilot has control. Driven from the leaf that owns the phase."""
+ 
+     def __init__(self, ctx):
+@@ -455,6 +465,32 @@
+                         'estimate (%.2f, %.2f)' % (e[0], e[1]))
+ 
+     # -- dwell ------------------------------------------------------------------------------------
++    def _revive_block(self):
++        """Why a second dwell may NOT revive FUEL's retired clusters (None = it may). Anything
++        unknown (old FUEL without /exploration/retired_count, no coverage) = no revive = the old
++        behaviour."""
++        ctx, c, p = self.ctx, self.ctx.c, self.ctx.p
++        if p.dwell_revive_max <= 0:
++            return 'dwell_revive_max is 0'
++        if ctx.dwell_revives >= p.dwell_revive_max:
++            return '%d/%d revives used' % (ctx.dwell_revives, p.dwell_revive_max)
++        pct = c.coverage_pct()
++        if pct is None:
++            return 'coverage unknown'
++        if pct >= p.dwell_revive_coverage_pct:
++            return 'coverage %.1f %% >= %.0f %%' % (pct, p.dwell_revive_coverage_pct)
++        n, age = c.retired_count, c.retired_count_age()
++        if n is None or age is None or age > p.dwell_revive_info_s:
++            return 'no fresh retired-cluster count from FUEL'
++        if n <= 0:
++            return 'FUEL has no retired clusters'
++        ms = c.mission_s()
++        limit = p.clock_limit_s - p.clock_return_margin_s - p.dwell_revive_margin_s
++        if ms is None or ms >= limit:
++            return 'mission clock %s s >= %.0f s (return reserve - margin)' % (
++                'unknown' if ms is None else '%.0f' % ms, limit)
++        return None
++
+     def _dwell(self):
+         ctx, c, p = self.ctx, self.ctx.c, self.ctx.p
+         if not p.dwell_check or not c.armed or ctx.fuel_recovering or ctx.unsticking or \
+@@ -481,6 +517,20 @@
+             ctx.dwell_trips, c.now - a[2], p.dwell_radius_m, a[0], a[1])
+         self.dw_anchor = None
+         if again:
++            why = self._revive_block()
++            if why is None:
++                ctx.dwell_revives += 1
++                n = c.retired_count
++                ctx.out.revive_retired(p.dwell_revive_lookback_s)
++                self.dw_places = [q for q in self.dw_places
++                                  if math.hypot(a[0] - q[0], a[1] - q[1]) > p.dwell_radius_m]
++                self._event('dwell', text + ', the second time in this place: coverage %.1f %% < '
++                            '%.0f %% with %d retired cluster(s): reviving them %d/%d instead of '
++                            'ending the exploration' % (c.coverage_pct(), p.dwell_revive_coverage_pct,
++                                                        n, ctx.dwell_revives, p.dwell_revive_max))
++                self._start_backoff('dwell')
++                return
++            ctx.note('DWELL revive not used: %s' % why)
+             self._event('dwell', text + ', the second time in this place: ending the exploration')
+             ctx.return_reason = 'dwell %.0f s at (%.1f, %.1f), twice' % (c.now - a[2], a[0], a[1])
+             ctx.handover_needed = True
+--- a/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/cache.py
++++ b/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/cache.py
+@@ -121,6 +121,8 @@
+         self.fuel_trigger_t = None    # last /waypoint_generator/waypoints seen (EDM or BT)
+         self.coverage = None          # latest /sdf_map/coverage data list
+         self.coverage_t = None
++        self.retired_count = None     # /exploration/retired_count: clusters FUEL retired to dormant
++        self.retired_count_t = None
+         # FUEL process identity: /sdf_map/coverage's last field is the map's age (s since that
+         # exploration_node started). It runs backwards when roslaunch respawns a dead FUEL,
+         # which can happen faster than the silence timeout notices. Counted, never reset.
+@@ -535,6 +537,17 @@
+     def reset_starved(self):
+         self.starved_since = None
+ 
++    def on_retired_count(self, t, n):
++        """FUEL's /exploration/retired_count (Int32, 2 Hz): clusters its stall clocks / A*
++        failures retired and that /mission/revive_retired can bring back."""
++        try:
++            self.retired_count, self.retired_count_t = max(0, int(n)), t
++        except (TypeError, ValueError):
++            pass
++
++    def retired_count_age(self):
++        return None if self.retired_count_t is None else self.now - self.retired_count_t
++
+     def on_fuel_stuck(self, t, stuck):
+         """FUEL's /exploration/stuck (latched): it cannot plan out of where the vehicle is."""
+         if stuck and not self.fuel_stuck:
+--- a/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/params.py
++++ b/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/params.py
+@@ -211,6 +211,16 @@
+     dwell_check: bool = True
+     dwell_s: float = 60.0
+     dwell_radius_m: float = 1.2
++    # 29 Nov: a second dwell in the same place revives FUEL's retired clusters instead of ending
++    # the exploration, while coverage < dwell_revive_coverage_pct and /exploration/retired_count
++    # (fresher than dwell_revive_info_s) > 0, at most dwell_revive_max times per mission, and only
++    # while mission_s < clock_limit_s - clock_return_margin_s - dwell_revive_margin_s.
++    # dwell_revive_lookback_s <= 0 revives every retired cluster.
++    dwell_revive_max: int = 2
++    dwell_revive_coverage_pct: float = 85.0
++    dwell_revive_margin_s: float = 120.0
++    dwell_revive_info_s: float = 10.0
++    dwell_revive_lookback_s: float = 0.0
+     # Match-starvation trigger (2026-10-22 trial run 10): FAST-LIO's matched fraction
+     # (/Fast_LIO/match_frac) under starve_frac for starve_hold_s also starts the re-localisation,
+     # ~30 s before the slip check tripped there. 0.10 / 2 s fired 6 times in 13 recorded runs, 4 of
+@@ -445,8 +455,11 @@
+               'align_settle_speed', 'align_settle_s', 'align_timeout_s', 'align_chase_max_m', 'drift_apply_m', 'land_corr_tau_s',
+               'land_xy_freeze_m', 'land_lio_stale_s', 'align_avg_s', 'align_far_extra_s',
+               'align_near_m', 'align_corr_tau_near_s', 'align_target_rate_mps', 'align_trim_gain',
+-              'align_trim_max_m', 'return_extend_s', 'return_extend_min_m'):
++              'align_trim_max_m', 'return_extend_s', 'return_extend_min_m',
++              'dwell_revive_coverage_pct', 'dwell_revive_margin_s', 'dwell_revive_info_s',
++              'dwell_revive_lookback_s'):
+         setattr(p, k, float(bt.get(k, getattr(p, k))))
++    p.dwell_revive_max = max(0, int(bt.get('dwell_revive_max', p.dwell_revive_max)))
+     p.drift_hard_trips = int(bt.get('drift_hard_trips', p.drift_hard_trips))
+     p.dwell_check = bool(bt.get('dwell_check', p.dwell_check))
+     p.land_mode = str(bt.get('land_mode', p.land_mode)).strip().lower()
+--- /dev/null
++++ b/catkin_ws/src/nidar_mission_bt/test/test_dwell_revive.py
+@@ -0,0 +1,163 @@
++#!/usr/bin/env python3
++"""29 Nov fix C: a second DWELL in the same place no longer ends the exploration while coverage is
++under the gate and FUEL reports retired clusters: it asks FUEL to revive them (bounded by
++dwell_revive_max, never past the return reserve) and abandons the target."""
++import os
++import sys
++import unittest
++
++sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'src'))
++sys.path.insert(0, os.path.dirname(__file__))
++
++from nidar_mission_bt import params                                         # noqa: E402
++from nidar_mission_bt.behaviours import NullOutputs                         # noqa: E402
++from test_active import Sim                                                 # noqa: E402
++from test_wallfix import _Fly                                               # noqa: E402
++
++
++class Still(object):
++    """Drive the vehicle standing still while FUEL reports `retired` clusters every second
++    (None = an old FUEL that never publishes /exploration/retired_count)."""
++
++    def __init__(self, pct=50.0, retired=4, **p):
++        self.h = _Fly()
++        self.s = s = Sim()
++        for k, v in p.items():
++            setattr(s.p, k, v)
++        self.retired = retired
++        self.h.explore(s, pct=pct)
++        self.h.trail(s, 20.0)
++        self.here = s.pose
++
++    def wait(self, seconds):
++        for _ in range(int(seconds)):
++            if self.retired is not None:
++                self.s.c.on_retired_count(self.s.t, self.retired)
++            self.h.fly_with_flow(self.s, 1.0, (0.0, 0.0), (0.0, 0.0))
++
++    def first_dwell_then_back(self):
++        s = self.s
++        self.wait(62)                                  # first dwell: back off
++        self.h.settle_back_off(s)
++        s.pose = (self.here[0] + 0.3, self.here[1], self.here[2])
++
++    def second_dwell(self):
++        self.wait(64)
++
++
++class TestDwellRevive(unittest.TestCase):
++    def test_second_dwell_revives_instead_of_ending(self):
++        d = Still()
++        s = d.s
++        d.first_dwell_then_back()
++        self.assertEqual(s.ctx.dwell_trips, 1)
++        d.second_dwell()
++        self.assertEqual(s.ctx.dwell_trips, 2)
++        self.assertIsNone(s.ctx.return_reason, 'revived, not ended')
++        self.assertEqual(s.ctx.dwell_revives, 1)
++        self.assertEqual(s.out.would.count('revive_retired'), 1)
++        self.assertTrue(s.ctx.relocalising, 'the target is abandoned with the back-off as well')
++        ev = [t for _, k, t in s.ctx.events if k == 'dwell' and 'reviving' in t]
++        self.assertEqual(len(ev), 1)
++        self.assertIn('4 retired cluster(s)', ev[0])
++        self.assertIn('1/2', ev[0])
++
++    def test_coverage_at_or_above_gate_still_ends(self):
++        d = Still(pct=90.0)
++        d.first_dwell_then_back()
++        d.second_dwell()
++        self.assertIn('dwell', d.s.ctx.return_reason)
++        self.assertEqual(d.s.ctx.dwell_revives, 0)
++        self.assertEqual(d.s.out.would.count('revive_retired'), 0)
++        self.assertTrue([n for _, n in d.s.ctx.notes if 'revive not used' in n and 'coverage' in n])
++
++    def test_no_retired_clusters_still_ends(self):
++        d = Still(retired=0)
++        d.first_dwell_then_back()
++        d.second_dwell()
++        self.assertIn('dwell', d.s.ctx.return_reason)
++        self.assertEqual(d.s.out.would.count('revive_retired'), 0)
++
++    def test_old_fuel_without_count_still_ends(self):
++        d = Still(retired=None)
++        d.first_dwell_then_back()
++        d.second_dwell()
++        self.assertIn('dwell', d.s.ctx.return_reason)
++        self.assertTrue([n for _, n in d.s.ctx.notes if 'no fresh retired-cluster count' in n])
++
++    def test_stale_count_still_ends(self):
++        d = Still(retired=4)
++        d.first_dwell_then_back()
++        d.retired = None                               # FUEL's count stops after the first dwell
++        d.second_dwell()
++        self.assertIn('dwell', d.s.ctx.return_reason)
++
++    def test_max_zero_is_the_old_behaviour(self):
++        d = Still(dwell_revive_max=0)
++        d.first_dwell_then_back()
++        d.second_dwell()
++        self.assertIn('dwell', d.s.ctx.return_reason)
++        self.assertEqual(d.s.out.would.count('revive_retired'), 0)
++
++    def test_bounded_by_max_then_ends(self):
++        d = Still(dwell_revive_max=2)
++        s = d.s
++        for _ in range(12):
++            if s.ctx.return_reason is not None:
++                break
++            d.wait(62)
++            d.h.settle_back_off(s)
++            s.pose = (d.here[0] + 0.3, d.here[1], d.here[2])
++        self.assertEqual(s.out.would.count('revive_retired'), 2)
++        self.assertEqual(s.ctx.dwell_revives, 2)
++        self.assertIn('dwell', s.ctx.return_reason, 'the third second-dwell ends it')
++        self.assertEqual(s.ctx.dwell_trips, 6)         # (back-off, revive) x 2, back-off, end
++
++    def test_never_past_the_return_reserve(self):
++        d = Still()
++        s = d.s
++        d.first_dwell_then_back()
++        lim = s.p.clock_limit_s - s.p.clock_return_margin_s - s.p.dwell_revive_margin_s
++        s.c.armed_since = s.t - (lim - 30.0)           # the second dwell lands past the window
++        d.second_dwell()
++        self.assertEqual(s.ctx.dwell_revives, 0)
++        self.assertEqual(s.out.would.count('revive_retired'), 0)
++        self.assertIsNotNone(s.ctx.return_reason)
++
++    def test_mission_cap_unchanged(self):
++        p = params.load(lambda k, d: d)
++        self.assertEqual(p.clock_limit_s - p.clock_return_margin_s, 1500.0)
++        self.assertLess(p.dwell_revive_max, 6)
++
++
++class TestPlumbing(unittest.TestCase):
++    def test_null_outputs_records_revive(self):
++        o = NullOutputs()
++        o.revive_retired(0.0)
++        self.assertEqual(o.would, ['revive_retired'])
++
++    def test_cache_count_and_age(self):
++        from nidar_mission_bt.cache import StateCache
++        c = StateCache(params.load(lambda k, d: d))
++        self.assertIsNone(c.retired_count)
++        self.assertIsNone(c.retired_count_age())
++        c.now = 5.0
++        c.on_retired_count(3.0, 7)
++        self.assertEqual(c.retired_count, 7)
++        self.assertAlmostEqual(c.retired_count_age(), 2.0)
++        c.on_retired_count(4.0, 'junk')
++        self.assertEqual(c.retired_count, 7)
++
++    def test_shipped_yaml(self):
++        import yaml
++        here = os.path.dirname(os.path.abspath(__file__))
++        y = os.path.join(here, '..', '..', 'nidar_config', 'config', 'mission_config.yaml')
++        cfg = yaml.safe_load(open(y))['nidar']
++        mb = cfg['mission_bt']
++        self.assertEqual(mb['dwell_revive_max'], 2)
++        self.assertEqual(mb['dwell_revive_coverage_pct'], mb['complete_min_coverage_pct'])
++        self.assertEqual(cfg['mission']['clock_limit_s'] - cfg['mission']['clock_return_margin_s'], 1500.0)
++
++
++if __name__ == '__main__':
++    unittest.main()

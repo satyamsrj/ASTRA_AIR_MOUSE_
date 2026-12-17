@@ -1,0 +1,540 @@
+diff -ruN orig/catkin_ws/src/nidar_config/config/flight_envelope_guard.yaml new/catkin_ws/src/nidar_config/config/flight_envelope_guard.yaml
+--- orig/catkin_ws/src/nidar_config/config/flight_envelope_guard.yaml	2026-11-27 14:06:42.051827386 +0000
++++ new/catkin_ws/src/nidar_config/config/flight_envelope_guard.yaml	2026-11-27 21:15:49.431774393 +0000
+@@ -22,10 +22,10 @@
+   body_offset_in_base: [-0.00475, 0.02329, 0.16478]
+   
+   # Authoritative Gazebo World Frame Boundaries
+-  world_x_min: -7.25
+-  world_x_max: 7.25
++  world_x_min: -7.45
++  world_x_max: 7.45
+   world_y_min: -10.5
+-  world_y_max: 7.25
++  world_y_max: 7.45
+   # Fixed-altitude 2D flight (2026-09-03): reverted to the original pre-3D-exploration band --
+   # traj_server.cpp now hard-pins every published Z to 1.4 (camera_init)/1.5 (world), so this is a
+   # defensive check against that pin ever being bypassed, not the primary altitude mechanism.
+diff -ruN orig/catkin_ws/src/nidar_config/config/mission_config.yaml new/catkin_ws/src/nidar_config/config/mission_config.yaml
+--- orig/catkin_ws/src/nidar_config/config/mission_config.yaml	2026-11-27 20:56:30.935624703 +0000
++++ new/catkin_ws/src/nidar_config/config/mission_config.yaml	2026-11-27 21:12:51.148724181 +0000
+@@ -171,6 +171,11 @@
+       # the model SDF re-centres the mesh and puts the slab top at z = 0.10
+       model_pose: {x: 0.0, y: 0.0, z: 0.0, roll: 0.0, pitch: 0.0, yaw: 0.0}
+       bounds: {x_min: -7.5, x_max: 7.5, y_min: -7.5, y_max: 7.5}
++      # 2026-11-27 strike fix F2: inner faces of the outer walls at flight height (measured on
++      # meshes/maze15.stl at z 1.2 and 1.5: walls 0.05 m thick). apply_mission_config.py writes
++      # them as the guard's world_x/y bounds (guard_world_bounds), except the entry (south) side,
++      # which keeps guard.mission.y_min so the pad and door approach stay inside the envelope.
++      inner_bounds: {x_min: -7.45, x_max: 7.45, y_min: -7.45, y_max: 7.45}
+       wall_height: 2.60          # wall tops above the world ground; 2.50 m above the slab top (fixed 27 Nov)
+       # free area = 225 m2 minus the 11.16 m2 wall footprint; clearances at cruise height on a
+       # 0.25 m grid; wall_segments = wall-top triangles
+@@ -1030,6 +1035,9 @@
+     # pad. Extends south to cover the pad at y = -9.5.
+     # 2026-10-29: widened with explore (inner wall faces), so the guard does not reject
+     # setpoints the extended FUEL box now plans.
++    # 2026-11-27 strike fix F2: these are hand values for arenas WITHOUT arenas.<name>.inner_bounds.
++    # With inner_bounds (maze15) the generator takes x_min/x_max/y_max from the arena and keeps
++    # y_min (entry side) from here; see guard_world_bounds in apply_mission_config.py.
+     mission:
+       x_min: -7.25
+       x_max: 7.25
+diff -ruN orig/catkin_ws/src/nidar_config/scripts/apply_mission_config.py new/catkin_ws/src/nidar_config/scripts/apply_mission_config.py
+--- orig/catkin_ws/src/nidar_config/scripts/apply_mission_config.py	2026-11-27 18:06:37.331776586 +0000
++++ new/catkin_ws/src/nidar_config/scripts/apply_mission_config.py	2026-11-27 21:12:30.982811073 +0000
+@@ -215,6 +215,44 @@
+     return base
+ 
+ 
++ENTRY_SIDE = {'south': 'y_min', 'north': 'y_max', 'west': 'x_min', 'east': 'x_max'}
++
++
++def guard_world_bounds(cfg):
++    """2026-11-27 strike fix F2: the guard's world envelope (flight_envelope_guard.yaml world_x/y_*).
++
++    guard.mission holds hand values. When the active arena lists `inner_bounds` (inner faces of its
++    outer walls at flight height, measured on the mesh), they replace the hand values on every side
++    except the entry wall's side (arena.entry.wall): there the envelope must keep reaching the door
++    approach and the launch pad outside the arena, so the hand value stays (only widened, never
++    tightened, by the arena face). Arenas without inner_bounds keep the hand values unchanged.
++    Raises ValueError when the launch pad centre ends up outside the effective envelope (bounds
++    minus guard.boundary_margin): take-off and landing would be rejected."""
++    guard = cfg['guard']
++    mi = guard['mission']
++    arena = cfg['arenas'][cfg['arena']['active']]
++    ib = arena.get('inner_bounds')
++    out = {k: mi[k] for k in ('x_min', 'x_max', 'y_min', 'y_max')}
++    if ib:
++        keep = ENTRY_SIDE.get((arena.get('entry') or {}).get('wall'))
++        for k in out:
++            if k != keep:
++                out[k] = ib[k]
++            elif k.endswith('_min'):
++                out[k] = min(mi[k], ib[k])
++            else:
++                out[k] = max(mi[k], ib[k])
++    pad = cfg.get('launch_pad') or {}
++    if pad.get('enabled', True) and 'center' in pad:
++        m = guard['boundary_margin']
++        px, py = pad['center']['x'], pad['center']['y']
++        if not (out['x_min'] + m <= px <= out['x_max'] - m
++                and out['y_min'] + m <= py <= out['y_max'] - m):
++            raise ValueError('guard world envelope %s (margin %.2f) does not contain the launch pad '
++                             'centre (%.3f, %.3f)' % (out, m, px, py))
++    return out
++
++
+ def profile_cfg(cfg, name):
+     """mission_config (the `nidar` dict) as the profile's vehicle sees it: profile merged over a
+     copy, vehicle.model set to the profile name, and the derived clearance band filled in."""
+@@ -1206,7 +1244,9 @@
+     # The guard runs one envelope at a time; the mission envelope is the permissive one
+     # that must contain the pad, so it is what gets written until the phase-aware guard
+     # (mission FSM phase) lands.
+-    mi = guard['mission']
++    # 2026-11-27 strike fix F2: from the active arena's inner_bounds when it has them (the entry
++    # side keeps guard.mission's hand value so the pad stays inside); see guard_world_bounds.
++    mi = guard_world_bounds(cfg)
+     e = Editor(GUARD_YAML)
+     # camera_init's origin in world: the body at spawn (same numbers as world_to_map_tf).
+     e.sub(r'spawn_world_x:\s*(-?[0-9.]+)', shifted(pad['center']['x'], -by), 'spawn_world_x')
+diff -ruN orig/catkin_ws/src/nidar_config/test/test_guard_world_bounds.py new/catkin_ws/src/nidar_config/test/test_guard_world_bounds.py
+--- orig/catkin_ws/src/nidar_config/test/test_guard_world_bounds.py	1970-01-01 00:00:00.000000000 +0000
++++ new/catkin_ws/src/nidar_config/test/test_guard_world_bounds.py	2026-11-27 21:19:54.268364660 +0000
+@@ -0,0 +1,71 @@
++#!/usr/bin/env python3
++"""Guard world envelope from the active arena (2026-11-27 strike fix F2, apply_mission_config.py
++guard_world_bounds).
++
++    python3 -m unittest test_guard_world_bounds
++"""
++import copy
++import importlib.util
++import os
++import unittest
++
++import yaml
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++spec = importlib.util.spec_from_file_location(
++    'amc', os.path.join(HERE, '..', 'scripts', 'apply_mission_config.py'))
++amc = importlib.util.module_from_spec(spec)
++spec.loader.exec_module(amc)
++CFG = yaml.safe_load(open(amc.CONFIG))['nidar']
++
++
++def with_arena(name):
++    c = copy.deepcopy(CFG)
++    c['arena']['active'] = name
++    return c
++
++
++class GuardWorldBounds(unittest.TestCase):
++    def test_maze15_inner_faces_entry_side_kept(self):
++        b = amc.guard_world_bounds(with_arena('maze15'))
++        self.assertEqual(b, {'x_min': -7.45, 'x_max': 7.45, 'y_min': -10.5, 'y_max': 7.45})
++
++    def test_pad_inside_effective_envelope(self):
++        b = amc.guard_world_bounds(CFG)
++        m = CFG['guard']['boundary_margin']
++        pad = CFG['launch_pad']['center']
++        self.assertTrue(b['x_min'] + m <= pad['x'] <= b['x_max'] - m)
++        self.assertTrue(b['y_min'] + m <= pad['y'] <= b['y_max'] - m)
++
++    def test_arenas_without_inner_bounds_unchanged(self):
++        mi = CFG['guard']['mission']
++        for name, arena in CFG['arenas'].items():
++            if 'inner_bounds' in arena:
++                continue
++            self.assertEqual(amc.guard_world_bounds(with_arena(name)),
++                             {k: mi[k] for k in ('x_min', 'x_max', 'y_min', 'y_max')}, msg=name)
++
++    def test_entry_side_only_widened(self):
++        c = with_arena('maze15')
++        c['launch_pad']['enabled'] = False             # pure bounds logic (no pad check)
++        c['guard']['mission']['y_min'] = -7.0          # hand value tighter than the arena face
++        self.assertEqual(amc.guard_world_bounds(c)['y_min'], -7.45)
++        c['arenas']['maze15']['entry']['wall'] = 'north'
++        b = amc.guard_world_bounds(c)
++        self.assertEqual((b['y_min'], b['y_max']), (-7.45, 7.45))
++
++    def test_pad_outside_raises(self):
++        c = with_arena('maze15')
++        c['arenas']['maze15']['entry']['wall'] = 'north'   # south side would then be the face -7.45
++        with self.assertRaises(ValueError):
++            amc.guard_world_bounds(c)                       # pad at y -8.5 outside
++
++    def test_generated_guard_yaml_matches(self):
++        g = yaml.safe_load(open(amc.GUARD_YAML))['flight_envelope_guard']
++        b = amc.guard_world_bounds(CFG)
++        for k, v in b.items():
++            self.assertEqual(g['world_' + k], v, msg=k)
++
++
++if __name__ == '__main__':
++    unittest.main()
+diff -ruN orig/catkin_ws/src/nidar_safety/scripts/flight_envelope_guard.py new/catkin_ws/src/nidar_safety/scripts/flight_envelope_guard.py
+--- orig/catkin_ws/src/nidar_safety/scripts/flight_envelope_guard.py	2026-11-25 23:47:19.209994353 +0000
++++ new/catkin_ws/src/nidar_safety/scripts/flight_envelope_guard.py	2026-11-27 21:15:01.425680023 +0000
+@@ -74,6 +74,21 @@
+     return (cx + dx * scale, cy + dy * scale), True
+ 
+ 
++def obstacle_toward(pts, u, r, cos_min):
++    """2026-11-27 strike fix F1. True when any 2-D point of pts (N x 2, relative to the vehicle) lies
++    closer than r and within acos(cos_min) of the unit direction u. Pure function (unit tested)."""
++    p = np.asarray(pts, dtype=np.float64).reshape(-1, 2)
++    if p.shape[0] == 0:
++        return False
++    d = np.hypot(p[:, 0], p[:, 1])
++    near = d < r
++    if not near.any():
++        return False
++    p, d = p[near], d[near]
++    proj = p[:, 0] * u[0] + p[:, 1] * u[1]
++    return bool(np.any(proj >= cos_min * d))
++
++
+ _PF_DTYPES = {1: 'i1', 2: 'u1', 3: 'i2', 4: 'u2', 5: 'i4', 6: 'u4', 7: 'f4', 8: 'f8'}
+ 
+ 
+@@ -228,6 +243,9 @@
+         # 2026-11-25 centre: clearance measured from base_link (class default off).
+         for name in self._CENTER_PARAMS:
+             setattr(self, name, bool(rospy.get_param(param_ns + name, getattr(type(self), name))))
++        # 2026-11-27 strike fix F1: boundary clamp yields to the clearance push/brake (class default ON).
++        for name in self._BOUNDARY_YIELD_PARAMS:
++            setattr(self, name, bool(rospy.get_param(param_ns + name, getattr(type(self), name))))
+         self.clearance_pts = np.zeros((0, 2))
+         self.clearance_near = (float('inf'), None)   # nearest_obstacle(clearance_pts), per scan
+         self.clearance_sectors = []                  # clr.sector_obstacles, per scan
+@@ -522,6 +540,17 @@
+     # shift, and leave in the same frames as before. Class default False = byte-identical.
+     clearance_center_on_base = False
+     _CENTER_PARAMS = ('clearance_center_on_base',)
++    # 2026-11-27 strike fix F1 (/home/developer/nidar_analysis/strike_rca/report.md,
++    # /home/developer/nidar_analysis/strike_fix/README.md). The world-boundary feed-forward clamp
++    # (no velocity / accel toward a boundary within 0.3 m of eff_*) zeroed the clearance guard's
++    # own outward push and brake in maze15's outermost corridors, where the corridor centre lies
++    # inside that 0.3 m band. Now FUEL's feed-forward is clamped BEFORE the clearance filter, and
++    # after it the clamp lets through, on a side, the push / brake toward that side when the scan
++    # shows nothing within hard_m + release_m toward it (_boundary_yield_sides). The position fence
++    # (eff_*) is unchanged and re-applied last. False = the behaviour before (clamp after only).
++    clearance_boundary_yield = True
++    _BOUNDARY_YIELD_PARAMS = ('clearance_boundary_yield',)
++    BOUNDARY_YIELD_COS = 0.5             # cone half-angle 60 deg for "an obstacle toward that side"
+ 
+     def _init_clearance_runtime(self):
+         """Runtime state of the wall-contact fixes (also called by the unit tests)."""
+@@ -1383,6 +1412,60 @@
+         as_.reset(a)
+         return v[0], v[1], a[0], a[1]
+ 
++    def _boundary_ff_clamp(self, xw, yw, vx_w, vy_w, ax_w, ay_w, yield_sides=frozenset()):
++        """Directional feed-forward clamp near the world-frame boundary margins: within 0.3 m of an
++        eff_* bound no velocity / acceleration toward that bound, except on the sides listed in
++        yield_sides ('x_min', 'x_max', 'y_min', 'y_max'; see _boundary_yield_sides). Velocity only:
++        the position fence (eff_*) is applied elsewhere and never relaxed."""
++        if xw <= self.eff_xw_min + 0.3:
++            if 'x_min' not in yield_sides:
++                vx_w, ax_w = max(0.0, vx_w), max(0.0, ax_w)
++        elif xw >= self.eff_xw_max - 0.3:
++            if 'x_max' not in yield_sides:
++                vx_w, ax_w = min(0.0, vx_w), min(0.0, ax_w)
++        if yw <= self.eff_yw_min + 0.3:
++            if 'y_min' not in yield_sides:
++                vy_w, ay_w = max(0.0, vy_w), max(0.0, ay_w)
++        elif yw >= self.eff_yw_max - 0.3:
++            if 'y_max' not in yield_sides:
++                vy_w, ay_w = min(0.0, vy_w), min(0.0, ay_w)
++        return vx_w, vy_w, ax_w, ay_w
++
++    _BOUNDARY_SIDES = (('x_min', (-1.0, 0.0)), ('x_max', (1.0, 0.0)),
++                       ('y_min', (0.0, -1.0)), ('y_max', (0.0, 1.0)))
++
++    def _boundary_yield_sides(self, code, brake_w=(0.0, 0.0)):
++        """2026-11-27 strike fix F1. The world sides on which the boundary feed-forward clamp lets the
++        clearance guard's own output through this cycle. A side yields only when ALL hold:
++        * clearance_boundary_yield is on and the clearance check is live this cycle (fresh scan,
++          not landing: _clr_pos_ctx set by _clearance_filter);
++        * the guard is protecting: a PUSH (code CLEARANCE_PUSH: push position / velocity) or a
++          brake (brake_w, world) with a component toward that side;
++        * the scan (live + remembered points, clearance_pts) has no point within
++          clearance_hard_m + clearance_release_m (the push zone) toward that side (cone of
++          acos(BOUNDARY_YIELD_COS)): the real wall on that side is not itself one to push off.
++        FUEL's own feed-forward toward a boundary is clamped before the clearance filter, so what
++        a yielding side lets through is the guard's push / brake (and the FF limiter's bounded
++        decay of it). Returns a frozenset of side names."""
++        if not getattr(self, 'clearance_boundary_yield', False) or self.landing:
++            return frozenset()
++        ctx = getattr(self, '_clr_pos_ctx', None)
++        if ctx is None:
++            return frozenset()
++        push = code == clr.CODE_PUSH
++        if not push and math.hypot(brake_w[0], brake_w[1]) <= 1e-9:
++            return frozenset()
++        c, s = ctx[0], ctx[1]
++        r_gate = self.clearance_hard_m + max(0.0, self.clearance_release_m)
++        out = []
++        for side, (ux, uy) in self._BOUNDARY_SIDES:
++            if not push and brake_w[0] * ux + brake_w[1] * uy <= 1e-9:
++                continue
++            u_b = (c * ux + s * uy, -s * ux + c * uy)      # world -> body (same rotation as cmd_b)
++            if not obstacle_toward(self.clearance_pts, u_b, r_gate, self.BOUNDARY_YIELD_COS):
++                out.append(side)
++        return frozenset(out)
++
+     def _clearance_hold_xy(self, pose_w, xw, yw):
+         """Clearance (clamp / push) for a position-only hold point, world frame, zero velocity.
+         Never while landing (the filter returns unchanged there); callers skip stop states."""
+@@ -1752,6 +1835,13 @@
+             ax_w = -msg.acceleration.y
+             ay_w = msg.acceleration.x
+             az = msg.acceleration.z
++            boundary_yield = getattr(self, 'clearance_boundary_yield', False)
++            if boundary_yield:
++                # 2026-11-27 strike fix F1: FUEL's own feed-forward toward a world boundary is
++                # clamped here, before the clearance filter, so that whatever still points toward
++                # a boundary after it comes from the guard's push / brake (_boundary_yield_sides).
++                vx_w, vy_w, ax_w, ay_w = self._boundary_ff_clamp(
++                    xw_clamped, yw_clamped, vx_w, vy_w, ax_w, ay_w)
+ 
+             # Body-frame clearance guard (P2): after the step limiter, before the velocity clamp.
+             p_fuel = (xw_clamped, yw_clamped)
+@@ -1762,6 +1852,11 @@
+             # 2026-11-17 smooth B: continuous sent position (PUSH passes at once).
+             xw_clamped, yw_clamped = self._smooth_position(
+                 pose_w, p_fuel, (xw_clamped, yw_clamped), clr_code)
++            if boundary_yield:
++                # 2026-11-27 strike fix F1: the hard arena fence once more, last (a PUSH point
++                # bypasses _smooth_position's own world-bounds backstop on the non-WS-2 path).
++                xw_clamped = min(max(xw_clamped, self.eff_xw_min), self.eff_xw_max)
++                yw_clamped = min(max(yw_clamped, self.eff_yw_min), self.eff_yw_max)
+             if clr_code is None and self.clearance_state in ('NO_SCAN', 'STALE'):
+                 clr_code = 'CLEARANCE_' + self.clearance_state   # diag/status only, not a clamp
+             if clr_code is not None:
+@@ -1780,20 +1875,11 @@
+                 target.position.y -= sy * bx + cy * by
+                 target.position.z -= bz
+ 
+-            # Directional velocity clamping near world-frame boundary margins
+-            if xw_clamped <= self.eff_xw_min + 0.3:
+-                vx_w = max(0.0, vx_w)
+-                ax_w = max(0.0, ax_w)
+-            elif xw_clamped >= self.eff_xw_max - 0.3:
+-                vx_w = min(0.0, vx_w)
+-                ax_w = min(0.0, ax_w)
+-
+-            if yw_clamped <= self.eff_yw_min + 0.3:
+-                vy_w = max(0.0, vy_w)
+-                ay_w = max(0.0, ay_w)
+-            elif yw_clamped >= self.eff_yw_max - 0.3:
+-                vy_w = min(0.0, vy_w)
+-                ay_w = min(0.0, ay_w)
++            # Directional velocity clamping near world-frame boundary margins (2026-11-27 strike
++            # fix F1: except the clearance push toward a side whose real wall is not close).
++            vx_w, vy_w, ax_w, ay_w = self._boundary_ff_clamp(
++                xw_clamped, yw_clamped, vx_w, vy_w, ax_w, ay_w,
++                self._boundary_yield_sides(clr_code_raw))
+ 
+             # Z velocity clamping near boundaries (world frame Z = camera Z + 0.1, no rotation)
+             if self._z_floor() < self.eff_zw_min:
+@@ -1827,27 +1913,20 @@
+                 ax_w += bax
+                 ay_w += bay
+                 # The brake must not push toward a world boundary: the directional accel clamp
+-                # (above, before the FF cap) is applied again to the sum.
+-                if xw_clamped <= self.eff_xw_min + 0.3:
+-                    ax_w = max(0.0, ax_w)
+-                elif xw_clamped >= self.eff_xw_max - 0.3:
+-                    ax_w = min(0.0, ax_w)
+-                if yw_clamped <= self.eff_yw_min + 0.3:
+-                    ay_w = max(0.0, ay_w)
+-                elif yw_clamped >= self.eff_yw_max - 0.3:
+-                    ay_w = min(0.0, ay_w)
++                # (above, before the FF cap) is applied again to the sum (2026-11-27 strike fix
++                # F1: except the push / brake toward a side whose real wall is not close).
++                _, _, ax_w, ay_w = self._boundary_ff_clamp(
++                    xw_clamped, yw_clamped, 0.0, 0.0, ax_w, ay_w,
++                    self._boundary_yield_sides(clr_code_raw, (bax, bay)))
+ 
+             # 2026-11-17 smooth B: rate-limit the horizontal feed-forward (not into walls, not on
+             # a PUSH, not while landing), then the world-boundary directional clamp once more.
+             vx_w, vy_w, ax_w, ay_w = self._limit_ff(vx_w, vy_w, ax_w, ay_w, clr_code_raw)
+-            if xw_clamped <= self.eff_xw_min + 0.3:
+-                vx_w, ax_w = max(0.0, vx_w), max(0.0, ax_w)
+-            elif xw_clamped >= self.eff_xw_max - 0.3:
+-                vx_w, ax_w = min(0.0, vx_w), min(0.0, ax_w)
+-            if yw_clamped <= self.eff_yw_min + 0.3:
+-                vy_w, ay_w = max(0.0, vy_w), max(0.0, ay_w)
+-            elif yw_clamped >= self.eff_yw_max - 0.3:
+-                vy_w, ay_w = min(0.0, vy_w), min(0.0, ay_w)
++            vx_w, vy_w, ax_w, ay_w = self._boundary_ff_clamp(
++                xw_clamped, yw_clamped, vx_w, vy_w, ax_w, ay_w,
++                self._boundary_yield_sides(
++                    clr_code_raw, (0.0, 0.0) if self.landing or land_cap is not None
++                    else self.clr_brake_w))
+             if self.landing or land_cap is not None:
+                 ax_w = ay_w = 0.0
+ 
+diff -ruN orig/catkin_ws/src/nidar_safety/test/test_flight_envelope_guard.py new/catkin_ws/src/nidar_safety/test/test_flight_envelope_guard.py
+--- orig/catkin_ws/src/nidar_safety/test/test_flight_envelope_guard.py	2026-11-25 23:47:19.209994353 +0000
++++ new/catkin_ws/src/nidar_safety/test/test_flight_envelope_guard.py	2026-11-27 21:18:42.890277014 +0000
+@@ -1243,9 +1243,21 @@
+         g.fuel_cb(self.cmd(0.0, 0.0, 1.5))           # setpoint at the boundary: ay must not go positive
+         self.assertLessEqual(self.all_sent[2].acceleration_or_force.x, 1e-9)
+         g.eff_yw_max = 7.0
+-        g.eff_yw_min = -0.2                          # lower boundary: brake (negative world y) removed
++        g.eff_yw_min = -0.2                          # lower boundary: brake (negative world y)
++        # 2026-11-27 strike fix F1: the brake away from the scanned wall toward a boundary side
++        # with nothing scanned there within hard_m + release_m is kept (it was removed before)...
+         g.fuel_cb(self.cmd(0.0, 0.0, 1.5))
+-        self.assertGreaterEqual(self.all_sent[3].acceleration_or_force.x, -1e-9)
++        self.assertAlmostEqual(self.all_sent[3].acceleration_or_force.x, -0.25 / 0.46, places=6)
++        # ...and removed as before with the fix switched off (rollback = old behaviour)
++        g.clearance_boundary_yield = False
++        g.fuel_cb(self.cmd(0.0, 0.0, 1.5))
++        self.assertGreaterEqual(self.all_sent[4].acceleration_or_force.x, -1e-9)
++        # ...or with a real wall scanned behind, inside the push zone (0.32 + 0.05 m here)
++        g.clearance_boundary_yield = True
++        pts = g.clearance_pts
++        g.clearance_pts = np.concatenate([pts, [[-0.35, 0.0]]])   # beyond hard_m 0.32
++        g.fuel_cb(self.cmd(0.0, 0.0, 1.5))
++        self.assertGreaterEqual(self.all_sent[5].acceleration_or_force.x, -1e-9)
+ 
+     def test_hold_calls_do_not_touch_fuel_path_state(self):
+         g = self.g
+@@ -2468,5 +2480,132 @@
+             self.assertGreaterEqual(base_on, 0.40, msg='flag on, v0=%.1f: base %.3f' % (v0, base_on))
+             self.assertGreater(base_on, base_off + 0.05)
+ 
++    # -- 2026-11-27 strike fix F1: boundary clamp vs the clearance push / brake ----------------
++    # maze15 strikes (nidar_analysis/strike_rca/report.md): outermost corridor, interior wall face
++    # on the arena-centre side, real outer wall 1.039 m away beyond the eff_x fence; the corridor
++    # centre is inside the 0.3 m boundary band, where the clamp zeroed the outward push / brake.
++    # Here eff_xw_max = 7.0 (setUp), vehicle at x = eff - 0.2; yaw 0: body left = world -x.
++    @staticmethod
++    def _w_vel(msg):
++        """World (x, y) velocity / acceleration of a sent PositionTarget (camera x = world y)."""
++        return ((-msg.velocity.y, msg.velocity.x),
++                (-msg.acceleration_or_force.y, msg.acceleration_or_force.x))
++
++    def _strike_one(self, yield_on, walls, vel_w, cmd_w, pose_w=(6.8, 0.0), n=5,
++                    fuel_v_w=(0.0, 0.0), fuel_a_w=(0.0, 0.0), ws2=True):
++        self.setUp()
++        g = self.g
++        self.stopfix_on(True)
++        if not ws2:
++            g.clearance_ws2_enable = False
++        g.clearance_boundary_yield = yield_on
++        for _ in range(n):
++            self.t += 0.05
++            g.last_vision_time = g.last_range_time = rospy.Time.from_sec(self.t)
++            self.world_pose(pose_w[0], pose_w[1], 1.5)
++            self.set_vel(vel_w[1], -vel_w[0])
++            self.scan_pts(self.walls_body(walls))
++            m = self.cmd(cmd_w[0], cmd_w[1], 1.5)
++            m.velocity.x, m.velocity.y = fuel_v_w[1], -fuel_v_w[0]
++            m.acceleration.x, m.acceleration.y = fuel_a_w[1], -fuel_a_w[0]
++            g.fuel_cb(m)
++        return self.all_sent[-1]
++
++    def test_strike_fix_class_default_on(self):
++        self.assertTrue(feg.FlightEnvelopeGuard.clearance_boundary_yield)
++        self.assertIn('clearance_boundary_yield', feg.FlightEnvelopeGuard._BOUNDARY_YIELD_PARAMS)
++
++    def test_strike_fix_obstacle_toward(self):
++        pts = np.array([[0.0, 0.30], [1.0, 0.0]])
++        self.assertTrue(feg.obstacle_toward(pts, (0.0, 1.0), 0.45, 0.5))     # left, 0.30 m
++        self.assertFalse(feg.obstacle_toward(pts, (0.0, -1.0), 0.45, 0.5))   # nothing right
++        self.assertFalse(feg.obstacle_toward(pts, (1.0, 0.0), 0.45, 0.5))    # ahead but 1.0 m
++        self.assertTrue(feg.obstacle_toward(pts, (1.0, 0.0), 1.05, 0.5))
++        self.assertFalse(feg.obstacle_toward(np.array([[0.30, 0.30]]), (0.0, 1.0), 0.45, 0.8))  # 45 deg off
++        self.assertTrue(feg.obstacle_toward(np.array([[0.30, 0.30]]), (0.0, 1.0), 0.45, 0.5))
++        self.assertFalse(feg.obstacle_toward(np.zeros((0, 2)), (1.0, 0.0), 0.45, 0.5))
++
++    def test_strike_fix_push_toward_boundary_not_zeroed(self):
++        """Interior wall 0.25 m on the arena-centre side (world -x), outer wall 0.79 m on the
++        boundary side (beyond hard_m + release_m), vehicle drifting toward the interior wall."""
++        walls = [('left', 0.25), ('right', 0.79)]
++        old = self._strike_one(False, walls, (-0.1, 0.0), (6.8, 0.0))
++        new = self._strike_one(True, walls, (-0.1, 0.0), (6.8, 0.0))
++        (ov, oa), (nv, na) = self._w_vel(old), self._w_vel(new)
++        self.assertLessEqual(ov[0], 1e-9)                    # before: push velocity zeroed
++        self.assertLessEqual(oa[0], 1e-9)                    # before: brake zeroed
++        need = min(0.3, 1.2 * (0.45 - 0.25) + 0.5 * 0.1)     # push_velocity, latched r_push 0.45
++        self.assertAlmostEqual(nv[0], need, places=6)        # now: the outward push is sent
++        self.assertGreater(na[0], 0.0)                       # and the outward brake
++        self.assertGreater(-new.position.y, 6.8)             # push point outward ...
++        self.assertLessEqual(-new.position.y, 7.0 + 1e-9)    # ... never beyond the fence
++
++    def test_strike_fix_push_toward_lower_boundary_mirrored(self):
++        walls = [('right', 0.25), ('left', 0.79)]            # right = world +x (arena centre)
++        new = self._strike_one(True, walls, (0.1, 0.0), (-6.8, 0.0), pose_w=(-6.8, 0.0))
++        old = self._strike_one(False, walls, (0.1, 0.0), (-6.8, 0.0), pose_w=(-6.8, 0.0))
++        (ov, oa), (nv, na) = self._w_vel(old), self._w_vel(new)
++        self.assertGreaterEqual(ov[0], -1e-9)
++        self.assertGreaterEqual(oa[0], -1e-9)
++        self.assertAlmostEqual(nv[0], -min(0.3, 1.2 * 0.20 + 0.5 * 0.1), places=6)
++        self.assertLess(na[0], 0.0)
++        self.assertGreaterEqual(-new.position.y, -7.0 - 1e-9)
++
++    def test_strike_fix_fuel_toward_boundary_still_zeroed(self):
++        """No push (no wall near): FUEL's velocity / accel toward the boundary is still removed."""
++        walls = [('left', 2.0)]
++        for on in (True, False):
++            sent = self._strike_one(on, walls, (0.0, 0.0), (6.9, 0.0),
++                                    fuel_v_w=(0.4, 0.0), fuel_a_w=(0.3, 0.0))
++            v, a = self._w_vel(sent)
++            self.assertLessEqual(v[0], 1e-9, msg='yield %s' % on)
++            self.assertLessEqual(a[0], 1e-9, msg='yield %s' % on)
++
++    def test_strike_fix_push_does_not_carry_fuel_toward_boundary(self):
++        """During a push FUEL's own feed-forward toward the boundary stays removed: only the
++        guard's push (<= clearance_push_vel_max) goes out."""
++        walls = [('left', 0.25), ('right', 0.79)]
++        sent = self._strike_one(True, walls, (-0.1, 0.0), (6.9, 0.0), fuel_v_w=(0.5, 0.0))
++        v, _ = self._w_vel(sent)
++        self.assertAlmostEqual(v[0], min(0.3, 1.2 * 0.20 + 0.5 * 0.1), places=6)
++        self.assertLessEqual(v[0], self.g.clearance_push_vel_max + 1e-9)
++
++    def test_strike_fix_outer_wall_in_push_zone_keeps_clamp(self):
++        """The real wall on the boundary side within hard_m + release_m: no yield, as before."""
++        walls = [('left', 0.25), ('right', 0.42)]
++        sent = self._strike_one(True, walls, (-0.1, 0.0), (6.8, 0.0))
++        v, a = self._w_vel(sent)
++        self.assertLessEqual(v[0], 1e-9)
++        self.assertLessEqual(a[0], 1e-9)
++
++    def test_strike_fix_position_never_beyond_fence(self):
++        """Push point beyond eff_xw_max (wall 0.12 m on the centre side: push point ~0.28 m past
++        the vehicle): the sent position stays on the fence, with WS-2 position protection and
++        without it (a PUSH bypasses _smooth_position's backstop there). FUEL points beyond the
++        fence are rejected by validate_command, as before."""
++        for ws2 in (True, False):
++            for pose_x, cmd_x in ((6.95, 6.95), (6.95, 7.0), (6.8, 7.0)):
++                sent = self._strike_one(True, [('left', 0.12), ('right', 2.0)], (-0.1, 0.0),
++                                        (cmd_x, 0.0), pose_w=(pose_x, 0.0), ws2=ws2)
++                self.assertLessEqual(-sent.position.y, 7.0 + 1e-9,
++                                     msg='ws2 %s pose %.2f cmd %.2f' % (ws2, pose_x, cmd_x))
++
++    def test_strike_fix_no_yield_while_landing_or_without_scan(self):
++        walls = [('left', 0.25), ('right', 0.79)]
++        self.setUp()
++        g = self.g
++        self.stopfix_on(True)
++        self.world_pose(6.8, 0.0, 1.5)
++        self.scan_pts(self.walls_body(walls))
++        g._clr_pos_ctx = None                                # clearance inactive this cycle
++        self.assertEqual(g._boundary_yield_sides(feg.clr.CODE_PUSH), frozenset())
++        g._clr_pos_ctx = (0.0, 1.0, [], (0.0, 0.0), 0.85, [])   # c, s of yaw_w = pi/2 (yaw 0)
++        # -x: interior wall at 0.25; +-y: that wall's points 30-60 deg off within 0.45 m count too
++        self.assertEqual(g._boundary_yield_sides(feg.clr.CODE_PUSH), frozenset({'x_max'}))
++        self.assertEqual(g._boundary_yield_sides(None), frozenset())   # neither push nor brake
++        self.assertEqual(g._boundary_yield_sides(None, (0.5, 0.0)), frozenset({'x_max'}))
++        g.landing = True
++        self.assertEqual(g._boundary_yield_sides(feg.clr.CODE_PUSH), frozenset())
++
+ if __name__ == '__main__':
+     unittest.main()

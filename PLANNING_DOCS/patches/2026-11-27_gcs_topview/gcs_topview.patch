@@ -1,0 +1,283 @@
+--- a/catkin_ws/src/nidar_gcs/scripts/gcs_ros_bridge.py	2026-11-27 17:44:13.023275899 +0000
++++ b/catkin_ws/src/nidar_gcs/scripts/gcs_ros_bridge.py	2026-11-27 17:44:46.492876833 +0000
+@@ -109,6 +109,25 @@
+     from gazebo_msgs.srv import GetPhysicsProperties
+ except ImportError:
+     Empty = GetPhysicsProperties = None
++try:
++    from gazebo_msgs.srv import SpawnModel
++    from geometry_msgs.msg import Pose
++except ImportError:
++    SpawnModel = Pose = None
++
++# Sim only: fixed overhead camera for the camera panel's TOP VIEW. Spawned into Gazebo the first time
++# a viewer picks that view (so batch runs never pay for rendering it), straight down over the arena.
++TOPCAM_NAME = 'gcs_topcam'
++TOPCAM_HFOV = 1.15
++TOPCAM_W, TOPCAM_H = 960, 540
++TOPCAM_SDF = '''<?xml version="1.0"?>
++<sdf version="1.6"><model name="%(n)s"><static>true</static><link name="link"><gravity>false</gravity>
++<sensor name="cam" type="camera"><update_rate>10</update_rate><camera>
++<horizontal_fov>%(hfov).3f</horizontal_fov><image><width>%(w)d</width><height>%(h)d</height><format>R8G8B8</format></image>
++<clip><near>0.2</near><far>80</far></clip></camera>
++<plugin name="cam_ros" filename="libgazebo_ros_camera.so"><cameraName>%(n)s</cameraName>
++<imageTopicName>image_raw</imageTopicName><cameraInfoTopicName>camera_info</cameraInfoTopicName>
++<frameName>%(n)s</frameName><updateRate>10</updateRate></plugin></sensor></link></model></sdf>'''
+ from std_srvs.srv import Trigger  # noqa: E402
+ from tf2_msgs.msg import TFMessage  # noqa: E402
+ 
+@@ -209,6 +228,8 @@
+             # The real camera is upright unless hardware.yaml says it is mounted upside down.
+             self.cam_flip = bool(rospy.get_param('/hardware/camera/rotate_180', False))
+         self.cam_sub = None               # hardware: the JPEG stream, only while a viewer is open
++        self.cam_view = 'drone'           # sim: 'drone' (/camera/image_raw) or 'top' (Gazebo overhead)
++        self.top_sub = None
+         self.onboard = None               # hardware: /nidar/onboard/status (commander checks)
+         self.cam_last_emit = 0.0
+         self.cam_times = []
+@@ -311,7 +332,9 @@
+ 
+     def _next_view_cb(self, msg):
+         p = msg.pose.position
+-        self.next_view = (p.x, p.y, p.z, msg.header.frame_id or LOCAL)
++        # FUEL stamps next_view "world" (fast_exploration_fsm.cpp), but its numbers are in FUEL's
++        # map frame, which is camera_init in this stack: always convert it like `goal`.
++        self.next_view = (p.x, p.y, p.z, LOCAL)
+         self.last['next_view'] = time.time()
+ 
+     def _mission_wp_cb(self, msg):
+@@ -419,8 +442,10 @@
+                      Log.FATAL: 'FATAL'}.get(msg.level, 'INFO')
+             emit('log', level=level, node=msg.name, msg=text[:400], stamp=msg.header.stamp.to_sec())
+ 
+-    def _img_cb(self, msg):
++    def _img_cb(self, msg, view='drone'):
+         now = time.time()
++        if view != self.cam_view:
++            return
+         self.last['camera'] = now
+         self.cam_times = [t for t in self.cam_times if now - t < 2.0] + [now]
+         if not self.cam_enabled or now - self.cam_last_emit < self.cam_period:
+@@ -432,10 +457,73 @@
+             img = np.frombuffer(msg.data, dtype=np.uint8).reshape(msg.height, msg.step // 3, 3)
+             img = img[:, :msg.width]
+             img = cv2.cvtColor(img, cv2.COLOR_RGB2BGR) if msg.encoding == 'rgb8' else img.copy()
+-            self._annotate_and_emit(img, now, 'GAZEBO SITL', 'ONBOARD (YOLOv8)')
++            if view == 'top':
++                self._emit_top(img)
++            else:
++                self._annotate_and_emit(img, now, 'GAZEBO SITL', 'ONBOARD (YOLOv8)')
+         except Exception as e:  # never let a bad frame kill the bridge
+             rospy.logwarn_throttle(10.0, '[gcs_bridge] frame encode failed: %s', e)
+ 
++    def _emit_top(self, img):
++        """Overhead Gazebo view: no detector boxes (they belong to the drone camera), just a HUD."""
++        h, w = img.shape[:2]
++        hud = 'SRC: GAZEBO TOP VIEW | FPS: %.1f' % self._rate(self.cam_times)
++        cv2.rectangle(img, (0, 0), (w, 26), (0, 0, 0), -1)
++        cv2.putText(img, hud, (8, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1, cv2.LINE_AA)
++        ok, jpg = cv2.imencode('.jpg', img, [cv2.IMWRITE_JPEG_QUALITY, 75])
++        if ok:
++            emit('frame', width=w, height=h, jpeg=base64.b64encode(jpg.tobytes()).decode('ascii'),
++                 boxes=0)
++
++    def _topcam_pose(self):
++        """Centre and height that fit the active arena plus the launch pad in the frame."""
++        x0, x1, y0, y1 = -7.5, 7.5, -7.5, 7.5
++        try:
++            act = rospy.get_param('/nidar/arena/active')
++            b = rospy.get_param('/nidar/arenas/%s/bounds' % act)
++            x0, x1, y0, y1 = float(b['x_min']), float(b['x_max']), float(b['y_min']), float(b['y_max'])
++        except Exception:
++            pass
++        try:
++            c = rospy.get_param('/nidar/launch_pad/center')
++            half = 0.5 * float(rospy.get_param('/nidar/launch_pad/size', 1.5))
++            x0, x1 = min(x0, c['x'] - half), max(x1, c['x'] + half)
++            y0, y1 = min(y0, c['y'] - half), max(y1, c['y'] + half)
++        except Exception:
++            pass
++        margin = 1.0
++        hx, hy = 0.5 * (x1 - x0) + margin, 0.5 * (y1 - y0) + margin
++        # Image width runs along world x and height along world y (yaw 90 deg, looking down).
++        vfov = 2.0 * math.atan(math.tan(TOPCAM_HFOV / 2.0) * TOPCAM_H / float(TOPCAM_W))
++        z = max(hx / math.tan(TOPCAM_HFOV / 2.0), hy / math.tan(vfov / 2.0)) + 2.6
++        return 0.5 * (x0 + x1), 0.5 * (y0 + y1), z
++
++    def _set_view(self, view):
++        if view not in ('drone', 'top'):
++            raise ValueError('unknown camera view %r' % view)
++        if HARDWARE and view == 'top':
++            raise RuntimeError('top view exists only in the simulation')
++        if view == 'top' and self.top_sub is None:
++            if SpawnModel is None:
++                raise RuntimeError('gazebo_msgs not available')
++            x, y, z = self._topcam_pose()
++            pose = Pose()
++            pose.position.x, pose.position.y, pose.position.z = x, y, z
++            q = tft.quaternion_from_euler(0.0, math.pi / 2.0, math.pi / 2.0)
++            pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w = q
++            rospy.wait_for_service('/gazebo/spawn_sdf_model', timeout=3.0)
++            sdf = TOPCAM_SDF % dict(n=TOPCAM_NAME, hfov=TOPCAM_HFOV, w=TOPCAM_W, h=TOPCAM_H)
++            res = rospy.ServiceProxy('/gazebo/spawn_sdf_model', SpawnModel)(
++                model_name=TOPCAM_NAME, model_xml=sdf, robot_namespace='', initial_pose=pose,
++                reference_frame='world')
++            if not res.success and 'exist' not in res.status_message:
++                raise RuntimeError('spawn failed: %s' % res.status_message)
++            self.top_sub = rospy.Subscriber('/%s/image_raw' % TOPCAM_NAME, Image,
++                                            lambda m: self._img_cb(m, 'top'), queue_size=1,
++                                            buff_size=2 ** 24)
++        self.cam_view = view
++        self.cam_times = []
++
+     def _jpeg_cb(self, msg):
+         """Hardware: the onboard camera publisher's scaled JPEG (camera.gcs_stream)."""
+         now = time.time()
+@@ -491,6 +579,9 @@
+                     self.cam_enabled = bool(cmd.get('enable'))
+                     if HARDWARE:
+                         self._hw_camera(self.cam_enabled)
++                elif name == 'camera_view':
++                    self._set_view(str(cmd.get('view', 'drone')))
++                    detail = self.cam_view
+                 elif name == 'onboard':
+                     action = str(cmd.get('action'))
+                     if action not in ('takeoff', 'abort', 'land'):
+@@ -613,6 +704,7 @@
+              next_view=self._to_world(T, self.next_view),
+              mission_wp=self._to_world(T, self.mission_wp),
+              clearance=self.clearance, age=age, camera_fps=round(self._rate(self.cam_times), 1),
++             camera_view=self.cam_view,
+              detect_fps=round(self._rate(self.det_times), 1),
+              detect_latency_ms=(self.det or {}).get('latency_ms'),
+              detect_count=len((self.det or {}).get('boxes', [])) if age.get('yolo', 99) < 1.0 else 0,
+--- a/catkin_ws/src/nidar_gcs/backend/app/main.py	2026-11-27 17:44:13.026275953 +0000
++++ b/catkin_ws/src/nidar_gcs/backend/app/main.py	2026-11-27 17:45:06.424236041 +0000
+@@ -587,6 +587,31 @@
+ 
+ @app.get("/api/camera/status")
+ async def get_camera_status() -> dict[str, Any]:
++    """Status metrics of the camera panel's source, plus which views it can switch between
++    (simulation only: the drone camera or the fixed Gazebo top view)."""
++    st = dict(await _camera_status_base())
++    if not MOCK and sim_provider.link.connected:
++        st["views"] = ["drone", "top"]
++        st["camera_view"] = sim_provider.link.state.get("camera_view", "drone")
++    else:
++        st["views"] = ["drone"]
++        st["camera_view"] = "drone"
++    return st
++
++
++@app.post("/api/camera/view")
++async def set_camera_view(body: dict[str, Any]) -> dict[str, Any]:
++    """Simulation only: switch the camera panel between the drone camera ("drone") and the fixed
++    Gazebo overhead camera ("top"; spawned into the world the first time it is picked)."""
++    view = str(body.get("view", "drone"))
++    if view not in ("drone", "top"):
++        return JSONResponse(status_code=400, content={"ok": False, "detail": "view must be drone or top"})
++    if MOCK or not sim_provider.link.connected:
++        return JSONResponse(status_code=409, content={"ok": False, "detail": "no simulation running"})
++    return await sim_provider.link.command({"cmd": "camera_view", "view": view}, timeout=10.0)
++
++
++async def _camera_status_base() -> dict[str, Any]:
+     """Status metrics of the FC/Jetson camera link and Laptop YOLO model (or of the simulated
+     camera and the onboard detector while a simulation is running)."""
+     if not MOCK and sim_provider.camera_live():
+--- a/catkin_ws/src/nidar_gcs/backend/app/services/sim_service.py	2026-11-27 17:44:13.030276025 +0000
++++ b/catkin_ws/src/nidar_gcs/backend/app/services/sim_service.py	2026-11-27 17:45:03.036174912 +0000
+@@ -723,7 +723,8 @@
+         st = self._camera_link().state
+         live = self.camera_live()
+         return {
+-            "camera_source": "Gazebo SITL — /camera/image_raw",
++            "camera_source": ("Gazebo SITL — fixed top view (/gcs_topcam/image_raw)"
++                              if st.get("camera_view") == "top" else "Gazebo SITL — /camera/image_raw"),
+             "fc_host": "localhost (simulation)",
+             "stream_url": "http://localhost:%d/api/camera/stream" % settings.PORT,
+             "camera_status": "CONNECTED" if live else "OFFLINE",
+--- a/catkin_ws/src/nidar_gcs/frontend/src/components/camera/CameraView.tsx	2026-11-27 17:44:13.033276078 +0000
++++ b/catkin_ws/src/nidar_gcs/frontend/src/components/camera/CameraView.tsx	2026-11-27 17:45:28.997644020 +0000
+@@ -23,6 +23,8 @@
+   inference_latency_ms: number;
+   last_frame_timestamp: number;
+   detected_persons: number;
++  views?: string[];          // simulation: ['drone', 'top']
++  camera_view?: string;      // 'drone' | 'top'
+ }
+ 
+ interface CameraViewProps {
+@@ -127,6 +129,54 @@
+ 
+   const isConnected = diagnostics.camera_status === 'CONNECTED' && diagnostics.receiving_frames;
+ 
++  // Simulation only: switch the panel between the drone camera and a fixed Gazebo top view.
++  const [viewBusy, setViewBusy] = useState(false);
++  const [viewError, setViewError] = useState('');
++  const canSwitch = (diagnostics.views || []).includes('top');
++  const currentView = diagnostics.camera_view || 'drone';
++  const selectView = async (view: string) => {
++    if (view === currentView || viewBusy) return;
++    setViewBusy(true);
++    setViewError('');
++    try {
++      const res = await fetch(`${API_BASE}/api/camera/view`, {
++        method: 'POST',
++        headers: { 'Content-Type': 'application/json' },
++        body: JSON.stringify({ view }),
++      });
++      const data = await res.json().catch(() => ({}));
++      if (!res.ok || data.ok === false) setViewError(data.detail || 'switch failed');
++      else setDiagnostics((d) => ({ ...d, camera_view: view }));
++    } catch {
++      setViewError('backend unreachable');
++    } finally {
++      setViewBusy(false);
++    }
++  };
++  const viewToggle = canSwitch ? (
++    <div className="flex items-center gap-0 z-20" title={viewError || 'Camera panel source'}>
++      {[
++        ['drone', 'DRONE CAM'],
++        ['top', 'TOP VIEW'],
++      ].map(([v, label]) => (
++        <button
++          key={v}
++          onClick={() => selectView(v)}
++          disabled={viewBusy}
++          className="px-2 py-0.5 text-[9px] tracking-wider uppercase font-semibold transition-colors"
++          style={{
++            background: currentView === v ? 'rgba(0,240,255,0.18)' : 'rgba(0,0,0,0.85)',
++            border: `1px solid ${currentView === v ? '#00F0FF' : '#3f3f46'}`,
++            color: currentView === v ? '#00F0FF' : '#a1a1aa',
++          }}
++        >
++          {viewBusy && currentView !== v ? <Loader2 size={9} className="inline animate-spin" /> : label}
++        </button>
++      ))}
++      {viewError && <span className="ml-1 text-[9px] text-red-400 uppercase">{viewError}</span>}
++    </div>
++  ) : null;
++
+   // ── FC Camera Offline / Disconnected State ──
+   if (!isConnected) {
+     return (
+@@ -295,6 +345,8 @@
+           </div>
+         )}
+ 
++        {viewToggle && <div className="absolute top-2 left-2">{viewToggle}</div>}
++
+         {/* Corner Status Pill */}
+         <div
+           className="absolute top-2 right-2 flex items-center gap-1.5 px-2 py-0.5 bg-black/80 border border-red-500/40 text-[9px]"
+@@ -315,6 +367,8 @@
+         className="w-full h-full object-contain bg-black/90"
+       />
+ 
++      {viewToggle && <div className="absolute top-9 right-2">{viewToggle}</div>}
++
+       {/* Top Left Status Badges */}
+       <div className="absolute top-2 left-2 flex items-center gap-1.5 z-10">
+         <div

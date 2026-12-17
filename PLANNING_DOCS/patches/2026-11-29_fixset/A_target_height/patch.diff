@@ -1,0 +1,76 @@
+--- a/catkin_ws/src/nidar_config/config/mission_config.yaml
++++ b/catkin_ws/src/nidar_config/config/mission_config.yaml
+@@ -1270,7 +1270,10 @@
+     # the bbox CENTRE ray is intersected with this plane. 0.35 was fit against Gazebo ground
+     # truth (n=18 usable detections; best of 0.26-0.45 m) for the sim's sitting.dae T-pose
+     # mannequins -- a real dummy needs its own value, measured.
+-    target_height_m: 0.65   # 28 Nov refit: batch-8 median 0.664 (n=530), 0.65 for 25 deg camera; sim mesh only
++    # 29 Nov: 0.65 -> 0.46. SIM-ONLY compensation for the world->map z-origin offset (the camera z in
++    # the map frame is ~0.21 m LOW in the sim, batch10_refit); NOT the dummy's centre height. The
++    # real value must be re-measured on hardware. (28 Nov refit was 0.65: batch-8 median 0.664, n=530.)
++    target_height_m: 0.46
+     border_margin_px: 6          # drop boxes touching the image edge: truncated, centre biased
+     min_box_px: 20               # drop boxes thinner than this: texture specks on walls
+     arena_margin_m: 0.3          # drop positions outside the grid by more than this
+--- a/catkin_ws/src/nidar_perception/launch/detector.launch
++++ b/catkin_ws/src/nidar_perception/launch/detector.launch
+@@ -77,7 +77,12 @@
+     <!-- 4.3 localisation: aim the bbox CENTRE at a plane through the body centre (the raw image is
+          upside-down, so the box bottom is the head, not the feet), and drop truncated / tiny boxes. See survivor_detector.py and
+          PLANNING_DOCS/survivor_localisation_4_3_2026-10-02.md for the measurements. -->
+-    <param name="target_height_m" value="0.65"/>
++    <!-- 29 Nov: 0.65 -> 0.46. SIM-ONLY compensation for the world->map z-origin offset: the camera
++         z in the map frame sits ~0.21 m LOW in the sim (batch10_refit), so the bbox-centre ray meets
++         the true body-centre plane ~0.2 m lower in the map frame. Not a property of the dummy;
++         MUST be re-measured on hardware (the real dummy has its own centre height and the real
++         map z origin differs). Keep equal to detection.target_height_m in mission_config.yaml. -->
++    <param name="target_height_m" value="0.46"/>
+     <param name="border_margin_px" value="6"/>
+     <param name="min_box_px" value="20"/>
+     <param name="arena_margin_m" value="0.3"/>
+--- /dev/null
++++ b/catkin_ws/src/nidar_perception/test/test_target_height_consistency.py
+@@ -0,0 +1,43 @@
++#!/usr/bin/env python3
++"""target_height_m must be identical in detector.launch and mission_config.yaml (29 Nov fix A:
++0.46 = sim-only compensation for the world->map z-origin offset) and the launch comment must say
++it is sim-only and needs a hardware re-measure."""
++import os
++import re
++import unittest
++
++import yaml
++
++SRC = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
++LAUNCH = os.path.join(SRC, 'nidar_perception', 'launch', 'detector.launch')
++YAML = os.path.join(SRC, 'nidar_config', 'config', 'mission_config.yaml')
++
++
++class TargetHeight(unittest.TestCase):
++    def _launch(self):
++        with open(LAUNCH) as f:
++            return f.read()
++
++    def test_launch_value(self):
++        m = re.search(r'name="target_height_m"\s+value="([0-9.]+)"', self._launch())
++        self.assertIsNotNone(m)
++        self.assertAlmostEqual(float(m.group(1)), 0.46)
++
++    def test_yaml_value_matches_launch(self):
++        with open(YAML) as f:
++            cfg = yaml.safe_load(f)
++        v = cfg['nidar']['detection']['target_height_m']
++        m = re.search(r'name="target_height_m"\s+value="([0-9.]+)"', self._launch())
++        self.assertAlmostEqual(float(v), float(m.group(1)))
++
++    def test_comment_flags_sim_only(self):
++        txt = self._launch()
++        i = txt.index('name="target_height_m"')
++        c = txt[max(0, i - 900):i].lower()
++        self.assertIn('sim-only', c)
++        self.assertIn('hardware', c)
++        self.assertIn('z-origin', c)
++
++
++if __name__ == '__main__':
++    unittest.main()

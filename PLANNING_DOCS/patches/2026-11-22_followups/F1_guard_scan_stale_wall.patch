@@ -1,0 +1,105 @@
+--- a/catkin_ws/src/nidar_safety/scripts/flight_envelope_guard.py
++++ b/catkin_ws/src/nidar_safety/scripts/flight_envelope_guard.py
+@@ -176,6 +176,12 @@
+         self.clearance_slow_m = rospy.get_param(param_ns + 'clearance_slow_m', 0.60)
+         self.clearance_gain = rospy.get_param(param_ns + 'clearance_gain', 1.2)
+         self.clearance_stale_s = rospy.get_param(param_ns + 'clearance_stale_s', 0.3)
++        # 2026-11-22: a scan that is sim-time stale must stay stale this long in WALL time before
++        # the check turns off. A sim /clock freeze+jump makes the last scan look > 0.3 s old on the
++        # first tick after the jump, before the queued scans are delivered (run 20261122_115641).
++        # On the real drone ROS time is wall time: clearance stays on this much longer on the last
++        # scan. 0 = the old behaviour.
++        self.clearance_stale_wall_s = rospy.get_param(param_ns + 'clearance_stale_wall_s', 0.25)
+         # Scan crop: own-body box half-width and minimum range (FAST-LIO blind radius 0.2 m).
+         self.clearance_body_half_m = rospy.get_param(param_ns + 'clearance_body_half_m', 0.12)
+         self.clearance_r_min_m = rospy.get_param(param_ns + 'clearance_r_min_m', 0.20)
+@@ -542,8 +548,7 @@
+             bear = round(math.degrees(math.atan2(-nrm[1], -nrm[0])), 1)   # n_away -> to the wall
+         enable = bool(getattr(self, 'clearance_enable', True))
+         state = getattr(self, 'clearance_state', 'OK')
+-        active = bool(enable and age is not None and clr.scan_is_fresh(age, self.clearance_stale_s)
+-                      and state == 'OK')
++        active = bool(enable and self._clr_scan_fresh(age) and state == 'OK')
+         sec, mem = [None] * 12, [0] * 12
+         if active:
+             comb = self._sector_mins(self.clearance_pts)
+@@ -898,6 +903,23 @@
+                  max(0.0, float(self.clearance_cap_soft_mps)))
+         return shape if any(v > 0.0 for v in shape) else None
+ 
++    def _clr_scan_fresh(self, age):
++        """clr.scan_is_fresh(age, clearance_stale_s), except that a scan older than
++        clearance_stale_s counts as fresh until it has been stale for clearance_stale_wall_s of
++        wall time (time.monotonic), so a sim /clock jump does not drop the check for one tick.
++        No scan (None) or a negative age is stale at once, as before."""
++        if age is not None and age > self.clearance_stale_s:
++            hold = float(getattr(self, 'clearance_stale_wall_s', 0.0) or 0.0)
++            if hold > 0.0:
++                now = time.monotonic()
++                t0 = getattr(self, '_clr_stale_wall0', None)
++                if t0 is None:
++                    self._clr_stale_wall0 = t0 = now
++                return now - t0 < hold
++            return False
++        self._clr_stale_wall0 = None
++        return clr.scan_is_fresh(age, self.clearance_stale_s)
++
+     def _clearance_filter(self, pose_w, xw, yw, vx_w, vy_w, ax_w=0.0, ay_w=0.0):
+         """Apply the body-frame clearance rules to a world-frame setpoint and velocity.
+ 
+@@ -924,7 +946,7 @@
+             age = None
+         else:
+             age = (rospy.Time.now() - self.clearance_scan_time).to_sec()
+-        if not clr.scan_is_fresh(age, self.clearance_stale_s):
++        if not self._clr_scan_fresh(age):
+             self.clearance_state = ('NO_SCAN' if age is None else 'STALE') if in_flight else 'OK'
+             if in_flight:
+                 what = ("no scan ever received on " + self.clearance_cloud_topic if age is None else
+--- a/catkin_ws/src/nidar_safety/test/test_flight_envelope_guard.py
++++ b/catkin_ws/src/nidar_safety/test/test_flight_envelope_guard.py
+@@ -625,6 +625,34 @@
+         self.assertEqual(g.clearance_event_count, 0)
+         self.assertAlmostEqual(self.all_sent[0].position.x, 0.5)
+ 
++    def test_clearance_stale_needs_wall_time_too(self):
++        # 2026-11-22: a sim /clock jump makes the scan look 0.5 s old with ~0 wall time elapsed:
++        # the check stays on until the scan has been stale for clearance_stale_wall_s of wall time.
++        from unittest import mock
++        g = self.g
++        g.clearance_stale_wall_s = 0.25
++        wall = [100.0]
++        with mock.patch.object(feg.time, 'monotonic', side_effect=lambda: wall[0]):
++            self.world_pose(0.0, 0.0, 1.5)
++            self.scan_wall_ahead(0.80)
++            self.t += 0.5                     # sim jump, wall frozen
++            g.last_vision_time = g.last_range_time = rospy.Time.from_sec(self.t)
++            g.fuel_cb(self.cmd(0.0, 0.5, 1.5))
++            self.assertEqual(g.clearance_event_count, 1)          # still clamped on the last scan
++            self.assertLessEqual(self.all_sent[0].position.x, 0.80 - 0.32 + 1e-6)
++            self.assertTrue(g.clearance_snapshot()['active'])
++            wall[0] += 0.30                   # stale for 0.30 s of wall time -> off, as before
++            self.t += 0.3
++            g.last_vision_time = g.last_range_time = rospy.Time.from_sec(self.t)
++            g.fuel_cb(self.cmd(0.0, 0.5, 1.5))
++            self.assertEqual(g.clearance_event_count, 1)
++            self.assertAlmostEqual(self.all_sent[1].position.x, 0.5)
++            self.assertFalse(g.clearance_snapshot()['active'])
++            self.scan_wall_ahead(0.80)        # a fresh scan clears the wall-time timer
++            g.fuel_cb(self.cmd(0.0, 0.5, 1.5))
++            self.assertIsNone(getattr(g, '_clr_stale_wall0', None))
++            self.assertEqual(g.clearance_event_count, 2)
++
+     def test_clearance_disabled_or_landing_is_ignored(self):
+         g = self.g
+         self.world_pose(0.0, 0.0, 1.5)
+--- a/catkin_ws/src/nidar_config/config/flight_envelope_guard.yaml
++++ b/catkin_ws/src/nidar_config/config/flight_envelope_guard.yaml
+@@ -75,6 +75,7 @@
+   clearance_gain: 1.2
+   clearance_cloud_topic: /cloud_registered_body
+   clearance_stale_s: 0.3
++  clearance_stale_wall_s: 0.25     # 2026-11-22: stale must also last this long in wall time (sim clock jumps)
+   clearance_body_half_m: 0.12
+   clearance_r_min_m: 0.2
+   clearance_z_min_m: -0.3

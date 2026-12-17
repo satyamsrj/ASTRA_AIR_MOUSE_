@@ -1,0 +1,148 @@
+diff --git a/catkin_ws/src/nidar_mission_bt/scripts/mission_bt_node.py b/catkin_ws/src/nidar_mission_bt/scripts/mission_bt_node.py
+index 1f5790a9..ec6458f4 100755
+--- a/catkin_ws/src/nidar_mission_bt/scripts/mission_bt_node.py
++++ b/catkin_ws/src/nidar_mission_bt/scripts/mission_bt_node.py
+@@ -289,7 +289,8 @@ class MissionBTNode(object):
+         # nidar.flow_sensor is disabled, and the check then abstains.
+         S(rospy.get_param('/nidar/flow_sensor/velocity_topic', '/flow/velocity'),
+           TwistWithCovarianceStamped,
+-          lambda m: self.c.on_flow(self.t(), m.twist.twist.linear.x, m.twist.twist.linear.y),
++          lambda m: self.c.on_flow(self.t(), m.twist.twist.linear.x, m.twist.twist.linear.y,
++                                    math.sqrt(max(m.twist.covariance[0], 0.0))),
+           queue_size=5)
+         if self.active:
+             # The EDM's own LiDAR gap detector, imported (not copied) so the door refinement is
+diff --git a/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/cache.py b/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/cache.py
+index a3eb1f0e..522e2cc9 100644
+--- a/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/cache.py
++++ b/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/cache.py
+@@ -5,6 +5,7 @@ message, e.g. the estimator-jump test the EDM does in pose_cb). Behaviours read
+ Times are passed in by the caller (ROS time in the node, plain floats in tests).
+ """
+ import json
++import collections
+ import math
+ from collections import deque
+ 
+@@ -61,6 +62,8 @@ class StateCache(object):
+         self.flow_t = None
+         self.lio_flow_err = 0.0       # smoothed |v_lio - R(yaw) v_flow|, m/s
+         self.lio_flow_over_since = None
++        self.flow_good_t = collections.deque()   # times of accepted flow samples (fix B)
++        self.flow_bad_n = 0                      # samples dropped for high sigma
+         # Slow-slip check: FAST-LIO's displacement over slip_window_s against the integrated flow's
+         # (same camera_init axes). A slip at 0.1-0.3 m/s never trips the velocity check above.
+         self._flow_int = (0.0, 0.0)
+@@ -112,6 +115,9 @@ class StateCache(object):
+         self.map_update_age_s = None
+         self.map_health_t = None
+         self.map_health_bad = 0       # unparseable messages, counted and ignored
++        # ... and whether its CONTENT changes (2026-11-21; None from a FUEL without the fields)
++        self.map_content_age_s = None     # s since the box free/occ/unknown counts last changed
++        self.map_content_moved_m = None   # path travelled since then, m
+         # operator
+         self.abort = False
+         # EDM state, shadow comparison only (never used for decisions)
+@@ -278,14 +284,33 @@ class StateCache(object):
+         self._update_lio_flow(t, dt)
+         self._update_slip(t, x, y, dt)
+ 
+-    def on_flow(self, t, vx, vy):
++    def on_flow(self, t, vx, vy, sigma=None):
++        # 2026-11-22 fix B: a sample whose 1-sigma exceeds lio_flow_max_sigma is not used at all
++        # (poor floor texture gives low-quality, wrong flow). No sigma = trusted (tests, old nodes).
++        ms = self.p.lio_flow_max_sigma
++        if sigma is not None and ms > 0.0 and sigma > ms:
++            self.flow_bad_n += 1
++            return
+         self.flow_vel = (vx, vy)
+         self.flow_t = t
++        self.flow_good_t.append(t)
++        while self.flow_good_t and t - self.flow_good_t[0] > max(self.p.lio_flow_rate_win_s, 0.1):
++            self.flow_good_t.popleft()
++
++    def flow_rate_ok(self, t):
++        """Enough good flow samples over the last lio_flow_rate_win_s (fix B). Gate off = True."""
++        p = self.p
++        if p.lio_flow_min_rate_hz <= 0.0 or p.lio_flow_rate_win_s <= 0.0:
++            return True
++        n = sum(1 for x in self.flow_good_t if t - x <= p.lio_flow_rate_win_s)
++        return n >= p.lio_flow_min_rate_hz * p.lio_flow_rate_win_s
+ 
+     def _update_lio_flow(self, t, dt):
+         p = self.p
+-        if self.flow_t is None or t - self.flow_t > p.lio_flow_stale_s or self.lio_yaw is None:
+-            # No independent velocity to compare against: the check abstains (never trips).
++        if self.flow_t is None or t - self.flow_t > p.lio_flow_stale_s or self.lio_yaw is None \
++                or not self.flow_rate_ok(t):
++            # No independent velocity to compare against, or too little good flow (fix B): the
++            # check abstains (never trips).
+             self.lio_flow_err, self.lio_flow_over_since = 0.0, None
+             return
+         c, s = math.cos(self.lio_yaw), math.sin(self.lio_yaw)
+@@ -525,6 +550,19 @@ class StateCache(object):
+             self.map_health_bad += 1
+             return
+         self.map_frozen, self.map_update_age_s, self.map_health_t = frozen, age, t
++        # Optional content fields: absent, negative (no sweep yet) or non-numeric = unknown.
++        self.map_content_age_s = self._opt_nonneg(d.get('content_age_s'))
++        self.map_content_moved_m = self._opt_nonneg(d.get('content_moved_m'))
++
++    @staticmethod
++    def _opt_nonneg(v):
++        if isinstance(v, bool):
++            return None
++        try:
++            v = float(v)
++        except (TypeError, ValueError):
++            return None
++        return v if math.isfinite(v) and v >= 0.0 else None
+ 
+     def map_health_age(self):
+         return None if self.map_health_t is None else self.now - self.map_health_t
+diff --git a/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/params.py b/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/params.py
+index 58940a79..71c91cf5 100644
+--- a/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/params.py
++++ b/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/params.py
+@@ -82,6 +82,9 @@ class MissionParams:
+     # limit when the map stops integrating scans. This many seconds frozen = return home. 0 = off.
+     map_frozen_return_s: float = 45.0
+     map_health_fresh_s: float = 3.0         # health older than this is stale: never triggers
++    # Content freeze (2026-11-21): the same limit also applies to /sdf_map/health content_age_s
++    # (map integrating but unchanged), counted only after this much travel. 0 = content check off.
++    map_frozen_min_moved_m: float = 3.0
+     # Localisation cross-check: FAST-LIO's velocity (from its pose) against the downward optical
+     # flow (/flow/velocity). A disagreement held this long while airborne = FAST-LIO sliding.
+     # Calibrated on the 2026-10-18 eval bundles (flow proxied by truth + 0.05 m/s noise): healthy
+@@ -91,6 +94,16 @@ class MissionParams:
+     lio_flow_hold_s: float = 1.0            # held this long = diverged
+     lio_flow_tau_s: float = 0.5             # smoothing time constant
+     lio_flow_stale_s: float = 0.3           # older flow is not compared (sensor off, bad sample)
++    # 2026-11-22 fix B: trust flow only when it is good. nidar_arena's untextured floor gave
++    # quality 69-81 flow at 4-7 Hz with garbage values (1.5 m/s against a true 0.7 m/s the other
++    # way) while FAST-LIO was within 0.13 m of truth -> three false SAFETY landings
++    # (20261122_103104, 103414, 113252). Healthy flow: 10 Hz, quality 150-180, sigma ~0.04.
++    # Samples with a 1-sigma (flow_velocity.py covariance) above lio_flow_max_sigma are dropped,
++    # and the check abstains unless lio_flow_min_rate_hz good samples arrived over the last
++    # lio_flow_rate_win_s. 0 = gate off (the behaviour before).
++    lio_flow_max_sigma: float = 0.05        # m/s; 0.03*sqrt(255/q): ~quality 92 when level
++    lio_flow_min_rate_hz: float = 7.0       # good samples per second needed to compare
++    lio_flow_rate_win_s: float = 1.0
+     # Slow-slip check (2026-10-18 trial runs v1-1 and 10: FAST-LIO slid 0.45-1.1 m at 0.1-0.3 m/s,
+     # under the velocity check, and the return then flew into a wall). Displacement over
+     # slip_window_s against the integrated flow; a trip holds the vehicle and spins it once so
+@@ -293,12 +306,13 @@ def load(get):
+         setattr(p, k, float(bt.get(k, getattr(p, k))))
+     p.range_fail_check = bool(bt.get('range_fail_check', p.range_fail_check))
+     p.tick_fail_max = int(bt.get('tick_fail_max', p.tick_fail_max))
+-    for k in ('fuel_silence_s', 'map_frozen_return_s', 'map_health_fresh_s',
++    for k in ('fuel_silence_s', 'map_frozen_return_s', 'map_health_fresh_s', 'map_frozen_min_moved_m',
+               'fuel_restart_timeout_s', 'fuel_restart_min_clock_s',
+               'fuel_restart_max_coverage_pct', 'recover_settle_speed', 'recover_settle_max_s',
+               'recover_spin_rate_dps', 'recover_spin_deg'):
+         setattr(p, k, float(bt.get(k, getattr(p, k))))
+     for k in ('lio_flow_max_err', 'lio_flow_hold_s', 'lio_flow_tau_s', 'lio_flow_stale_s',
++              'lio_flow_max_sigma', 'lio_flow_min_rate_hz', 'lio_flow_rate_win_s',
+               'complete_min_coverage_pct', 'complete_rearm_cooldown_s', 'land_descent_rate',
+               'land_floor_below_pad', 'land_disarm_after_s', 'land_still_dz', 'land_brake_speed',
+               'land_brake_max_s', 'land_disarm_max_range', 'land_max_lead', 'land_ground_range', 'land_ground_margin', 'land_ground_s', 'descend_settle_speed',

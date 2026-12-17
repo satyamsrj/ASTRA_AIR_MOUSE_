@@ -1,0 +1,89 @@
+<launch>
+  <!-- NIDAR perception: camera frame bringup and the Phase 4 survivor detector.
+
+       Publishes /survivors (nidar_msgs/SurvivorArray, latched) and /survivor_markers.
+       Loads the same central configuration as the rest of the mission layer (loading it
+       twice when composed with nidar_mission.launch is harmless; the values are identical),
+       so this launch also works on its own. -->
+
+  <arg name="config" default="$(find nidar_config)/config/mission_config.yaml"/>
+  <arg name="grid_config" default="$(find nidar_config)/config/arena_grid.yaml"/>
+  <arg name="detection_enabled" default="true"/>
+  <!-- The real drone (nidar_hardware/hw_mission.launch) overrides these: NCNN model on the CPU,
+       its own camera TF from hardware.yaml (hw_static_tf.py), an upright camera, no Gazebo. -->
+  <arg name="model_path" default="$(find nidar_perception)/models/detection/YOLO26S_DRONE_PERSON_V1/best.pt"/>
+  <arg name="device" default="auto"/>
+  <arg name="rotate_180" default="true"/>
+  <arg name="detect_hz" default="5.0"/>
+  <arg name="camera_tf" default="true"/>
+  <arg name="ground_truth_check" default="true"/>
+  <!-- per-tick detection log for the run bundle (pack.py raw/survivor_detector.jsonl.gz) -->
+  <arg name="detection_log" default="true"/>
+  <arg name="detection_log_path" default="/tmp/survivor_detector.jsonl"/>
+
+  <rosparam command="load" file="$(arg config)"/>
+  <rosparam command="load" file="$(arg grid_config)"/>
+
+  <!-- TF: expose the camera sensor's look direction as `camera_link` in the ROS TF tree.
+
+       The x500_vlp16 SDF defines two nested poses: the link's pose relative to base_link
+       (0.0231 0.0043 -0.0518, RPY 3.1332 -0.0015 -3.0737) and the sensor's pose within
+       that link (0 0 0, RPY 0 -0.259724 -3.0715). Gazebo composes both internally to aim
+       the sensor at world (cos15, 0, -sin15) = -15 deg elevation, but nothing publishes
+       the composition to ROS TF. So the image header claims frame_id="camera_link"
+       against a frame that never existed. The survivor detector's back-projection then
+       cannot resolve the ray at all.
+
+       Two chained static_transform_publishers add exactly the missing links. The
+       intermediate name `camera_mount_link` is uninteresting but shows up cleanly in
+       `rosrun tf view_frames`. static_transform_publisher args are (x y z yaw pitch roll
+       parent child). Note that is YPR, NOT the SDF's RPY, so the yaw/pitch/roll below
+       are re-ordered accordingly. -->
+  <node if="$(arg camera_tf)" pkg="tf2_ros" type="static_transform_publisher" name="camera_mount_tf"
+        args="0.0231 0.0043 -0.0518 -3.0737 -0.0015 3.1332 base_link camera_mount_link"/>
+  <node if="$(arg camera_tf)" pkg="tf2_ros" type="static_transform_publisher" name="camera_link_tf"
+        args="0 0 0 -3.0715 -0.259724 0 camera_mount_link camera_link"/>
+
+  <!-- Phase 4 survivor detector. Subscribes to /camera/image_raw at 15 Hz, runs YOLO26s
+       at 5 Hz (mission_config.yaml: nidar/detection/detect_hz), back-projects to the
+       a body-height plane, tracks with a 0.75 m NN radius, publishes latched /survivors on
+       three consistent detections. Ground-truth-vs-tag comparison is printed inline
+       when /gazebo/model_states is available.
+
+       All private params here are mirrored from the loaded nidar/detection/* keys, but
+       set explicitly so a config typo does not silently fall back to the code default. -->
+  <node if="$(arg detection_enabled)"
+        pkg="nidar_perception" type="survivor_detector.py" name="survivor_detector"
+        output="screen">
+    <param name="enabled" value="true"/>
+    <!-- Weights ship inside this package. PyTorch best.pt with device=auto (CUDA when
+         available) so inference runs on the GPU. YOLO26S_DRONE_PERSON_V1 replaced
+         PERSON_DETECTION_MODEL_V3 on 2026-10-03 (V3 removed from the tree 2026-10-14; it is in git history). -->
+    <param name="model_path" value="$(arg model_path)"/>
+    <!-- The sim camera is mounted rolled 180 deg and this model only finds upright people:
+         YOLO sees the de-rotated frame, boxes come back in raw-image pixels. -->
+    <param name="rotate_180" value="$(arg rotate_180)"/>
+    <param name="detect_hz" value="$(arg detect_hz)"/>
+    <param name="confidence_threshold" value="0.55"/>
+    <param name="device" value="$(arg device)"/>
+    <param name="association_radius" value="0.75"/>
+    <param name="confirmation_threshold" value="3"/>
+    <param name="stale_timeout_s" value="10.0"/>
+    <param name="max_range_m" value="8.0"/>
+    <!-- 4.3 localisation: aim the bbox CENTRE at a plane through the body centre (the raw image is
+         upside-down, so the box bottom is the head, not the feet), and drop truncated / tiny boxes. See survivor_detector.py and
+         PLANNING_DOCS/survivor_localisation_4_3_2026-10-02.md for the measurements. -->
+    <param name="target_height_m" value="0.35"/>
+    <param name="border_margin_px" value="6"/>
+    <param name="min_box_px" value="20"/>
+    <param name="arena_margin_m" value="0.3"/>
+    <param name="merge_radius_m" value="1.5"/>
+    <param name="input_topic" value="/camera/image_raw"/>
+    <param name="camera_info_topic" value="/camera/camera_info"/>
+    <param name="output_topic" value="/survivors"/>
+    <param name="marker_topic" value="/survivor_markers"/>
+    <param name="ground_truth_check" value="$(arg ground_truth_check)"/>
+    <param name="detection_log" value="$(arg detection_log)"/>
+    <param name="detection_log_path" value="$(arg detection_log_path)"/>
+  </node>
+</launch>

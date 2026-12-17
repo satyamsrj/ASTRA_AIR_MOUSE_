@@ -1,0 +1,1785 @@
+diff -ruN '--exclude=survivor_seated.dae' orig/catkin_ws/src/nidar_config/config/mission_config.yaml new/catkin_ws/src/nidar_config/config/mission_config.yaml
+--- orig/catkin_ws/src/nidar_config/config/mission_config.yaml	2026-11-28 19:03:15.159303467 +0000
++++ new/catkin_ws/src/nidar_config/config/mission_config.yaml	2026-11-28 19:18:07.493944313 +0000
+@@ -191,12 +191,17 @@
+         width: 1.039
+         approach_heading_deg: 90.0
+       # survivors placed per the user's layout picture (27 Nov), each snapped to the nearest
+-      # corridor point with >= 0.49 m wall clearance at 1.2 m height
++      # corridor point with >= 0.49 m wall clearance at 1.2 m height.
++      # 28 Nov (survivor_rca): S1, S3, S4 moved >= 0.25 m off the scoring grid lines (same cell,
++      # same corridor / pocket): S1 x -4.808 -> -4.740 and S4 x -4.808 -> -4.740 (were 0.192 m
++      # from x = -5); S3 y -4.985 -> -4.740 (was 0.015 m from y = -5; 0.245 m deeper into its
++      # dead-end pocket, still 0.48 m from the pocket's end wall). Checked by
++      # apply_mission_config.py (survivors.placement_check).
+       survivor_placements:
+-        - {id: 1, name: survivor_1, x: -4.808, y: -4.269, yaw: 0.0000}
++        - {id: 1, name: survivor_1, x: -4.740, y: -4.269, yaw: 0.0000}
+         - {id: 2, name: survivor_2, x: 0.600, y: -5.969, yaw: 0.0000}
+-        - {id: 3, name: survivor_3, x: 3.727, y: -4.985, yaw: 0.0000}
+-        - {id: 4, name: survivor_4, x: -4.808, y: 2.008, yaw: 0.0000}
++        - {id: 3, name: survivor_3, x: 3.727, y: -4.740, yaw: 0.0000}
++        - {id: 4, name: survivor_4, x: -4.740, y: 2.008, yaw: 0.0000}
+         - {id: 5, name: survivor_5, x: -0.408, y: 0.508, yaw: 0.0000}
+         - {id: 6, name: survivor_6, x: 5.842, y: 2.100, yaw: 0.0000}
+   launch_pad:
+@@ -1267,8 +1272,8 @@
+   # ---------------------------------------------------------------------------
+   # SURVIVORS  (Phase 4 ground truth)
+   # ---------------------------------------------------------------------------
+-  # Rendered by apply_mission_config.py into nidar_competition.world as SDF
+-  # <actor> elements using Gazebo 11's built-in stand.dae skeletal mesh, and
++  # Rendered by apply_mission_config.py into nidar_competition.world as static
++  # <model> elements with the survivor_seated mesh (see mesh_uri below), and
+   # published by survivor_detector.py as the ground-truth reference for the
+   # doc's sim-only "tagged cell vs. Gazebo ground truth" assertion.
+   #
+@@ -1286,34 +1291,34 @@
+     grid_origin_x: -7.0
+     grid_origin_y: -7.0
+     grid_size: 2.0
+-    # Gazebo 11 ships sitting.dae at /usr/share/gazebo-11/media/models so no
+-    # external download is needed at competition time (§7 no-network). The
+-    # generator emits static <model>...<visual><mesh> blocks rather than SDF
+-    # <actor> elements: actor requires a skeleton-bearing <animation> block
+-    # or it silently renders as invisible, which is the "only 1 human dummy
+-    # visible" bug that ended run 20260911_094635 with zero survivor
+-    # detections. A model with a mesh visual is unconditional.
+-    #
+-    # SITTING: the user asked for sitting-posture survivors. All three
+-    # candidate meshes (stand.dae, sitting.dae, sit_down.dae) ship as
+-    # skeletal .dae files whose *bind-pose* vertex data is identical (Z: -0.859
+-    # .. +0.857, T-pose arms out) -- so simply changing the URI does not
+-    # change how they render as a static <visual>. To get a "sitting" look
+-    # without loading the skeleton, we ALSO compress the mesh vertically with
+-    # mesh_scale, which makes the figure ~60% of full standing height (about
+-    # 1.03 m tall). Sitting.dae is chosen as the URI anyway so a future
+-    # <actor> migration can point at the same file and see the animation.
+-    mesh_uri: file:///usr/share/gazebo-11/media/models/sitting.dae
+-    # Visual scale (x y z). Z=0.6 gives ~1.03 m rendered height, tall enough
+-    # to remain detectable by the person detector but short enough that the
+-    # drone at 1.5 m cruise altitude flies safely OVER any survivor rather
+-    # than into its head.
+-    mesh_scale: [1.0, 1.0, 0.6]
+-    # Vertical offset of the mesh's own origin above the pose z=0. sitting.dae's
+-    # bind-pose vertex Z range is -0.859 to +0.857 with the origin at the
+-    # pelvis; scaling Z by 0.6 shrinks that to -0.515 .. +0.514, so a lift of
+-    # 0.52 m puts the visual feet on the ground.
+-    mesh_z_offset: 0.52
++    # The generator emits static <model>...<visual><mesh> blocks rather than SDF <actor>
++    # elements: actor requires a skeleton-bearing <animation> block or it silently renders as
++    # invisible, which is the "only 1 human dummy visible" bug that ended run 20260911_094635
++    # with zero survivor detections. A model with a mesh visual is unconditional.
++    #
++    # MESH (28 Nov, survivor_rca fix 1): nidar_sim/models/survivor_seated -- Gazebo 11's own
++    # sitting.dae (/usr/share/gazebo-11/media/models, no download) BAKED at animation frame 20
++    # by linear-blend skinning into a static seated person on a box seat: feet at z = 0,
++    # footprint centred on the placement point, faces +x of the model (yaw). The old visual
++    # was sitting.dae's bind pose -- a T-pose with arms +-0.95 m along x, squashed to 0.6 in z
++    # -- whose arms pierced the 5 cm walls of the 1 m corridors (the detector confirmed
++    # survivors through walls). True size 0.70 x 0.56 x 1.25 m; at scale 0.9 it is
++    # 0.63 x 0.50 x 1.13 m (a seated adult; head 0.2 m under the planner's 1.35 m slab floor),
++    # max horizontal radius 0.345 m. Rebuild/measure: nidar_sim/models/survivor_seated/tools.
++    mesh_uri: model://survivor_seated/meshes/survivor_seated.dae
++    mesh_scale: [0.9, 0.9, 0.9]
++    # The baked mesh has its feet at z = 0 (the old sitting.dae needed 0.52 for its pelvis origin).
++    mesh_z_offset: 0.0
++    # Placement rules enforced by apply_mission_config.py for the active arena (and reported per
++    # arena by verify_competition_specs.py): every survivor >= min_grid_line_m from the scoring
++    # grid lines (S3 sat 1.5 cm from y = -5, so every geotag was a coin toss between two cells),
++    # and its footprint disc (footprint_radius_m, >= the mesh's max radius at mesh_scale) at
++    # least wall_margin_m from every wall. enforce: false only warns.
++    placement_check:
++      enforce: true
++      min_grid_line_m: 0.25
++      footprint_radius_m: 0.35
++      wall_margin_m: 0.05
+     # Half-extents of the box collision that stands in for the mannequin body.
+     #
+     # SHRUNK FROM (0.20, 1.75) on 2026-09-11 after run 20260911_135927
+diff -ruN '--exclude=survivor_seated.dae' orig/catkin_ws/src/nidar_config/scripts/apply_mission_config.py new/catkin_ws/src/nidar_config/scripts/apply_mission_config.py
+--- orig/catkin_ws/src/nidar_config/scripts/apply_mission_config.py	2026-11-28 18:41:40.551685246 +0000
++++ new/catkin_ws/src/nidar_config/scripts/apply_mission_config.py	2026-11-28 19:18:52.758510492 +0000
+@@ -1349,6 +1349,7 @@
+         # An arena may carry its own placements (rooms differ per mesh); else the global list.
+         placements = (arena.get('survivor_placements')
+                       or survivors_cfg.get('placements', []) or [])
++        check_survivor_placements(arena_key, arena, survivors_cfg, placements)
+         survivors_block = '\n'.join(
+             SURVIVOR_BLOCK.format(name=s['name'],
+                                   x=s['x'], y=s['y'], yaw=s.get('yaw', 0.0),
+@@ -1405,6 +1406,36 @@
+     return 0
+ 
+ 
++def check_survivor_placements(arena_key, arena, survivors_cfg, placements):
++    """2026-11-28 survivor_rca: refuse a world whose survivors sit near a scoring grid line or
++    whose footprint crosses a wall (rules and numbers: survivors.placement_check; helpers in
++    survivor_placement.py). Exits non-zero (also under --check) unless enforce is false."""
++    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++    import survivor_placement as SP
++    pc = dict(survivors_cfg.get('placement_check') or {})
++    enforce = bool(pc.pop('enforce', True))
++    try:
++        dist_fn = SP.arena_entry_dist_fn(arena_key, arena)
++    except Exception as exc:  # missing model / unreadable mesh: grid rule still applies
++        print('  [WARN] survivor wall check skipped (%s: %s)' % (type(exc).__name__, exc))
++        dist_fn = None
++    rows, problems = SP.check_placements(
++        placements, float(survivors_cfg.get('grid_origin_x', -7.0)),
++        float(survivors_cfg.get('grid_origin_y', -7.0)), float(survivors_cfg.get('grid_size', 2.0)),
++        pc, dist_fn)
++    if not problems:
++        print('  [OK]   %d survivor placement(s): >= %.2f m from grid lines, footprint clear of walls'
++              % (len(rows), float(pc.get('min_grid_line_m', SP.DEFAULTS['min_grid_line_m']))))
++        return
++    for line in SP.format_rows(rows):
++        print('         ' + line)
++    for p in problems:
++        print('  [%s] survivor placement: %s' % ('FAIL' if enforce else 'WARN', p))
++    if enforce:
++        sys.exit('survivor placement check failed for arena %s (fix the placements, or set '
++                 'survivors.placement_check.enforce: false)' % arena_key)
++
++
+ PAD_BLOCK = """    <!-- The pad model self-centres (its own origin is the pad centre), so this pose is
+          simply launch_pad.center from mission_config.yaml. -->
+     <include>
+@@ -1413,9 +1444,9 @@
+       <pose>{px} {py} 0 0 0 0</pose>
+     </include>"""
+ 
+-# One SDF static <model> per survivor. The mesh is stand.dae from
+-# /usr/share/gazebo-11/media/models loaded as a plain <visual>, rendered at
+-# its bind pose (standing). This is more robust than SDF <actor>, which the
++# One SDF static <model> per survivor. The mesh (survivors.mesh_uri, since 28 Nov the baked
++# seated nidar_sim/models/survivor_seated) is loaded as a plain static <visual>. This is more
++# robust than SDF <actor>, which the
+ # Gazebo classic renderer refuses to draw without a <animation> block that
+ # references a skeleton -- causing "only 1 of 6 survivors visible" on
+ # 2026-09-11, run 20260911_094635.
+diff -ruN '--exclude=survivor_seated.dae' orig/catkin_ws/src/nidar_config/scripts/survivor_placement.py new/catkin_ws/src/nidar_config/scripts/survivor_placement.py
+--- orig/catkin_ws/src/nidar_config/scripts/survivor_placement.py	1970-01-01 00:00:00.000000000 +0000
++++ new/catkin_ws/src/nidar_config/scripts/survivor_placement.py	2026-11-28 19:18:27.121296003 +0000
+@@ -0,0 +1,122 @@
++#!/usr/bin/env python3
++"""Survivor placement checks for the sim worlds (pure helpers, no ROS).
++
++Used by apply_mission_config.py (refuses to write a world that breaks a rule) and by
++verify_competition_specs.py (one row per arena). Two rules, both from the 28 Nov survivor-miss
++study (nidar_analysis/survivor_rca/report.md):
++
++  1. A survivor must be >= min_grid_line_m from every scoring grid line. S3 sat 1.5 cm from the
++     y = -5 line, so every geotag (errors 0.04-0.32 m) was a coin toss between two cells.
++  2. The survivor's horizontal footprint (a disc of footprint_radius_m around the placement point,
++     yaw independent) must stay wall_margin_m clear of every wall. The old T-pose mesh's arms
++     crossed the 5 cm walls of the 1 m corridors and the detector confirmed survivors through walls.
++
++Walls: the arena's collision triangles (verify_competition_specs.model_tris) that overlap the
++flight band 0.3..2.0 m above the floor, projected to the floor plane. The arenas have vertical
++walls, so the projection of a wall triangle is a segment and the horizontal distance from a point
++to it is exact. A point inside a non-degenerate projected triangle has distance 0.
++"""
++import math
++
++import numpy as np
++
++DEFAULTS = {'min_grid_line_m': 0.25, 'footprint_radius_m': 0.35, 'wall_margin_m': 0.05}
++
++
++def grid_line_distance(x, y, origin_x, origin_y, cell):
++    """Distance (m) from (x, y) to the nearest grid line x = origin_x + k*cell or y = origin_y + k*cell."""
++    def d1(v, o):
++        r = (v - o) % cell
++        return min(r, cell - r)
++    return min(d1(float(x), float(origin_x)), d1(float(y), float(origin_y)))
++
++
++def grid_cell(x, y, origin_x, origin_y, cell):
++    return int(math.floor((x - origin_x) / cell)), int(math.floor((y - origin_y) / cell))
++
++
++def wall_triangles_2d(tris, floor_z, band=(0.30, 2.0)):
++    """(N, 3, 2) floor-plane projections of the triangles overlapping the band above floor_z."""
++    tris = np.asarray(tris, float)
++    if not len(tris):
++        return np.zeros((0, 3, 2))
++    zlo, zhi = tris[:, :, 2].min(1), tris[:, :, 2].max(1)
++    m = (zhi > floor_z + band[0]) & (zlo < floor_z + band[1])
++    return tris[m][:, :, :2].copy()
++
++
++def _seg_dist(px, py, a, b):
++    ab = b - a
++    L2 = np.maximum((ab ** 2).sum(1), 1e-18)
++    t = np.clip(((px - a[:, 0]) * ab[:, 0] + (py - a[:, 1]) * ab[:, 1]) / L2, 0.0, 1.0)
++    return np.hypot(a[:, 0] + t * ab[:, 0] - px, a[:, 1] + t * ab[:, 1] - py)
++
++
++def wall_distance(x, y, tri2d):
++    """Horizontal distance (m) from (x, y) to the nearest projected wall triangle (inf if none)."""
++    T = np.asarray(tri2d, float)
++    if not len(T):
++        return float('inf')
++    a, b, c = T[:, 0], T[:, 1], T[:, 2]
++    d = np.minimum(np.minimum(_seg_dist(x, y, a, b), _seg_dist(x, y, b, c)), _seg_dist(x, y, c, a))
++    # inside a non-degenerate projected triangle (a sloped / horizontal face over the point)
++    cr = lambda p, q: (q[:, 0] - p[:, 0]) * (y - p[:, 1]) - (q[:, 1] - p[:, 1]) * (x - p[:, 0])
++    area = (b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (b[:, 1] - a[:, 1]) * (c[:, 0] - a[:, 0])
++    s1, s2, s3 = cr(a, b), cr(b, c), cr(c, a)
++    inside = (np.abs(area) > 1e-9) & (((s1 >= 0) & (s2 >= 0) & (s3 >= 0)) | ((s1 <= 0) & (s2 <= 0) & (s3 <= 0)))
++    d = np.where(inside, 0.0, d)
++    return float(d.min())
++
++
++def check_placements(placements, origin_x, origin_y, cell, params=None, dist_fn=None):
++    """Return (rows, problems).
++
++    rows: per survivor dict(name, x, y, cell, grid_d, wall_d) (wall_d None without dist_fn).
++    problems: human-readable strings, empty when every survivor passes.
++    dist_fn(x, y) -> horizontal distance to the nearest wall; None skips the wall rule.
++    """
++    p = dict(DEFAULTS)
++    p.update({k: float(v) for k, v in (params or {}).items() if k in DEFAULTS})
++    rows, problems = [], []
++    for s in placements or []:
++        name = s.get('name', 'survivor_%s' % s.get('id', '?'))
++        x, y = float(s['x']), float(s['y'])
++        gd = grid_line_distance(x, y, origin_x, origin_y, cell)
++        wd = float(dist_fn(x, y)) if dist_fn is not None else None
++        rows.append(dict(name=name, x=x, y=y, cell=grid_cell(x, y, origin_x, origin_y, cell),
++                         grid_d=gd, wall_d=wd))
++        if gd < p['min_grid_line_m'] - 1e-9:
++            problems.append('%s (%.3f, %.3f) is %.3f m from a scoring grid line (< %.2f m)'
++                            % (name, x, y, gd, p['min_grid_line_m']))
++        if wd is not None and wd - p['footprint_radius_m'] < p['wall_margin_m'] - 1e-9:
++            problems.append('%s (%.3f, %.3f): wall %.3f m from the centre, footprint radius %.2f m '
++                            '-> clearance %.3f m (< %.2f m)' % (name, x, y, wd, p['footprint_radius_m'],
++                                                                wd - p['footprint_radius_m'],
++                                                                p['wall_margin_m']))
++    return rows, problems
++
++
++def arena_dist_fn(sdf_path, model_pose):
++    """dist_fn for an arena model (loads its collision triangles via verify_competition_specs)."""
++    import verify_competition_specs as V
++    tris = V.model_tris(sdf_path, np.asarray(model_pose, float))
++    if not len(tris):
++        return None
++    fz, _ = V.floor_z(tris)
++    T2 = wall_triangles_2d(tris, fz)
++    return lambda x, y: wall_distance(x, y, T2)
++
++
++def arena_entry_dist_fn(key, entry):
++    """dist_fn for an arena entry of mission_config.yaml arenas: (model_name, model_pose)."""
++    import os
++    import verify_competition_specs as V
++    mp = entry.get('model_pose') or {}
++    pose = [mp.get(q, 0.0) for q in ('x', 'y', 'z', 'roll', 'pitch', 'yaw')]
++    return arena_dist_fn(os.path.join(V.MODELS, entry.get('model_name', key), 'model.sdf'), pose)
++
++
++def format_rows(rows):
++    return ['%-11s (%7.3f, %7.3f) cell %s  grid line %.3f m  wall %s' % (
++        r['name'], r['x'], r['y'], r['cell'], r['grid_d'],
++        '%.3f m' % r['wall_d'] if r['wall_d'] is not None else 'n/a') for r in rows]
+diff -ruN '--exclude=survivor_seated.dae' orig/catkin_ws/src/nidar_config/scripts/verify_competition_specs.py new/catkin_ws/src/nidar_config/scripts/verify_competition_specs.py
+--- orig/catkin_ws/src/nidar_config/scripts/verify_competition_specs.py	2026-11-25 20:03:24.502983505 +0000
++++ new/catkin_ws/src/nidar_config/scripts/verify_competition_specs.py	2026-11-28 19:19:46.848066786 +0000
+@@ -329,6 +329,44 @@
+     report(item, 'net on top', 'INFO', 'sim has no net/ceiling geometry; real LiDAR may see the net')
+ 
+ 
++def check_survivors(name, entry, cfg):
++    """Sim survivor placements (2026-11-28 survivor_rca): >= min_grid_line_m from the scoring grid
++    lines, footprint disc clear of the walls (survivors.placement_check; survivor_placement.py).
++    FAIL for an arena's own survivor_placements; WARN when it falls back to the legacy global
++    survivors.placements list (not laid out for that arena)."""
++    import survivor_placement as SP
++    sv = cfg.get('survivors') or {}
++    if not sv.get('enabled', False):
++        return
++    own = entry.get('survivor_placements')
++    pl = own or sv.get('placements') or []
++    if not pl:
++        return
++    pc = dict(sv.get('placement_check') or {})
++    pc.pop('enforce', None)
++    try:
++        fn = SP.arena_entry_dist_fn(name, entry)
++    except Exception as exc:
++        fn = None
++        report('arena ' + name, 'survivor walls', 'UNKNOWN', '%s: %s' % (type(exc).__name__, exc))
++    rows, problems = SP.check_placements(pl, float(sv.get('grid_origin_x', -7.0)),
++                                         float(sv.get('grid_origin_y', -7.0)),
++                                         float(sv.get('grid_size', 2.0)), pc, fn)
++    p = dict(SP.DEFAULTS)
++    p.update({k: float(v) for k, v in pc.items() if k in SP.DEFAULTS})
++    walls = [r['wall_d'] for r in rows if r['wall_d'] is not None]
++    detail = '%d survivors (%s list): min grid-line distance %.3f m, min footprint clearance %s' % (
++        len(rows), 'own' if own else 'global', min(r['grid_d'] for r in rows),
++        '%.3f m (r %.2f m)' % (min(walls) - p['footprint_radius_m'], p['footprint_radius_m'])
++        if walls else 'n/a')
++    check = 'survivors >= %.2f m off grid lines, %.2f m clear of walls' % (
++        p['min_grid_line_m'], p['wall_margin_m'])
++    if problems:
++        report('arena ' + name, check, 'FAIL' if own else 'WARN', '; '.join(problems) + '; ' + detail)
++    else:
++        report('arena ' + name, check, 'PASS', detail)
++
++
+ # ----------------------------------------------------------------------------------- vehicles --
+ def sdf_mass(path, depth=0):
+     """Sum of <mass> in the SDF plus every <include>d model:// (recursively). Returns (kg, note)."""
+@@ -441,6 +479,7 @@
+                 mp = e.get('model_pose') or {}
+                 pose = np.array([mp.get(q, 0.0) for q in ('x', 'y', 'z', 'roll', 'pitch', 'yaw')], dtype=float)
+                 check_arena(k, os.path.join(MODELS, mn, 'model.sdf'), pose, e.get('entry'), spec)
++                check_survivors(k, e, cfg)
+     if not a.arenas_only and not a.model:
+         check_vehicles(cfg, spec)
+     w = max(len(i) for i, _, _, _ in results)
+diff -ruN '--exclude=survivor_seated.dae' orig/catkin_ws/src/nidar_config/test/test_survivor_placement.py new/catkin_ws/src/nidar_config/test/test_survivor_placement.py
+--- orig/catkin_ws/src/nidar_config/test/test_survivor_placement.py	1970-01-01 00:00:00.000000000 +0000
++++ new/catkin_ws/src/nidar_config/test/test_survivor_placement.py	2026-11-28 19:26:42.069113181 +0000
+@@ -0,0 +1,166 @@
++#!/usr/bin/env python3
++"""Survivor placement rules (2026-11-28 survivor_rca fix 1): >= 0.25 m off the scoring grid lines
++and the footprint disc clear of the walls. survivor_placement.py helpers + the generator hook.
++
++    python3 -m unittest test_survivor_placement
++"""
++import copy
++import importlib.util
++import io
++import os
++import sys
++import unittest
++from contextlib import redirect_stdout
++
++import numpy as np
++import yaml
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++SCRIPTS = os.path.join(HERE, '..', 'scripts')
++sys.path.insert(0, SCRIPTS)
++import survivor_placement as SP  # noqa: E402
++
++spec = importlib.util.spec_from_file_location('amc', os.path.join(SCRIPTS, 'apply_mission_config.py'))
++amc = importlib.util.module_from_spec(spec)
++spec.loader.exec_module(amc)
++CFG = yaml.safe_load(open(amc.CONFIG))['nidar']
++
++
++def wall(x0, y0, x1, y1, z0=0.0, z1=2.4):
++    """A vertical wall face as two triangles."""
++    a, b, c, d = (x0, y0, z0), (x1, y1, z0), (x1, y1, z1), (x0, y0, z1)
++    return [[a, b, c], [a, c, d]]
++
++
++class GridLines(unittest.TestCase):
++    def test_distance_to_nearest_line(self):
++        self.assertAlmostEqual(SP.grid_line_distance(-6.0, -6.0, -7, -7, 2), 1.0)
++        self.assertAlmostEqual(SP.grid_line_distance(3.727, -4.985, -7, -7, 2), 0.015, places=9)
++        self.assertAlmostEqual(SP.grid_line_distance(-4.808, 2.0, -7, -7, 2), 0.192, places=9)
++        self.assertAlmostEqual(SP.grid_line_distance(-5.0, 0.3, -7, -7, 2), 0.0)
++
++    def test_cell(self):
++        self.assertEqual(SP.grid_cell(3.727, -4.74, -7, -7, 2), (5, 1))
++        self.assertEqual(SP.grid_cell(3.727, -4.985, -7, -7, 2), (5, 1))
++
++
++class WallDistance(unittest.TestCase):
++    def setUp(self):
++        # two parallel walls x = 0 and x = 1 (a 1 m corridor), plus a floor slab and a ceiling
++        tris = wall(0, -5, 0, 5) + wall(1, -5, 1, 5)
++        tris += [[(-1, -5, 0), (2, -5, 0), (2, 5, 0)], [(-1, -5, 3), (2, -5, 3), (2, 5, 3)]]
++        self.T2 = SP.wall_triangles_2d(np.array(tris, float), 0.0)
++
++    def test_band_drops_floor_and_ceiling(self):
++        self.assertEqual(len(self.T2), 4)
++
++    def test_corridor_centre(self):
++        self.assertAlmostEqual(SP.wall_distance(0.5, 0.0, self.T2), 0.5)
++        self.assertAlmostEqual(SP.wall_distance(0.3, 2.0, self.T2), 0.3)
++
++    def test_beyond_wall_end(self):
++        self.assertAlmostEqual(SP.wall_distance(0.0, 6.0, self.T2), 1.0)
++
++    def test_inside_projected_triangle_is_zero(self):
++        T = SP.wall_triangles_2d(np.array([[(0, 0, 1.0), (2, 0, 1.0), (0, 2, 1.5)]]), 0.0)
++        self.assertEqual(SP.wall_distance(0.5, 0.5, T), 0.0)
++
++    def test_no_walls(self):
++        self.assertEqual(SP.wall_distance(0, 0, np.zeros((0, 3, 2))), float('inf'))
++
++
++class CheckPlacements(unittest.TestCase):
++    def setUp(self):
++        T2 = SP.wall_triangles_2d(np.array(wall(-6, -7, -6, 7) + wall(-5, -7, -5, 7), float), 0.0)
++        self.dist = lambda x, y: SP.wall_distance(x, y, T2)
++
++    def test_pass(self):
++        rows, probs = SP.check_placements([{'name': 's', 'x': -5.5, 'y': -5.5}], -7, -7, 2,
++                                          {'footprint_radius_m': 0.35}, self.dist)
++        self.assertEqual(probs, [])
++        self.assertAlmostEqual(rows[0]['grid_d'], 0.5)
++        self.assertAlmostEqual(rows[0]['wall_d'], 0.5)
++
++    def test_grid_line_fails(self):
++        _, probs = SP.check_placements([{'name': 's', 'x': -5.5, 'y': -4.9}], -7, -7, 2, None, self.dist)
++        self.assertEqual(len(probs), 1)
++        self.assertIn('grid line', probs[0])
++
++    def test_footprint_through_wall_fails(self):
++        # 0.40 m from the wall: a 0.35 m disc leaves 0.05 m -> passes; 0.39 m -> fails
++        _, ok = SP.check_placements([{'name': 's', 'x': -5.6, 'y': -5.5}], -7, -7, 2, None, self.dist)
++        self.assertEqual(ok, [])
++        _, bad = SP.check_placements([{'name': 's', 'x': -5.61, 'y': -5.5}], -7, -7, 2, None, self.dist)
++        self.assertEqual(len(bad), 1)
++        self.assertIn('footprint', bad[0])
++
++    def test_radius_param_and_no_dist_fn(self):
++        _, probs = SP.check_placements([{'name': 's', 'x': -5.5, 'y': -5.5}], -7, -7, 2,
++                                       {'footprint_radius_m': 0.5}, self.dist)
++        self.assertEqual(len(probs), 1)
++        rows, probs = SP.check_placements([{'name': 's', 'x': -5.5, 'y': -5.5}], -7, -7, 2,
++                                          {'footprint_radius_m': 0.5}, None)
++        self.assertEqual(probs, [])
++        self.assertIsNone(rows[0]['wall_d'])
++
++
++class Maze15(unittest.TestCase):
++    """The real maze15 walls (collision STL, ~0.1 s) and the configured placements."""
++
++    @classmethod
++    def setUpClass(cls):
++        cls.arena = CFG['arenas']['maze15']
++        cls.dist = staticmethod(SP.arena_entry_dist_fn('maze15', cls.arena))
++        cls.sv = CFG['survivors']
++
++    def check(self, placements):
++        return SP.check_placements(placements, self.sv['grid_origin_x'], self.sv['grid_origin_y'],
++                                   self.sv['grid_size'], self.sv.get('placement_check'), self.dist)
++
++    def test_configured_placements_pass(self):
++        rows, probs = self.check(self.arena['survivor_placements'])
++        self.assertEqual(probs, [])
++        self.assertEqual(len(rows), 6)
++        for r in rows:
++            self.assertGreaterEqual(r['grid_d'], 0.25)
++
++    def test_footprint_radius_covers_mesh(self):
++        # survivor_seated.dae at scale 0.9 reaches 0.345 m from its origin (measure_mesh.py)
++        self.assertGreaterEqual(float(self.sv['placement_check']['footprint_radius_m']),
++                                0.345 * float(self.sv['mesh_scale'][0]) / 0.9)
++
++    def test_old_s3_fails(self):
++        _, probs = self.check([{'name': 'survivor_3', 'x': 3.727, 'y': -4.985}])
++        self.assertEqual(len(probs), 1)
++
++    def test_wall_distance_matches_corridor(self):
++        # S3's dead-end pocket: side walls ~0.46 m from the moved point
++        self.assertAlmostEqual(self.dist(3.727, -4.74), 0.458, delta=0.02)
++
++
++class GeneratorHook(unittest.TestCase):
++    def test_configured_world_passes(self):
++        arena = CFG['arenas']['maze15']
++        with redirect_stdout(io.StringIO()) as out:
++            amc.check_survivor_placements('maze15', arena, CFG['survivors'], arena['survivor_placements'])
++        self.assertIn('[OK]', out.getvalue())
++
++    def test_bad_placement_exits(self):
++        arena = CFG['arenas']['maze15']
++        bad = copy.deepcopy(arena['survivor_placements'])
++        bad[2]['y'] = -4.985
++        with redirect_stdout(io.StringIO()):
++            with self.assertRaises(SystemExit):
++                amc.check_survivor_placements('maze15', arena, CFG['survivors'], bad)
++
++    def test_enforce_false_only_warns(self):
++        arena = CFG['arenas']['maze15']
++        sv = copy.deepcopy(CFG['survivors'])
++        sv['placement_check']['enforce'] = False
++        with redirect_stdout(io.StringIO()) as out:
++            amc.check_survivor_placements('maze15', arena, sv, [{'name': 's', 'x': 3.727, 'y': -4.985}])
++        self.assertIn('[WARN]', out.getvalue())
++
++
++if __name__ == '__main__':
++    unittest.main()
+diff -ruN '--exclude=survivor_seated.dae' orig/catkin_ws/src/nidar_perception/launch/detector.launch new/catkin_ws/src/nidar_perception/launch/detector.launch
+--- orig/catkin_ws/src/nidar_perception/launch/detector.launch	2026-10-25 12:10:08.000000000 +0000
++++ new/catkin_ws/src/nidar_perception/launch/detector.launch	2026-11-28 19:24:05.087405250 +0000
+@@ -17,6 +17,9 @@
+   <arg name="detect_hz" default="5.0"/>
+   <arg name="camera_tf" default="true"/>
+   <arg name="ground_truth_check" default="true"/>
++  <!-- per-tick detection log for the run bundle (pack.py raw/survivor_detector.jsonl.gz) -->
++  <arg name="detection_log" default="true"/>
++  <arg name="detection_log_path" default="/tmp/survivor_detector.jsonl"/>
+ 
+   <rosparam command="load" file="$(arg config)"/>
+   <rosparam command="load" file="$(arg grid_config)"/>
+@@ -80,5 +83,7 @@
+     <param name="output_topic" value="/survivors"/>
+     <param name="marker_topic" value="/survivor_markers"/>
+     <param name="ground_truth_check" value="$(arg ground_truth_check)"/>
++    <param name="detection_log" value="$(arg detection_log)"/>
++    <param name="detection_log_path" value="$(arg detection_log_path)"/>
+   </node>
+ </launch>
+diff -ruN '--exclude=survivor_seated.dae' orig/catkin_ws/src/nidar_perception/scripts/survivor_detector.py new/catkin_ws/src/nidar_perception/scripts/survivor_detector.py
+--- orig/catkin_ws/src/nidar_perception/scripts/survivor_detector.py	2026-11-02 17:34:15.000000000 +0000
++++ new/catkin_ws/src/nidar_perception/scripts/survivor_detector.py	2026-11-28 19:26:42.036113125 +0000
+@@ -42,6 +42,14 @@
+ 
+ In simulation (detection.ground_truth_check) it also compares every confirmed tag against the
+ Gazebo survivor models and logs a [LOC-CHECK] line (cell match count, position error).
++
++Detection log (2026-11-28, ~detection_log, default on; sim and hardware): one JSONL line per
++inference tick to ~detection_log_path (default /tmp/survivor_detector.jsonl, truncated at node
++start, buffered and flushed about once a second): image stamp, frame age, latency, and per box
++xyxy, conf, usable, reject reason (border / small / tf / ray / range / arena), range, world xy
++and the track it went to. tools/flightlog/pack.py copies it into the run bundle. A [DET-STATS]
++line every ~stats_period_s (20 s) gives tick rate, duplicate frames, frame age and latency. Both
++only observe: no gate, tracker step or publication depends on them.
+ """
+ import json
+ import math
+@@ -148,6 +156,158 @@
+     return True, None
+ 
+ 
++def ray_reject_reason(origin, direction, z_plane, max_range, min_down=0.05):
++    """Why intersect_plane() returned None, for the detection log only: 'range' when the ray
++    does reach the plane but beyond max_range (returned with that range), else 'ray' (too flat
++    or pointing away). -> (reason, range_m or None)."""
++    hit = intersect_plane(origin, direction, z_plane, float('inf'), min_down)
++    if hit is None:
++        return 'ray', None
++    return 'range', math.hypot(hit[0] - origin[0], hit[1] - origin[1])
++
++
++# --- Detection log (per-tick JSONL; 2026-11-28 survivor_rca fix 2) -------------
++
++def _r(v, nd):
++    return None if v is None else round(float(v), nd)
++
++
++def box_record(bbox, conf, usable, reject=None, range_m=None, xy=None, track=None):
++    """One detection-log entry for a YOLO box (raw-image xyxy pixels)."""
++    return {'xyxy': [_r(c, 1) for c in bbox], 'conf': _r(conf, 3), 'usable': bool(usable),
++            'reject': reject, 'range': _r(range_m, 2),
++            'xy': None if xy is None else [_r(xy[0], 3), _r(xy[1], 3)], 'track': track}
++
++
++def tick_record(t_wall, stamp, frame_age, latency_ms, width, height, healthy, boxes,
++                dup_frame=False):
++    """One detection-log line per inference tick. stamp: image header stamp (s); frame_age:
++    ROS now - stamp (s); dup_frame: same image as the previous tick (camera slower than the
++    detector, or stalled)."""
++    return {'kind': 'tick', 't_wall': round(float(t_wall), 3), 'stamp': round(float(stamp), 3),
++            'age': _r(frame_age, 3), 'lat_ms': _r(latency_ms, 1), 'w': int(width),
++            'h': int(height), 'healthy': bool(healthy), 'dup': bool(dup_frame),
++            'n': len(boxes), 'boxes': boxes}
++
++
++class DetectionLog(object):
++    """Buffered JSONL writer that never raises into the detector.
++
++    Lines go to a large write buffer and are flushed at most every flush_s (wall time), so a
++    5 Hz detector does one small write per second. Any I/O error disables the log with a single
++    warning; past max_bytes it writes one 'truncated' line and stops, so a long hardware session
++    cannot fill the disk. warn: callable(str) for that one warning.
++    """
++
++    def __init__(self, path, flush_s=1.0, max_bytes=200 * 1024 * 1024, warn=None, clock=time.time):
++        self.path, self.flush_s, self.max_bytes = path, float(flush_s), int(max_bytes)
++        self._warn, self._clock = warn, clock
++        self.bytes = 0
++        self.lines = 0
++        self._dirty = False
++        self._f = None
++        self._last_flush = clock()
++        try:
++            d = os.path.dirname(path)
++            if d and not os.path.isdir(d):
++                os.makedirs(d)
++            self._f = open(path, 'w', buffering=1 << 20)
++        except Exception as e:  # noqa: BLE001
++            self._fail('open', e)
++
++    @property
++    def active(self):
++        return self._f is not None
++
++    def _fail(self, what, e):
++        f, self._f = self._f, None
++        if f is not None:
++            try:
++                f.close()
++            except Exception:  # noqa: BLE001
++                pass
++        if self._warn:
++            self._warn('[detector] detection log %s failed on %s (%s: %s); logging disabled'
++                       % (what, self.path, type(e).__name__, e))
++
++    def write(self, rec):
++        if self._f is None:
++            return
++        try:
++            line = json.dumps(rec, separators=(',', ':')) + '\n'
++            if self.bytes + len(line) > self.max_bytes:
++                self._f.write(json.dumps({'kind': 'truncated', 't_wall': round(self._clock(), 3),
++                                          'max_bytes': self.max_bytes}) + '\n')
++                self.close()
++                return
++            self._f.write(line)
++            self.bytes += len(line)
++            self.lines += 1
++            self._dirty = True
++            self.poll()
++        except Exception as e:  # noqa: BLE001
++            self._fail('write', e)
++
++    def poll(self):
++        """Flush buffered lines once flush_s has passed since the last flush (call it from a
++        periodic tick too, so the last lines reach disk even when nothing new is written)."""
++        if self._f is None or not self._dirty:
++            return
++        now = self._clock()
++        if now - self._last_flush >= self.flush_s:
++            try:
++                self._f.flush()
++            except Exception as e:  # noqa: BLE001
++                self._fail('flush', e)
++                return
++            self._last_flush = now
++            self._dirty = False
++
++    def close(self):
++        f, self._f = self._f, None
++        if f is not None:
++            try:
++                f.flush()
++                f.close()
++            except Exception:  # noqa: BLE001
++                pass
++
++
++class TickStats(object):
++    """Counters behind the periodic [DET-STATS] log line; summary() reports and resets."""
++
++    def __init__(self, t0):
++        self.reset(t0)
++
++    def reset(self, t0):
++        self.t0 = t0
++        self.ticks = self.dups = self.boxes = self.usable = self.unhealthy = 0
++        self.ages, self.lats = [], []
++
++    def add(self, frame_age, latency_ms, n_boxes, n_usable, dup_frame, healthy=True):
++        self.ticks += 1
++        self.dups += int(bool(dup_frame))
++        self.boxes += int(n_boxes)
++        self.usable += int(n_usable)
++        self.unhealthy += int(not healthy)
++        if frame_age is not None:
++            self.ages.append(float(frame_age))
++        if latency_ms is not None and healthy:
++            self.lats.append(float(latency_ms))
++
++    def summary(self, now):
++        dt = max(1e-6, now - self.t0)
++        age = ('age mean %.2f max %.2f s' % (float(np.mean(self.ages)), max(self.ages))
++               if self.ages else 'age n/a')
++        lat = ('lat mean %.0f max %.0f ms' % (float(np.mean(self.lats)), max(self.lats))
++               if self.lats else 'lat n/a')
++        s = ('ticks %d in %.0f s (%.2f Hz), dup frames %d, %s, %s, boxes %d (usable %d), '
++             'unhealthy %d' % (self.ticks, dt, self.ticks / dt, self.dups, age, lat, self.boxes,
++                               self.usable, self.unhealthy))
++        self.reset(now)
++        return s
++
++
+ # --- Tracker ---------------------------------------------------------------
+ 
+ def merge_into_published(tracks, new, radius):
+@@ -302,6 +462,12 @@
+         # A newly confirmed track within this distance of an already-published tag is the same
+         # person, not a new survivor. Must stay below the closest spacing of two real survivors.
+         self.merge_radius = float(rospy.get_param('~merge_radius_m', 1.5))
++        # Per-tick detection log (JSONL) for offline analysis; tools/flightlog/pack.py copies it
++        # into the run bundle (raw/survivor_detector.jsonl.gz). Observation only: it does not
++        # change any gate, the tracker or what is published. Truncated at every node start.
++        self.det_log_on = bool(rospy.get_param('~detection_log', True))
++        self.det_log_path = str(rospy.get_param('~detection_log_path', '/tmp/survivor_detector.jsonl'))
++        self.stats_period_s = float(rospy.get_param('~stats_period_s', 20.0))
+ 
+         # Grid (from nidar_config/config/arena_grid.yaml, loaded to the ROS param server by
+         # nidar_mission.launch). Fall back to defaults if the file is missing so
+@@ -354,6 +520,27 @@
+         self._rejected = {'border': 0, 'small': 0, 'ray': 0, 'arena': 0}
+         self._last_loc_report = 0.0
+ 
++        # Detection log + [DET-STATS] counters (observation only)
++        self._stats = TickStats(time.time())
++        self._last_stamp = None
++        self.det_log = None
++        if self.det_log_on:
++            self.det_log = DetectionLog(self.det_log_path, warn=rospy.logwarn)
++            if self.det_log.active:
++                self.det_log.write({
++                    'kind': 'header', 'schema': 1, 't_wall': round(time.time(), 3),
++                    'node': rospy.get_name(), 'device': getattr(self, 'device', None),
++                    'model_path': self.model_path, 'detect_hz': self.detect_hz,
++                    'conf_thresh': self.conf_thresh, 'border_px': self.border_px,
++                    'min_side_px': self.min_side_px, 'max_range_m': self.max_range,
++                    'target_height_m': self.target_height, 'rotate_180': self.rotate_180,
++                    'assoc_radius': self.assoc_radius, 'confirm_n': self.confirm_n,
++                    'arena_margin_m': self.arena_margin,
++                    'note': 'boxes below conf_thresh are dropped inside the model, so no '
++                            'conf rejects appear; xyxy in raw-image pixels; xy in world'})
++                rospy.on_shutdown(self.det_log.close)
++                rospy.loginfo('[detector] detection log -> %s', self.det_log_path)
++
+         # FAST-LIO rate assertion: the Phase 4 §4.2 requirement
+         self._flio_stamps = []
+         self._flio_last_warn_time = 0.0
+@@ -510,8 +697,16 @@
+         return True
+ 
+     RETRY_S = 2.0
++    # Detection-log state defaults (set in __init__); class-level so a partially built node
++    # (unit tests use object.__new__) still ticks with the log simply off.
++    det_log = None
++    _stats = None
++    _last_stamp = None
++    stats_period_s = 20.0
+ 
+     def _tick(self, _evt):
++        if self.det_log is not None:
++            self.det_log.poll()     # detection log: flush lines older than ~1 s
+         # 1) Snapshot the inputs. If any is missing, quietly wait.
+         with self._img_lock:
+             snap = self._latest_img
+@@ -555,6 +750,7 @@
+             self._healthy = False
+             # Every retry (2 s), so a GCS that connects late still sees healthy=false.
+             self._publish_detections(header, frame.shape[1], frame.shape[0], 0.0, [], [])
++            self._log_tick(header, frame.shape[1], frame.shape[0], None, [])
+             return
+         if not self._healthy:
+             self._healthy = True
+@@ -563,6 +759,7 @@
+         height, width = frame.shape[:2]
+         if len(boxes) == 0:
+             self._publish_detections(header, width, height, latency_ms, [], [])
++            self._log_tick(header, width, height, latency_ms, [])
+             return
+ 
+         if self.rotate_180:
+@@ -570,12 +767,16 @@
+         self._publish_detections(header, width, height, latency_ms, boxes, confs)
+ 
+         # 4) For each usable detection, localise the bbox centre and update the tracker.
++        # `recs` (one entry per box) only feeds the detection log and [DET-STATS]: same gates,
++        # same order, same tracker calls as before.
++        recs = []
+         for bbox, conf in zip(boxes, confs):
+             ok, why = box_is_usable(bbox, width, height, self.border_px, self.min_side_px)
+             if not ok:
+                 self._rejected[why] += 1
++                recs.append(box_record(bbox, conf, False, reject=why))
+                 continue
+-            xyz = self._localise(bbox, header.stamp)
++            xyz = self._localise(bbox, header.stamp, recs, conf)
+             if xyz is None:
+                 self._rejected['ray'] += 1
+                 continue
+@@ -583,8 +784,10 @@
+                 self._rejected['arena'] += 1
+                 rospy.logdebug('[detector] dropped detection at (%.2f, %.2f): outside the arena',
+                                xyz[0], xyz[1])
++                recs[-1]['reject'] = 'arena'
+                 continue
+-            self._update_tracker(xyz, conf, header.stamp)
++            recs[-1]['track'] = self._update_tracker(xyz, conf, header.stamp)
++        self._log_tick(header, width, height, latency_ms, recs)
+ 
+         # 5) Any track that just crossed the confirmation threshold gets published now; a
+         # published track whose cell changed (or that gained 5 more observations) republishes.
+@@ -594,6 +797,27 @@
+             self._publish_state()
+         self._loc_check_report()
+ 
++    def _log_tick(self, header, width, height, latency_ms, recs):
++        """Detection log line + [DET-STATS] counters for one inference tick (observation only;
++        never raises into _tick)."""
++        try:
++            stamp = header.stamp.to_sec()
++            age = rospy.Time.now().to_sec() - stamp if stamp > 0 else None
++            dup = self._last_stamp is not None and stamp == self._last_stamp
++            self._last_stamp = stamp
++            healthy = latency_ms is not None
++            if self.det_log is not None and self.det_log.active:
++                self.det_log.write(tick_record(time.time(), stamp, age, latency_ms, width, height,
++                                               healthy, recs, dup))
++            if self._stats is not None:
++                self._stats.add(age, latency_ms, len(recs), sum(1 for r in recs if r['usable']),
++                                dup, healthy)
++                now = time.time()
++                if now - self._stats.t0 >= self.stats_period_s:
++                    rospy.loginfo('[DET-STATS] %s', self._stats.summary(now))
++        except Exception as e:  # noqa: BLE001
++            rospy.logwarn_throttle(30.0, '[detector] detection log tick failed: %s', e)
++
+     def _publish_detections(self, header, width, height, latency_ms, boxes, confs):
+         if self.pub_detections.get_num_connections() == 0:
+             return
+@@ -612,9 +836,13 @@
+ 
+     # -- Geometry -----------------------------------------------------------
+ 
+-    def _localise(self, bbox, stamp):
++    def _localise(self, bbox, stamp, recs=None, conf=None):
+         """World-frame (x, y, 0) of the survivor behind `bbox`, or None.
+ 
++        recs (detection log): when a list, exactly one box_record() for this usable box is
++        appended -- reject 'tf' / 'ray' / 'range' when None is returned, else range and xy. The
++        returned value does not depend on it.
++
+         Aims the bbox CENTRE pixel through the camera and intersects the plane z =
+         target_height_m (the height of the body's centre), then reports the point at ground
+         level (z = 0) so /survivors keeps meaning "where on the floor". Every transform goes
+@@ -627,6 +855,8 @@
+         outside the arena (PLANNING_DOCS/survivor_detector_frame_bug_2026-09-11.md).
+         """
+         if self._K is None:
++            if recs is not None:
++                recs.append(box_record(bbox, conf, True, reject='no_cinfo'))
+             return None
+         u = 0.5 * (bbox[0] + bbox[2])
+         v = 0.5 * (bbox[1] + bbox[3])
+@@ -637,12 +867,21 @@
+             R, t = self._world_from(src_frame, stamp)
+         except Exception as e:
+             rospy.logwarn_throttle(5.0, '[detector] tf %s->world failed: %s', src_frame, e)
++            if recs is not None:
++                recs.append(box_record(bbox, conf, True, reject='tf'))
+             return None
+         origin = t
+         direction = R @ d_link
+         hit = intersect_plane(origin, direction, self.target_height, self.max_range)
+         if hit is None:
++            if recs is not None:
++                why, rng = ray_reject_reason(origin, direction, self.target_height, self.max_range)
++                recs.append(box_record(bbox, conf, True, reject=why, range_m=rng))
+             return None
++        if recs is not None:
++            recs.append(box_record(bbox, conf, True,
++                                   range_m=math.hypot(hit[0] - origin[0], hit[1] - origin[1]),
++                                   xy=(hit[0], hit[1])))
+         return np.array([hit[0], hit[1], 0.0])
+ 
+     def _world_from(self, src_frame, stamp):
+@@ -673,6 +912,7 @@
+     # -- Tracker ------------------------------------------------------------
+ 
+     def _update_tracker(self, xyz, conf, stamp):
++        """-> id of the track the observation went to (for the detection log only)."""
+         now = stamp.to_sec()
+         pos_xy = np.array([xyz[0], xyz[1]])
+         # Nearest existing track within ASSOC_RADIUS
+@@ -684,6 +924,7 @@
+                 best_i = i
+         if best_i >= 0:
+             tr = self.tracks[best_i]
++            tid = tr.id
+             tr.merge(xyz, now, conf)
+             if tr.published:
+                 # The position keeps refining after confirmation (running mean over more
+@@ -697,6 +938,7 @@
+                     tr.cell = cell
+                     self._dirty = True
+         else:
++            tid = self._next_track_id
+             self.tracks.append(Track(self._next_track_id, xyz, now, conf))
+             self._next_track_id += 1
+ 
+@@ -705,6 +947,7 @@
+         cutoff = now - self.stale_s
+         self.tracks = [t for t in self.tracks
+                        if t.published or t.last_seen >= cutoff]
++        return tid
+ 
+     def _publish_new_confirmations(self):
+         # Any track meeting the confirmation threshold that has NOT yet been
+diff -ruN '--exclude=survivor_seated.dae' orig/catkin_ws/src/nidar_perception/test/test_detection_log.py new/catkin_ws/src/nidar_perception/test/test_detection_log.py
+--- orig/catkin_ws/src/nidar_perception/test/test_detection_log.py	1970-01-01 00:00:00.000000000 +0000
++++ new/catkin_ws/src/nidar_perception/test/test_detection_log.py	2026-11-28 19:27:27.223227660 +0000
+@@ -0,0 +1,227 @@
++#!/usr/bin/env python3
++"""Detection-log helpers in survivor_detector.py (2026-11-28 survivor_rca fix 2).
++
++Run (needs a sourced ROS environment, no simulator):
++    python3 -m unittest discover -s catkin_ws/src/nidar_perception/test -v
++"""
++import json
++import os
++import shutil
++import sys
++import tempfile
++import unittest
++
++import numpy as np
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++sys.path.insert(0, os.path.join(HERE, '..', 'scripts'))
++
++import survivor_detector as sd  # noqa: E402
++
++
++class FakeClock(object):
++    def __init__(self, t=100.0):
++        self.t = t
++
++    def __call__(self):
++        return self.t
++
++
++class RayRejectReason(unittest.TestCase):
++    def test_range_vs_ray(self):
++        o = np.array([0.0, 0.0, 1.5])
++        d = np.array([1.0, 0.0, -0.1])
++        d /= np.linalg.norm(d)
++        # reaches z=0.35 at 11.5 m: beyond an 8 m max_range -> 'range' with that distance
++        self.assertIsNone(sd.intersect_plane(o, d, 0.35, 8.0))
++        why, rng = sd.ray_reject_reason(o, d, 0.35, 8.0)
++        self.assertEqual(why, 'range')
++        self.assertAlmostEqual(rng, 11.5, places=6)
++        # looking up: no intersection at all
++        self.assertEqual(sd.ray_reject_reason(o, np.array([1.0, 0, 0.2]), 0.35, 8.0), ('ray', None))
++
++
++class Records(unittest.TestCase):
++    def test_box_record_rounds_and_serialises(self):
++        r = sd.box_record(np.array([10.04, 20.06, 30.0, 40.0]), np.float32(0.81234), True,
++                          range_m=3.14159, xy=(np.float64(1.23456), -2.0), track=7)
++        self.assertEqual(r['xyxy'], [10.0, 20.1, 30.0, 40.0])
++        self.assertEqual(r['conf'], 0.812)
++        self.assertEqual(r['range'], 3.14)
++        self.assertEqual(r['xy'], [1.235, -2.0])
++        self.assertEqual(r['track'], 7)
++        self.assertIsNone(r['reject'])
++        json.dumps(r)
++
++    def test_tick_record(self):
++        b = [sd.box_record([1, 2, 3, 4], 0.6, False, reject='border')]
++        t = sd.tick_record(1000.12345, 55.5, 0.0812, 41.26, 640, 480, True, b, dup_frame=True)
++        self.assertEqual(t['kind'], 'tick')
++        self.assertEqual(t['n'], 1)
++        self.assertEqual(t['age'], 0.081)
++        self.assertEqual(t['lat_ms'], 41.3)
++        self.assertTrue(t['dup'])
++        t2 = sd.tick_record(1, 2, None, None, 640, 480, False, [])
++        self.assertIsNone(t2['age'])
++        self.assertIsNone(t2['lat_ms'])
++        json.loads(json.dumps(t))
++
++
++class DetectionLogFile(unittest.TestCase):
++    def setUp(self):
++        self.d = tempfile.mkdtemp()
++        self.path = os.path.join(self.d, 'sub', 'det.jsonl')
++
++    def tearDown(self):
++        shutil.rmtree(self.d)
++
++    def lines(self):
++        with open(self.path) as f:
++            return [json.loads(l) for l in f if l.strip()]
++
++    def test_buffered_until_flush_interval(self):
++        clk = FakeClock()
++        log = sd.DetectionLog(self.path, flush_s=1.0, clock=clk)
++        self.assertTrue(log.active)
++        log.write({'kind': 'tick', 'i': 1})
++        self.assertEqual(self.lines(), [])          # still in the buffer
++        clk.t += 0.5
++        log.poll()
++        self.assertEqual(self.lines(), [])
++        clk.t += 0.6
++        log.poll()                                  # > 1 s since the last flush
++        self.assertEqual([r['i'] for r in self.lines()], [1])
++        log.write({'kind': 'tick', 'i': 2})
++        log.close()
++        self.assertEqual([r['i'] for r in self.lines()], [1, 2])
++        self.assertFalse(log.active)
++        log.write({'kind': 'tick', 'i': 3})         # after close: ignored, no exception
++
++    def test_truncates_at_start(self):
++        os.makedirs(os.path.dirname(self.path))
++        open(self.path, 'w').write('{"old": 1}\n')
++        sd.DetectionLog(self.path).close()
++        self.assertEqual(self.lines(), [])
++
++    def test_size_cap(self):
++        log = sd.DetectionLog(self.path, max_bytes=60)
++        for i in range(10):
++            log.write({'kind': 'tick', 'i': i})
++        log.close()
++        rows = self.lines()
++        self.assertEqual(rows[-1]['kind'], 'truncated')
++        self.assertLess(len(rows), 10)
++
++    def test_open_failure_warns_and_disables(self):
++        warned = []
++        blocker = os.path.join(self.d, 'file')
++        open(blocker, 'w').close()
++        log = sd.DetectionLog(os.path.join(blocker, 'x.jsonl'), warn=warned.append)
++        self.assertFalse(log.active)
++        self.assertEqual(len(warned), 1)
++        log.write({'a': 1})
++        log.poll()
++        log.close()
++
++    def test_write_failure_disables(self):
++        warned = []
++        log = sd.DetectionLog(self.path, warn=warned.append)
++        log._f.close()                              # simulate the file going away
++        log.write({'a': 1})
++        self.assertFalse(log.active)
++        self.assertEqual(len(warned), 1)
++
++
++class Stats(unittest.TestCase):
++    def test_summary_and_reset(self):
++        s = sd.TickStats(0.0)
++        s.add(0.10, 40.0, 2, 1, False)
++        s.add(0.30, 60.0, 0, 0, True)
++        s.add(None, None, 0, 0, False, healthy=False)
++        line = s.summary(10.0)
++        self.assertIn('ticks 3 in 10 s (0.30 Hz)', line)
++        self.assertIn('dup frames 1', line)
++        self.assertIn('age mean 0.20 max 0.30 s', line)
++        self.assertIn('lat mean 50 max 60 ms', line)
++        self.assertIn('boxes 2 (usable 1)', line)
++        self.assertIn('unhealthy 1', line)
++        self.assertEqual(s.ticks, 0)
++        self.assertEqual(s.t0, 10.0)
++        self.assertIn('age n/a', s.summary(20.0))
++
++
++class TickBehaviourUnchanged(unittest.TestCase):
++    """_tick with the log on and off: same tracks, same reject counters; the log has the boxes."""
++
++    def make(self, log_path):
++        import threading
++        d = object.__new__(sd.SurvivorDetector)
++        d._img_lock = threading.Lock()
++
++        class H(object):
++            class stamp(object):
++                @staticmethod
++                def to_sec():
++                    return 0.0          # 0: no rospy clock needed (age is logged as null)
++        d._latest_img = (np.zeros((480, 640, 3), np.uint8), H())
++        d._K = np.array([[375.0, 0, 320], [0, 375.0, 240], [0, 0, 1]])
++        d._img_frame = 'camera_link'
++        d._flio_stamps, d._flio_last_warn_time, d._healthy, d._retry_at = [], 0.0, True, 0.0
++        d.rotate_180 = False
++        d.border_px, d.min_side_px = 6, 20
++        d.target_height, d.max_range, d.arena_margin = 0.35, 8.0, 0.3
++        d.grid = sd.Grid(-7, -7, 2, 7, 7)
++        d.tracks, d._next_track_id, d.assoc_radius, d.stale_s = [], 1, 0.75, 10.0
++        d._rejected = {'border': 0, 'small': 0, 'ray': 0, 'arena': 0}
++        d._dirty = False
++        # camera at (0, 0, 1.5) looking along world +x, i.e. camera_link == world axes
++        d._world_from = lambda frame, stamp: (np.eye(3), np.array([0.0, 0.0, 1.5]))
++        d._publish_detections = lambda *a: None
++        d._publish_new_confirmations = lambda: None
++        d._publish_state = lambda: None
++        d._loc_check_report = lambda: None
++        boxes = np.array([[0, 100, 50, 200],        # touches the left border
++                          [300, 300, 310, 310],     # 10 px: small
++                          [300, 360, 340, 440],     # usable, well below the horizon: ~2.7 m
++                          [300, 100, 340, 180],     # usable, above the horizon: ray
++                          [300, 250, 340, 330]])    # usable, just below it: 8.6 m > 8 m range
++        confs = np.array([0.9, 0.8, 0.7, 0.6, 0.65])
++        d._infer = lambda img: (boxes, confs)
++        if log_path:
++            d.det_log = sd.DetectionLog(log_path)
++            d._stats = sd.TickStats(__import__("time").time())
++            d.stats_period_s = 1e9
++        return d
++
++    def test_same_result_with_and_without_log(self):
++        tmp = tempfile.mkdtemp()
++        try:
++            path = os.path.join(tmp, 'det.jsonl')
++            on, off = self.make(path), self.make(None)
++            for d in (on, off):
++                d._tick(None)
++                d._tick(None)
++            self.assertEqual(on._rejected, off._rejected)
++            self.assertEqual(on._rejected, {'border': 2, 'small': 2, 'ray': 4, 'arena': 0})
++            self.assertEqual([(t.id, t.n_obs) for t in on.tracks], [(t.id, t.n_obs) for t in off.tracks])
++            np.testing.assert_allclose(on.tracks[0].position, off.tracks[0].position)
++            on.det_log.close()
++            rows = [json.loads(l) for l in open(path)]
++            self.assertEqual([r['kind'] for r in rows], ['tick', 'tick'])
++            b = rows[0]['boxes']
++            self.assertEqual([x['reject'] for x in b], ['border', 'small', None, 'ray', 'range'])
++            self.assertEqual([x['usable'] for x in b], [False, False, True, True, True])
++            self.assertAlmostEqual(b[4]['range'], 1.15 * 375.0 / 50.0, places=1)
++            self.assertEqual(b[2]['track'], 1)
++            self.assertEqual(rows[1]['boxes'][2]['track'], 1)
++            self.assertAlmostEqual(b[2]['xy'][0], on.tracks[0].position[0], places=2)
++            self.assertGreater(b[2]['range'], 0)
++            self.assertTrue(rows[1]['dup'])          # same image stamp twice
++            self.assertEqual(on._stats.ticks, 2)
++            self.assertEqual(on._stats.usable, 6)
++        finally:
++            shutil.rmtree(tmp)
++
++
++if __name__ == '__main__':
++    unittest.main()
+diff -ruN '--exclude=survivor_seated.dae' orig/catkin_ws/src/nidar_sim/models/survivor_seated/model.config new/catkin_ws/src/nidar_sim/models/survivor_seated/model.config
+--- orig/catkin_ws/src/nidar_sim/models/survivor_seated/model.config	1970-01-01 00:00:00.000000000 +0000
++++ new/catkin_ws/src/nidar_sim/models/survivor_seated/model.config	2026-11-28 19:15:19.868509522 +0000
+@@ -0,0 +1,16 @@
++<?xml version="1.0"?>
++<model>
++  <name>survivor_seated</name>
++  <version>1.0</version>
++  <sdf version="1.6">model.sdf</sdf>
++  <author>
++    <name>NIDAR AirMouse</name>
++  </author>
++  <description>
++    Static seated survivor for the simulator. meshes/survivor_seated.dae is Gazebo 11's own
++    sitting.dae (/usr/share/gazebo-11/media/models) baked at animation frame 20 by linear-blend
++    skinning (no T-pose arms), feet at z = 0, footprint centred on the origin, sitting on a box
++    seat. True size: 0.70 x 0.56 x 1.25 m (x faces forward). apply_mission_config.py places it
++    via survivors.mesh_uri / mesh_scale; this model.sdf is only for inserting one by hand.
++  </description>
++</model>
+diff -ruN '--exclude=survivor_seated.dae' orig/catkin_ws/src/nidar_sim/models/survivor_seated/model.sdf new/catkin_ws/src/nidar_sim/models/survivor_seated/model.sdf
+--- orig/catkin_ws/src/nidar_sim/models/survivor_seated/model.sdf	1970-01-01 00:00:00.000000000 +0000
++++ new/catkin_ws/src/nidar_sim/models/survivor_seated/model.sdf	2026-11-28 19:15:19.869509555 +0000
+@@ -0,0 +1,24 @@
++<?xml version="1.0"?>
++<sdf version="1.6">
++  <model name="survivor_seated">
++    <static>true</static>
++    <link name="body">
++      <visual name="visual">
++        <geometry>
++          <mesh>
++            <uri>model://survivor_seated/meshes/survivor_seated.dae</uri>
++            <scale>0.9 0.9 0.9</scale>
++          </mesh>
++        </geometry>
++      </visual>
++      <collision name="collision">
++        <pose>0 0 0.25 0 0 0</pose>
++        <geometry>
++          <box>
++            <size>0.3 0.3 0.5</size>
++          </box>
++        </geometry>
++      </collision>
++    </link>
++  </model>
++</sdf>
+diff -ruN '--exclude=survivor_seated.dae' orig/catkin_ws/src/nidar_sim/models/survivor_seated/tools/build_survivor_mesh.py new/catkin_ws/src/nidar_sim/models/survivor_seated/tools/build_survivor_mesh.py
+--- orig/catkin_ws/src/nidar_sim/models/survivor_seated/tools/build_survivor_mesh.py	1970-01-01 00:00:00.000000000 +0000
++++ new/catkin_ws/src/nidar_sim/models/survivor_seated/tools/build_survivor_mesh.py	2026-11-28 19:18:07.491944381 +0000
+@@ -0,0 +1,103 @@
++#!/usr/bin/env python3
++"""Bake a static seated survivor mesh from Gazebo 11's sitting.dae (no download, no new art).
++
++Method (option 2 of the task: bake a non-T-pose from the skeleton's own animation):
++  1. Linear-blend skinning of sitting.dae at animation frame FRAME (the seated idle loop;
++     every frame is seated, FRAME is the one with the smallest horizontal radius).
++  2. Shift so the feet touch z = 0 and the horizontal bounding-box centre (body + seat) is at
++     x = y = 0 (the Gazebo model origin = the survivor's placement point).
++  3. Add a plain box seat (crate) under the buttocks so the figure does not float; it sits
++     between the hanging hands.
++  4. Write a static COLLADA (no controller / animation / skeleton), same six materials
++     (skin, green sweater, blue jeans, eyes) plus 'seat-crate'.
++The mesh is written at true size (scale 1); mission_config survivors.mesh_scale scales it.
++
++Usage: build_survivor_mesh.py OUT.dae
++"""
++import sys
++import xml.etree.ElementTree as ET
++import numpy as np
++
++import dae_pose as D
++
++SRC = '/usr/share/gazebo-11/media/models/sitting.dae'
++FRAME = 20
++SEAT = dict(x0=-0.42, x1=-0.05, y0=-0.17, y1=0.17, top=0.405)   # mesh frame before centring
++NS = D.NS
++
++
++def box(x0, x1, y0, y1, z0, z1):
++    """24 vertices (4 per face), 6 normals, 12 triangles as (v, n) index pairs."""
++    faces = [  # (normal, 4 corners CCW seen from outside)
++        ((1, 0, 0), [(x1, y0, z0), (x1, y1, z0), (x1, y1, z1), (x1, y0, z1)]),
++        ((-1, 0, 0), [(x0, y1, z0), (x0, y0, z0), (x0, y0, z1), (x0, y1, z1)]),
++        ((0, 1, 0), [(x1, y1, z0), (x0, y1, z0), (x0, y1, z1), (x1, y1, z1)]),
++        ((0, -1, 0), [(x0, y0, z0), (x1, y0, z0), (x1, y0, z1), (x0, y0, z1)]),
++        ((0, 0, 1), [(x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1)]),
++        ((0, 0, -1), [(x0, y1, z0), (x1, y1, z0), (x1, y0, z0), (x0, y0, z0)]),
++    ]
++    V, N, T = [], [], []
++    for fi, (n, cs) in enumerate(faces):
++        b = len(V)
++        V += cs
++        N.append(n)
++        T += [(b, fi), (b + 1, fi), (b + 2, fi), (b, fi), (b + 2, fi), (b + 3, fi)]
++    return np.array(V, float), np.array(N, float), T
++
++
++def main(out):
++    d = D.Dae(SRC)
++    V, N = d.pose(FRAME)
++    V[:, 2] -= V[:, 2].min()
++    s = SEAT
++    BV, BN, BT = box(s['x0'], s['x1'], s['y0'], s['y1'], 0.0, s['top'])
++    allxy = np.r_[V[:, :2], BV[:, :2]]
++    c = (allxy.min(0) + allxy.max(0)) / 2.0
++    V[:, :2] -= c
++    BV[:, :2] -= c
++    nv0, nn0 = len(V), len(N)
++    V2 = np.r_[V, BV]
++    N2 = np.r_[N, BN]
++    comment = ('Static seated survivor baked from Gazebo 11 sitting.dae frame %d by linear-blend '
++               'skinning; feet at z=0, footprint centred on the origin; box seat added. '
++               'NIDAR survivor_fix 2026-11-28.' % FRAME)
++    # positions / normals go through write_static (updates the arrays and strips the skin);
++    # counts and the seat primitive are patched in first.
++    for src, arr in ((d.pos_src, V2), (d.nrm_src, N2)):
++        fa = src.find('%sfloat_array' % NS)
++        fa.set('count', str(arr.size))
++        src.find('.//%saccessor' % NS).set('count', str(len(arr)))
++    mesh = d.geom.find('%smesh' % NS)
++    vid = mesh.find('%svertices' % NS).get('id')
++    tri = ET.SubElement(mesh, '%striangles' % NS, material='seat-crate', count=str(len(BT) // 3))
++    ET.SubElement(tri, '%sinput' % NS, semantic='VERTEX', source='#' + vid, offset='0')
++    ET.SubElement(tri, '%sinput' % NS, semantic='NORMAL', source='#' + d.nrm_src.get('id'), offset='1')
++    p = ET.SubElement(tri, '%sp' % NS)
++    p.text = ' '.join('%d %d' % (v + nv0, n + nn0) for v, n in BT)
++    # effect + material
++    r = d.root
++    eff_lib = r.find('%slibrary_effects' % NS)
++    eff = ET.SubElement(eff_lib, '%seffect' % NS, id='seat-crate-effect')
++    pc = ET.SubElement(eff, '%sprofile_COMMON' % NS)
++    tq = ET.SubElement(pc, '%stechnique' % NS, sid='common')
++    lam = ET.SubElement(tq, '%slambert' % NS)
++    for tag, col in (('emission', '0 0 0 1'), ('ambient', '0.36 0.27 0.18 1'),
++                     ('diffuse', '0.36 0.27 0.18 1')):
++        e = ET.SubElement(lam, '%s%s' % (NS, tag))
++        ET.SubElement(e, '%scolor' % NS, sid=tag).text = col
++    mat_lib = r.find('%slibrary_materials' % NS)
++    m = ET.SubElement(mat_lib, '%smaterial' % NS, id='seat-crate-material', name='seat-crate')
++    ET.SubElement(m, '%sinstance_effect' % NS, url='#seat-crate-effect')
++    bm = r.find('.//%sinstance_controller/%sbind_material/%stechnique_common' % (NS, NS, NS))
++    ET.SubElement(bm, '%sinstance_material' % NS, symbol='seat-crate', target='#seat-crate-material')
++    d.write_static(out, V2, N2, comment)
++    lo, hi = V2.min(0), V2.max(0)
++    print('wrote', out)
++    print('extents (scale 1): x %.3f..%.3f  y %.3f..%.3f  z %.3f..%.3f' % (lo[0], hi[0], lo[1], hi[1], lo[2], hi[2]))
++    print('max horizontal radius from origin: %.3f m' % np.hypot(V2[:, 0], V2[:, 1]).max())
++    print('body vertices %d + seat %d; seat x %.3f..%.3f y %.3f..%.3f top %.3f' % (
++        nv0, len(BV), BV[:, 0].min(), BV[:, 0].max(), BV[:, 1].min(), BV[:, 1].max(), s['top']))
++
++
++if __name__ == '__main__':
++    main(sys.argv[1])
+diff -ruN '--exclude=survivor_seated.dae' orig/catkin_ws/src/nidar_sim/models/survivor_seated/tools/dae_pose.py new/catkin_ws/src/nidar_sim/models/survivor_seated/tools/dae_pose.py
+--- orig/catkin_ws/src/nidar_sim/models/survivor_seated/tools/dae_pose.py	1970-01-01 00:00:00.000000000 +0000
++++ new/catkin_ws/src/nidar_sim/models/survivor_seated/tools/dae_pose.py	2026-11-28 19:18:07.491944381 +0000
+@@ -0,0 +1,174 @@
++#!/usr/bin/env python3
++"""Linear-blend skinning for the Gazebo 11 actor .dae files (sitting.dae, sit_down.dae, ...).
++
++Library: load(path) -> Dae;  Dae.pose(frame) -> (V, N) skinned positions / normals in the
++mesh's own frame (Z up, metres). frame=None gives the bind pose (rest matrices).
++
++COLLADA skinning:  v' = sum_i w_i * (Jworld_i @ InvBind_i @ BindShape) @ v
++Jworld_i = product of the joint-node local matrices from the root node down; a joint's local
++matrix is its animation sample at `frame` when animated, else its <matrix sid="transform">.
++"""
++import sys
++import xml.etree.ElementTree as ET
++import numpy as np
++
++NS = '{http://www.collada.org/2005/11/COLLADASchema}'
++
++
++def _floats(el):
++    return np.array(el.text.split(), dtype=float)
++
++
++class Dae(object):
++    def __init__(self, path):
++        self.path = path
++        self.tree = ET.parse(path)
++        r = self.root = self.tree.getroot()
++        geom = r.find('.//%sgeometry' % NS)
++        self.geom = geom
++        srcs = {s.get('id'): s for s in geom.iter('%ssource' % NS)}
++        self.pos_src = [s for k, s in srcs.items() if k.endswith('positions')][0]
++        self.nrm_src = [s for k, s in srcs.items() if k.endswith('normals')][0]
++        self.V0 = _floats(self.pos_src.find('%sfloat_array' % NS)).reshape(-1, 3)
++        self.N0 = _floats(self.nrm_src.find('%sfloat_array' % NS)).reshape(-1, 3)
++        skin = r.find('.//%sskin' % NS)
++        self.bsm = _floats(skin.find('%sbind_shape_matrix' % NS)).reshape(4, 4)
++        ssrc = {s.get('id'): s for s in skin.findall('%ssource' % NS)}
++        jn = [s for k, s in ssrc.items() if k.endswith('joints')][0]
++        self.jnames = jn.find('%sName_array' % NS).text.split()
++        ib = [s for k, s in ssrc.items() if k.endswith('bind_poses')][0]
++        self.invbind = _floats(ib.find('%sfloat_array' % NS)).reshape(-1, 4, 4)
++        wsrc = [s for k, s in ssrc.items() if k.endswith('weights')][0]
++        wts = _floats(wsrc.find('%sfloat_array' % NS))
++        vw = skin.find('%svertex_weights' % NS)
++        vcount = np.array(vw.find('%svcount' % NS).text.split(), dtype=int)
++        v = np.array(vw.find('%sv' % NS).text.split(), dtype=int).reshape(-1, 2)
++        nv = len(vcount)
++        assert nv == len(self.V0), (nv, len(self.V0))
++        self.W = np.zeros((nv, len(self.jnames)))
++        k = 0
++        for i, c in enumerate(vcount):
++            for j in range(c):
++                self.W[i, v[k, 0]] += wts[v[k, 1]]
++                k += 1
++        s = self.W.sum(1, keepdims=True)
++        s[s == 0] = 1.0
++        self.W /= s
++        self.nrm_vert = np.zeros(len(self.N0), dtype=int)
++        mesh = geom.find('%smesh' % NS)
++        for prim in list(mesh.findall('%spolylist' % NS)) + list(mesh.findall('%striangles' % NS)):
++            ins = prim.findall('%sinput' % NS)
++            st = max(int(i.get('offset')) for i in ins) + 1
++            ov = [int(i.get('offset')) for i in ins if i.get('semantic') == 'VERTEX'][0]
++            on = [int(i.get('offset')) for i in ins if i.get('semantic') == 'NORMAL'][0]
++            idx = np.array(prim.find('%sp' % NS).text.split(), dtype=int).reshape(-1, st)
++            self.nrm_vert[idx[:, on]] = idx[:, ov]
++        # skeleton nodes (rest local matrices + parent)
++        self.rest, self.parent, self.order = {}, {}, []
++        scene = r.find('.//%svisual_scene' % NS)
++        for top in scene.findall('%snode' % NS):
++            if top.find('.//%snode[@type="JOINT"]' % NS) is not None:
++                self.skel_root = top
++                self._walk(top, None, np.eye(4))
++        # animations: joint -> (times, mats)
++        self.anim = {}
++        for a in r.iter('%sanimation' % NS):
++            ch = a.find('%schannel' % NS)
++            if ch is None:
++                continue
++            joint = ch.get('target').split('/')[0]
++            srcs_a = {s.get('id'): s for s in a.findall('%ssource' % NS)}
++            t = [s for k2, s in srcs_a.items() if k2.endswith('input')][0]
++            o = [s for k2, s in srcs_a.items() if k2.endswith('output')][0]
++            self.anim[joint] = (_floats(t.find('%sfloat_array' % NS)),
++                                _floats(o.find('%sfloat_array' % NS)).reshape(-1, 4, 4))
++        self.nframes = max(len(v_[0]) for v_ in self.anim.values()) if self.anim else 0
++
++    def _walk(self, node, parent, _):
++        name = node.get('sid') or node.get('id')
++        m = node.find('%smatrix' % NS)
++        if m is not None:
++            M = _floats(m).reshape(4, 4)
++        else:
++            M = np.eye(4)  # top NODE: identity translate/rotate/scale here (checked)
++        self.rest[name] = M
++        self.parent[name] = parent
++        self.order.append(name)
++        for ch in node.findall('%snode' % NS):
++            self._walk(ch, name, None)
++
++    def joint_world(self, frame=None, override=None):
++        """override: {joint: local 4x4} applied after the frame sample."""
++        world = {}
++        for n in self.order:
++            L = self.rest[n]
++            if frame is not None and n in self.anim:
++                mats = self.anim[n][1]
++                L = mats[min(frame, len(mats) - 1)]
++            if override and n in override:
++                L = override[n]
++            p = self.parent[n]
++            world[n] = L if p is None else world[p] @ L
++        return world
++
++    def pose(self, frame=None, override=None):
++        world = self.joint_world(frame, override)
++        S = np.stack([world[j] @ self.invbind[i] @ self.bsm for i, j in enumerate(self.jnames)])
++        Vh = np.c_[self.V0, np.ones(len(self.V0))]
++        # per-vertex blended matrix
++        M = np.einsum('vj,jab->vab', self.W, S)
++        V = np.einsum('vab,vb->va', M, Vh)[:, :3]
++        # normals are indexed separately (polylist offset 1): skin each normal with the
++        # matrix of a vertex that references it
++        R = M[self.nrm_vert, :3, :3]
++        N = np.einsum('vab,vb->va', R, self.N0)
++        N /= np.maximum(np.linalg.norm(N, axis=1, keepdims=True), 1e-12)
++        return V, N
++
++    def write_static(self, out, V, N, comment=''):
++        """Write a static (unskinned) copy: new positions/normals, no controller/animation,
++        the instance_controller replaced by instance_geometry with the same bind_material."""
++        r = self.root
++        fa = self.pos_src.find('%sfloat_array' % NS)
++        fa.text = ' '.join('%.6g' % x for x in V.ravel())
++        fn = self.nrm_src.find('%sfloat_array' % NS)
++        fn.text = ' '.join('%.6g' % x for x in N.ravel())
++        for lib in ('library_animations', 'library_controllers'):
++            el = r.find('%s%s' % (NS, lib))
++            if el is not None:
++                r.remove(el)
++        scene = r.find('.//%svisual_scene' % NS)
++        scene.remove(self.skel_root)
++        for node in scene.findall('%snode' % NS):
++            ic = node.find('%sinstance_controller' % NS)
++            if ic is None:
++                continue
++            ig = ET.SubElement(node, '%sinstance_geometry' % NS)
++            ig.set('url', '#' + self.geom.get('id'))
++            bm = ic.find('%sbind_material' % NS)
++            if bm is not None:
++                ig.append(bm)
++            node.remove(ic)
++        asset = r.find('%sasset' % NS)
++        if comment and asset is not None:
++            c = asset.find('%scontributor' % NS)
++            sc = ET.SubElement(c, '%scomments' % NS)
++            sc.text = comment
++        ET.register_namespace('', NS[1:-1])
++        self.tree.write(out, xml_declaration=True, encoding='utf-8')
++
++
++def extents(V):
++    return V.min(0), V.max(0)
++
++
++if __name__ == '__main__':
++    d = Dae(sys.argv[1])
++    print('verts', len(d.V0), 'joints', len(d.jnames), 'frames', d.nframes)
++    lo, hi = extents(d.V0)
++    print('raw   lo', lo.round(3), 'hi', hi.round(3))
++    V, _ = d.pose(None)
++    print('bind  lo', V.min(0).round(3), 'hi', V.max(0).round(3))
++    for f in range(0, d.nframes, max(1, d.nframes // 8)):
++        V, _ = d.pose(f)
++        print('frame %3d lo %s hi %s' % (f, V.min(0).round(3), V.max(0).round(3)))
+diff -ruN '--exclude=survivor_seated.dae' orig/catkin_ws/src/nidar_sim/models/survivor_seated/tools/measure_mesh.py new/catkin_ws/src/nidar_sim/models/survivor_seated/tools/measure_mesh.py
+--- orig/catkin_ws/src/nidar_sim/models/survivor_seated/tools/measure_mesh.py	1970-01-01 00:00:00.000000000 +0000
++++ new/catkin_ws/src/nidar_sim/models/survivor_seated/tools/measure_mesh.py	2026-11-28 19:18:07.491944381 +0000
+@@ -0,0 +1,77 @@
++#!/usr/bin/env python3
++"""Independent re-read of a static COLLADA mesh: index validity, extents, optional render.
++
++Usage: measure_mesh.py MESH.dae [scale] [out.png]
++Prints extents at the given uniform scale and the max horizontal radius about the origin.
++"""
++import sys
++import xml.etree.ElementTree as ET
++import numpy as np
++
++NS = '{http://www.collada.org/2005/11/COLLADASchema}'
++
++
++def load(path):
++    r = ET.parse(path).getroot()
++    assert r.find('.//%scontroller' % NS) is None, 'still skinned'
++    mesh = r.find('.//%smesh' % NS)
++    srcs = {s.get('id'): np.array(s.find('%sfloat_array' % NS).text.split(), float)
++            for s in mesh.findall('%ssource' % NS)}
++    vert = mesh.find('%svertices' % NS)
++    pos_id = vert.find('%sinput' % NS).get('source')[1:]
++    P = srcs[pos_id].reshape(-1, 3)
++    tris, mats = [], []
++    for prim in list(mesh.findall('%spolylist' % NS)) + list(mesh.findall('%striangles' % NS)):
++        ins = prim.findall('%sinput' % NS)
++        st = max(int(i.get('offset')) for i in ins) + 1
++        ov = [int(i.get('offset')) for i in ins if i.get('semantic') == 'VERTEX'][0]
++        for i in ins:
++            sid = i.get('source')[1:]
++            if sid in srcs:
++                stride = 2 if i.get('semantic') == 'TEXCOORD' else 3
++                n = len(srcs[sid]) // stride
++                idx = np.array(prim.find('%sp' % NS).text.split(), int).reshape(-1, st)[:, int(i.get('offset'))]
++                assert idx.max() < n, (sid, idx.max(), n)
++        idx = np.array(prim.find('%sp' % NS).text.split(), int).reshape(-1, st)[:, ov]
++        vc = prim.find('%svcount' % NS)
++        counts = (np.array(vc.text.split(), int) if vc is not None
++                  else np.full(len(idx) // 3, 3))
++        assert counts.sum() == len(idx)
++        k = 0
++        for c in counts:
++            for j in range(1, c - 1):
++                tris.append((idx[k], idx[k + j], idx[k + j + 1]))
++                mats.append(prim.get('material'))
++            k += c
++    return P, np.array(tris), mats
++
++
++if __name__ == '__main__':
++    P, T, M = load(sys.argv[1])
++    s = float(sys.argv[2]) if len(sys.argv) > 2 else 1.0
++    Q = P * s
++    used = np.unique(T)
++    Q = Q[used]
++    lo, hi = Q.min(0), Q.max(0)
++    print('vertices %d (used %d), triangles %d, materials %s' % (len(P), len(used), len(T), sorted(set(M))))
++    print('scale %.2f: x %.3f..%.3f (%.3f)  y %.3f..%.3f (%.3f)  z %.3f..%.3f (%.3f)' % (
++        s, lo[0], hi[0], hi[0] - lo[0], lo[1], hi[1], hi[1] - lo[1], lo[2], hi[2], hi[2] - lo[2]))
++    print('max horizontal radius about origin: %.3f m; z mid %.3f m' % (
++        np.hypot(Q[:, 0], Q[:, 1]).max(), (lo[2] + hi[2]) / 2))
++    if len(sys.argv) > 3:
++        import matplotlib
++        matplotlib.use('Agg')
++        import matplotlib.pyplot as plt
++        from mpl_toolkits.mplot3d.art3d import Poly3DCollection
++        col = {'skin-mat': (0.8, 0.55, 0.39), 'sweater-green': (0.1, 0.4, 0.1), 'jeans-blue': (0.1, 0.15, 0.5),
++               'seat-crate': (0.36, 0.27, 0.18)}
++        fig = plt.figure(figsize=(14, 5))
++        for k, (el, az) in enumerate(((10, -60), (5, 0), (5, 90))):
++            ax = fig.add_subplot(1, 3, k + 1, projection='3d')
++            pc = Poly3DCollection(P[T] * s, facecolors=[col.get(m, (0.9, 0.9, 0.9)) for m in M],
++                                  edgecolor='none')
++            ax.add_collection3d(pc)
++            ax.set_xlim(-0.65, 0.65); ax.set_ylim(-0.65, 0.65); ax.set_zlim(0, 1.3)
++            ax.view_init(el, az); ax.set_box_aspect((1, 1, 1.3 / 1.3))
++            ax.set_title('elev %d azim %d' % (el, az))
++        plt.savefig(sys.argv[3], dpi=70)
+diff -ruN '--exclude=survivor_seated.dae' orig/tools/flightlog/README.md new/tools/flightlog/README.md
+--- orig/tools/flightlog/README.md	2026-09-11 04:46:51.562427850 +0000
++++ new/tools/flightlog/README.md	2026-11-28 19:24:35.831253814 +0000
+@@ -45,7 +45,9 @@
+ planner.npz        frontier diagnostics parsed from fuel.log
+ events.jsonl       FSM transitions, plan failures, mode changes, PX4 messages — sorted by time
+ summary.json       headline metrics
+-raw/               fuel.log.gz + the .ulg, so nothing is unrecoverable
++raw/               fuel.log.gz + the .ulg, so nothing is unrecoverable; survivor_detector.jsonl.gz
++                   (per-tick survivor detector log, format in schema.py DETECTION_LOG) when the
++                   detector ran during this run (pack.py --det-log, default /tmp/survivor_detector.jsonl)
+ ```
+ 
+ Typical size is a few MB plus the archived `.ulg`. The map is stored as a dense voxel grid
+diff -ruN '--exclude=survivor_seated.dae' orig/tools/flightlog/pack.py new/tools/flightlog/pack.py
+--- orig/tools/flightlog/pack.py	2026-10-23 10:32:53.223912477 +0000
++++ new/tools/flightlog/pack.py	2026-11-28 19:24:29.856279337 +0000
+@@ -22,7 +22,8 @@
+     lio_diag.npz      FAST-LIO per-scan conditioning ([LIODIAG]) parsed from fast_lio.log
+     events.jsonl      recorder events merged with planner events (FSM, plan failures)
+     raw/              the original fuel.log and fast_lio.log (gzipped) and .ulg, so nothing is
+-                      unrecoverable
++                      unrecoverable; raw/survivor_detector.jsonl.gz, the survivor detector's
++                      per-tick log (schema.DETECTION_LOG), when it was written during this run
+     summary.json      headline numbers, computed by load.py
+ """
+ import argparse, glob, gzip, json, os, re, shutil, sys
+@@ -206,6 +207,67 @@
+     return (np.asarray(diag, dtype=np.float64) if diag else np.empty((0, 5))), events
+ 
+ 
++def run_start_epoch(run):
++    """Wall-clock start of a record.py run from its directory name (%Y%m%d_%H%M%S, local time)."""
++    import time
++    try:
++        return time.mktime(time.strptime(os.path.basename(os.path.normpath(run))[:15], '%Y%m%d_%H%M%S'))
++    except ValueError:
++        return None
++
++
++def det_log_belongs(path, run):
++    """(ok, reason): copy the detector log only if it was still being written after the run
++    started; an older file is a previous run's and would be mis-attributed."""
++    if not path or not os.path.exists(path):
++        return False, 'none'
++    t0 = run_start_epoch(run)
++    if t0 is not None and os.path.getmtime(path) < t0:
++        return False, 'stale: %s last written before this run started' % path
++    return True, ''
++
++
++def summarise_det_log(path):
++    """Counts from a detection log (plain or .gz): ticks, boxes, usable, rejects by reason,
++    boxes that reached a track, frame age / latency medians."""
++    op = gzip.open if path.endswith('.gz') else open
++    n = {'ticks': 0, 'boxes': 0, 'usable': 0, 'tracked': 0, 'unhealthy': 0, 'dup': 0}
++    rej, ages, lats = {}, [], []
++    with op(path, 'rt') as f:
++        for line in f:
++            try:
++                r = json.loads(line)
++            except ValueError:
++                continue                      # a line cut by a hard kill
++            if r.get('kind') != 'tick':
++                continue
++            n['ticks'] += 1
++            n['unhealthy'] += int(not r.get('healthy', True))
++            n['dup'] += int(bool(r.get('dup')))
++            if r.get('age') is not None:
++                ages.append(r['age'])
++            if r.get('lat_ms') is not None:
++                lats.append(r['lat_ms'])
++            for b in r.get('boxes') or []:
++                n['boxes'] += 1
++                n['usable'] += int(bool(b.get('usable')))
++                n['tracked'] += int(b.get('track') is not None)
++                if b.get('reject'):
++                    rej[b['reject']] = rej.get(b['reject'], 0) + 1
++    n['rejects'] = rej
++    n['age_med_s'] = float(np.median(ages)) if ages else None
++    n['lat_med_ms'] = float(np.median(lats)) if lats else None
++    return n
++
++
++def format_det_summary(n):
++    return ('%d ticks (%d dup frames, %d unhealthy), %d boxes, %d usable, %d tracked, rejects %s, '
++            'frame age median %s s, latency median %s ms' % (
++                n['ticks'], n['dup'], n['unhealthy'], n['boxes'], n['usable'], n['tracked'],
++                n['rejects'], 'n/a' if n['age_med_s'] is None else '%.2f' % n['age_med_s'],
++                'n/a' if n['lat_med_ms'] is None else '%.0f' % n['lat_med_ms']))
++
++
+ def main():
+     ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+@@ -214,6 +276,8 @@
+     ap.add_argument('--fuel-log', default='/tmp/fuel.log')
+     ap.add_argument('--lio-log', default='/tmp/fast_lio.log',
+                     help='FAST-LIO stdout (test_takeoff.sh redirects it here)')
++    ap.add_argument('--det-log', default=schema.DETECTION_LOG,
++                    help='survivor detector per-tick JSONL (survivor_detector.py ~detection_log)')
+     ap.add_argument('--no-raw', action='store_true', help='skip archiving the raw sources')
+     a = ap.parse_args()
+ 
+@@ -225,6 +289,8 @@
+     print('ulog     :', ulog or '(none)')
+     print('fuel log :', a.fuel_log if os.path.exists(a.fuel_log) else '(none)')
+     print('lio log  :', a.lio_log if os.path.exists(a.lio_log) else '(none)')
++    det_ok, det_why = det_log_belongs(a.det_log, run)
++    print('det log  :', a.det_log if det_ok else '(%s)' % det_why)
+ 
+     events = []
+     ev_path = os.path.join(run, 'events.jsonl')
+@@ -278,6 +344,12 @@
+             # how run 20261022_085611 lost the only record of why FAST-LIO slid.
+             with open(a.lio_log, 'rb') as fi, gzip.open(os.path.join(rawdir, 'fast_lio.log.gz'), 'wb') as fo:
+                 shutil.copyfileobj(fi, fo)
++        if det_ok:
++            # Same reason again: the detector truncates its log at every start.
++            with open(a.det_log, 'rb') as fi, \
++                    gzip.open(os.path.join(rawdir, 'survivor_detector.jsonl.gz'), 'wb') as fo:
++                shutil.copyfileobj(fi, fo)
++            print('  detections: %s' % format_det_summary(summarise_det_log(a.det_log)))
+         dst = os.path.join(rawdir, os.path.basename(ulog)) if ulog else None
+         # Re-packing an old bundle from its own raw/*.ulg must not try to copy it onto itself.
+         if ulog and os.path.exists(ulog) and not (os.path.exists(dst) and os.path.samefile(ulog, dst)):
+diff -ruN '--exclude=survivor_seated.dae' orig/tools/flightlog/schema.py new/tools/flightlog/schema.py
+--- orig/tools/flightlog/schema.py	2026-10-23 10:32:53.223912477 +0000
++++ new/tools/flightlog/schema.py	2026-11-28 19:24:29.856279337 +0000
+@@ -101,4 +101,18 @@
+     'esc_status',
+ ]
+ 
++# Survivor detector per-tick log (survivor_detector.py ~detection_log, 2026-11-28). The node
++# truncates and writes it at every start; pack.py gzips it into raw/ when it was written during
++# the run. One JSON object per line:
++#   {"kind": "header", ...detector params (conf_thresh, border_px, min_side_px, max_range_m,
++#                      target_height_m, detect_hz, rotate_180, assoc_radius, confirm_n)}
++#   {"kind": "tick", "t_wall", "stamp" (image, ROS time s), "age" (ROS now - stamp, s),
++#    "lat_ms" (null = inference failed), "w", "h", "healthy", "dup" (same image as last tick),
++#    "n", "boxes": [{"xyxy" (raw-image px), "conf", "usable", "reject" (null | border | small |
++#                    no_cinfo | tf | ray | range | arena), "range" (m, horizontal), "xy" (world
++#                    ENU, m, at target_height_m), "track" (tracker id the box went to)}]}
++#   {"kind": "truncated", ...}   size cap reached, nothing after it
++DETECTION_LOG = '/tmp/survivor_detector.jsonl'
++DETECTION_REJECTS = ('border', 'small', 'no_cinfo', 'tf', 'ray', 'range', 'arena')
++
+ SCHEMA_VERSION = 1
+diff -ruN '--exclude=survivor_seated.dae' orig/tools/flightlog/test_pack_detlog.py new/tools/flightlog/test_pack_detlog.py
+--- orig/tools/flightlog/test_pack_detlog.py	1970-01-01 00:00:00.000000000 +0000
++++ new/tools/flightlog/test_pack_detlog.py	2026-11-28 19:25:32.862099854 +0000
+@@ -0,0 +1,68 @@
++#!/usr/bin/env python3
++"""pack.py detection-log helpers (2026-11-28 survivor_rca fix 2). No ROS needed.
++
++    cd tools/flightlog && python3 -m unittest test_pack_detlog
++"""
++import gzip
++import json
++import os
++import shutil
++import sys
++import tempfile
++import time
++import unittest
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++import pack  # noqa: E402
++
++
++class DetLog(unittest.TestCase):
++    def setUp(self):
++        self.d = tempfile.mkdtemp()
++        self.run = os.path.join(self.d, time.strftime('%Y%m%d_%H%M%S', time.localtime(time.time() - 60)))
++        os.makedirs(self.run)
++        self.log = os.path.join(self.d, 'det.jsonl')
++        rows = [{'kind': 'header', 'conf_thresh': 0.55},
++                {'kind': 'tick', 'age': 0.1, 'lat_ms': 40, 'healthy': True, 'dup': False,
++                 'boxes': [{'usable': False, 'reject': 'border', 'track': None},
++                           {'usable': True, 'reject': None, 'track': 3}]},
++                {'kind': 'tick', 'age': 0.3, 'lat_ms': None, 'healthy': False, 'dup': True, 'boxes': []}]
++        with open(self.log, 'w') as f:
++            for r in rows:
++                f.write(json.dumps(r) + '\n')
++            f.write('{"kind": "tick", "age"')        # line cut by a hard kill
++
++    def tearDown(self):
++        shutil.rmtree(self.d)
++
++    def test_summary(self):
++        n = pack.summarise_det_log(self.log)
++        self.assertEqual((n['ticks'], n['boxes'], n['usable'], n['tracked'], n['unhealthy'], n['dup']),
++                         (2, 2, 1, 1, 1, 1))
++        self.assertEqual(n['rejects'], {'border': 1})
++        self.assertAlmostEqual(n['age_med_s'], 0.2)
++        self.assertEqual(n['lat_med_ms'], 40)
++        self.assertIn('2 ticks', pack.format_det_summary(n))
++
++    def test_summary_gz(self):
++        gz = self.log + '.gz'
++        with open(self.log, 'rb') as fi, gzip.open(gz, 'wb') as fo:
++            fo.write(fi.read())
++        self.assertEqual(pack.summarise_det_log(gz)['ticks'], 2)
++
++    def test_belongs_to_run(self):
++        self.assertEqual(pack.det_log_belongs(self.log, self.run), (True, ''))
++        old = time.time() - 3600
++        os.utime(self.log, (old, old))
++        ok, why = pack.det_log_belongs(self.log, self.run)
++        self.assertFalse(ok)
++        self.assertIn('stale', why)
++        self.assertEqual(pack.det_log_belongs(os.path.join(self.d, 'missing'), self.run), (False, 'none'))
++
++    def test_run_name_without_timestamp(self):
++        self.assertIsNone(pack.run_start_epoch(os.path.join(self.d, 'custom_run')))
++        self.assertTrue(pack.det_log_belongs(self.log, os.path.join(self.d, 'custom_run'))[0])
++
++
++if __name__ == '__main__':
++    unittest.main()

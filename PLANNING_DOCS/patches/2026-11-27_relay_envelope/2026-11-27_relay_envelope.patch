@@ -1,0 +1,67 @@
+--- a/catkin_ws/src/nidar_platform/scripts/relay_odometry.py	2026-11-27 18:05:15.218558675 +0000
++++ b/catkin_ws/src/nidar_platform/scripts/relay_odometry.py	2026-11-27 18:05:15.232558570 +0000
+@@ -386,6 +386,40 @@
+ 
+     pub.publish(pose_msg)
+ 
++def arena_envelope(margin=2.5):
++    """Sanity envelope for the RAW FAST-LIO position (camera_init = the launch pad, x along the
++    spawn heading), derived from mission_config.yaml: the active arena's world bounds and the pad
++    itself, rotated into camera_init, plus `margin` on every side. Returns None if unavailable.
++
++    27 Nov 2026: the old fixed y +/-10 m assumed the pad at the middle of the south wall. With the
++    maze15 pad in the SW corner the east of the maze is up to 14.4 m from the pad, every sample there
++    was rejected, PX4 lost vision and the BT failsafe-landed mid-maze (run 20261127_180041)."""
++    try:
++        import os
++        import yaml
++        path = os.environ.get('NIDAR_MISSION_CONFIG')
++        if not path:
++            import rospkg
++            path = os.path.join(rospkg.RosPack().get_path('nidar_config'), 'config', 'mission_config.yaml')
++        cfg = yaml.safe_load(open(path))['nidar']
++        b = cfg['arenas'][cfg['arena']['active']]['bounds']
++        pad = cfg['launch_pad']
++        px, py = float(pad['center']['x']), float(pad['center']['y'])
++        yaw = float(pad.get('spawn_yaw', math.pi / 2.0))
++        c, s_ = math.cos(yaw), math.sin(yaw)
++        pts = [(0.0, 0.0)]   # the pad itself (camera_init origin)
++        for wx in (float(b['x_min']), float(b['x_max'])):
++            for wy in (float(b['y_min']), float(b['y_max'])):
++                dx, dy = wx - px, wy - py
++                pts.append((c * dx + s_ * dy, -s_ * dx + c * dy))
++        xs, ys = [p[0] for p in pts], [p[1] for p in pts]
++        return (min(xs) - margin, max(xs) + margin, min(ys) - margin, max(ys) + margin, path)
++    except Exception as e:  # noqa: BLE001 -- fall back to the fixed defaults, loudly
++        rospy.logwarn('[relay_odometry] arena envelope from mission_config.yaml unavailable (%s); '
++                      'using the fixed defaults', e)
++        return None
++
++
+ if __name__ == '__main__':
+     rospy.init_node('odometry_relay_node', anonymous=True)
+     use_relative_origin = rospy.get_param('~use_relative_origin', False)
+@@ -396,12 +430,19 @@
+     vision_speed_reject = rospy.get_param('~vision_speed_reject', 6.0)
+     vision_z_step_reject = rospy.get_param('~vision_z_step_reject', 1.0)
+     rejection_threshold = rospy.get_param('~rejection_threshold', 15)
+-    # Arena sanity envelope on the raw FAST-LIO position (defaults = the previous hard-coded values)
+-    # and the gate's re-localisation / fault timing.
++    # Arena sanity envelope on the raw FAST-LIO position: derived from the active arena and the pad
++    # in mission_config.yaml (+ ~arena_margin), unless ~arena_x/y_min/max are set explicitly; the old
++    # fixed values (-3.5..18.5, -10..10) only if the config cannot be read. Plus the gate's
++    # re-localisation / fault timing.
++    env = arena_envelope(float(rospy.get_param('~arena_margin', 2.5)))
++    if env is None:
++        env = (-3.5, 18.5, -10.0, 10.0, 'fixed defaults')
++    rospy.loginfo('[relay_odometry] vision sanity envelope (camera_init): x %.2f..%.2f, y %.2f..%.2f (%s)',
++                  env[0], env[1], env[2], env[3], env[4])
+     vision_gate = VisionGate(
+         xy_jump=vision_xy_jump_reject, speed=vision_speed_reject, z_step=vision_z_step_reject,
+-        x_min=rospy.get_param('~arena_x_min', -3.5), x_max=rospy.get_param('~arena_x_max', 18.5),
+-        y_min=rospy.get_param('~arena_y_min', -10.0), y_max=rospy.get_param('~arena_y_max', 10.0),
++        x_min=rospy.get_param('~arena_x_min', env[0]), x_max=rospy.get_param('~arena_x_max', env[1]),
++        y_min=rospy.get_param('~arena_y_min', env[2]), y_max=rospy.get_param('~arena_y_max', env[3]),
+         reloc_n=rospy.get_param('~reloc_samples', 5), reloc_s=rospy.get_param('~reloc_min_s', 0.3),
+         reloc_xy=rospy.get_param('~reloc_xy_tol', 0.3), reloc_z=rospy.get_param('~reloc_z_tol', 0.3),
+         fault_s=rospy.get_param('~reject_fault_s', 1.0))

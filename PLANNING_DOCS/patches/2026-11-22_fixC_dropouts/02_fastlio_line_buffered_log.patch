@@ -1,0 +1,14 @@
+--- a/catkin_ws/src/nidar_slam/launch/nidar_mapping.launch
++++ b/catkin_ws/src/nidar_slam/launch/nidar_mapping.launch
+@@ -48,6 +48,11 @@
+     <!-- FAST-LIO node -->
+     <node pkg="fast_lio" type="fastlio_mapping" name="laserMapping" output="screen">
+         <remap from="/Odometry" to="/Fast_LIO/odometry" />
++        <!-- 2026-11-22: rosconsole writes INFO to stdout, block-buffered when redirected to the
++             run log, while WARN/ERROR go to unbuffered stderr. Runs 20261122_121913 and
++             20261120_153024 lost every INFO line ([LIODIAG], [FLOW], [ZPIN]) of their last
++             seconds, exactly the lines that would show how the state went NaN. -->
++        <env name="ROSCONSOLE_STDOUT_LINE_BUFFERED" value="1" />
+     </node>
+ 
+     <!-- Downward optical flow (PX4 OPTICAL_FLOW_RAD via mavros) -> FAST-LIO body velocity on

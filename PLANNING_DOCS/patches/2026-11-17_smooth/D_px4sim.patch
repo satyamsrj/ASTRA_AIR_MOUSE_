@@ -1,0 +1,17 @@
+--- a/simulation/px4_1162_overlay/ROMFS/px4fmu_common/init.d-posix/airframes/1026_gazebo-classic_x500_mid360
++++ b/simulation/px4_1162_overlay/ROMFS/px4fmu_common/init.d-posix/airframes/1026_gazebo-classic_x500_mid360
+@@ -115,7 +115,13 @@
+ # Consequence: nothing inside PX4 automatically backs up height if range data goes bad, so
+ # flight_envelope_guard.py carries a range-staleness watchdog (range_timeout) as the backstop.
+ # See PLANNING_DOCS/fixed_altitude_2d_flight_architecture_2026-09-03.md Sec 14.
+-param set-default EKF2_EV_DELAY 0
++# SIM ONLY (2026-11-17, smooth-motion fix D). Measured in run 20261116_092529: vision position
++# lags ground truth by 90 ms (best-fit lag, rms 0.125 -> 0.115 m) and EV timestamp_sample equals
++# timestamp, so PX4 sees no delay unless told. The EKF position lags GT by 130 ms. Real FC: untouched.
++param set-default EKF2_EV_DELAY 90
++# SIM ONLY (fix D): horizontal position P gain 0.95 -> 0.6 (PX4 default 0.95), less aggressive
++# position-error-to-velocity so the loop stops chasing the 130 ms lagged estimate.
++param set-default MPC_XY_P 0.6
+ # EKF2_EV_CTRL bitmask (EKF/common.h:151): HPOS=1, VPOS=2, VEL=4, YAW=8.
+ # 11 = HPOS|VPOS|YAW, i.e. vision supplies X/Y, yaw AND vertical position. Keeping the vertical
+ # bit is deliberate and was settled by measurement, not preference.

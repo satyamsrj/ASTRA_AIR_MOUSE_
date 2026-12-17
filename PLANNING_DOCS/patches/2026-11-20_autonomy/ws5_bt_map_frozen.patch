@@ -1,0 +1,222 @@
+diff --git a/catkin_ws/src/nidar_mission_bt/scripts/mission_bt_node.py b/catkin_ws/src/nidar_mission_bt/scripts/mission_bt_node.py
+index bc46e743..1f5790a9 100755
+--- a/catkin_ws/src/nidar_mission_bt/scripts/mission_bt_node.py
++++ b/catkin_ws/src/nidar_mission_bt/scripts/mission_bt_node.py
+@@ -281,6 +281,8 @@ class MissionBTNode(object):
+           queue_size=1)
+         S('/sdf_map/coverage', Float64MultiArray, lambda m: self.c.on_coverage(self.t(), m.data),
+           queue_size=1)
++        S('/sdf_map/health', String, lambda m: self.c.on_map_health(self.t(), m.data),
++          queue_size=1)
+         S('/mission/abort', Bool, lambda m: self.c.on_abort(self.t(), m.data), queue_size=1)
+         S('/tfmini/range', Range, lambda m: self.c.on_range(self.t(), m.range), queue_size=5)
+         # Optical flow (nidar_slam flow_velocity.py), for the FAST-LIO cross-check. Silent when
+diff --git a/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/behaviours.py b/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/behaviours.py
+index b583e10e..01988a61 100644
+--- a/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/behaviours.py
++++ b/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/behaviours.py
+@@ -907,7 +907,27 @@ class ExecuteFailsafe(Leaf):
+ 
+ # ------------------------------------------------------------------------------ return branch --
+ class ReturnRequired(Leaf):
+-    """FUEL completed | mission-clock reserve | coverage plateau (when armed). Latched."""
++    """FUEL completed | mission-clock reserve | coverage plateau (when armed) | FUEL map frozen
++    (map_frozen_return_s). Latched."""
++
++    @staticmethod
++    def _map_frozen_long(ctx, c, p):
++        """The map has not integrated a scan for map_frozen_return_s while FUEL explores (FUEL
++        holds without limit then). Only a fresh /sdf_map/health counts: a stale or absent one
++        never triggers (warned, throttled). frozen is legitimately true on the pad and landing,
++        hence the EXPLORATION gate."""
++        if p.map_frozen_return_s <= 0 or ctx.phase != 'EXPLORATION' or not ctx.exploring \
++                or ctx.fuel_recovering:
++            return False
++        age = c.map_health_age()
++        if age is None or age > p.map_health_fresh_s:
++            last = getattr(ctx, '_map_health_warn_t', None)
++            if last is None or c.now - last >= 30.0:
++                ctx._map_health_warn_t = c.now
++                ctx.note('WARNING /sdf_map/health %s: map-frozen limit inactive'
++                         % ('absent' if age is None else 'stale (%.1f s)' % age))
++            return False
++        return c.map_update_age_s >= p.map_frozen_return_s
+ 
+     def update(self):
+         ctx, c, p = self.ctx, self.ctx.c, self.ctx.p
+@@ -944,6 +964,8 @@ class ReturnRequired(Leaf):
+                     ctx.out.stop_exploration()      # no acknowledgement to wait for
+             elif ctx.exploring and p.plateau_force and getattr(ctx, 'plateau_would', False):
+                 ctx.return_reason, ctx.handover_needed = 'coverage plateau', True
++            elif self._map_frozen_long(ctx, c, p):
++                ctx.return_reason, ctx.handover_needed = 'FUEL map frozen', True
+             elif ctx.fuel_recovery_failed is not None:
+                 ctx.return_reason, ctx.handover_needed = ctx.fuel_recovery_failed, False
+             elif not ctx.fuel_recovering and ctx.fuel_lost():
+diff --git a/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/cache.py b/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/cache.py
+index 7ed96549..a3eb1f0e 100644
+--- a/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/cache.py
++++ b/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/cache.py
+@@ -4,6 +4,7 @@ ROS callbacks only call the `on_*` methods (O(1), no computation beyond what mus
+ message, e.g. the estimator-jump test the EDM does in pose_cb). Behaviours read the cache.
+ Times are passed in by the caller (ROS time in the node, plain floats in tests).
+ """
++import json
+ import math
+ from collections import deque
+ 
+@@ -106,6 +107,11 @@ class StateCache(object):
+         # which can happen faster than the silence timeout notices. Counted, never reset.
+         self.fuel_epoch = 0
+         self._map_age = None
++        # /sdf_map/health (JSON String, 1 Hz): the map integrating scans or not
++        self.map_frozen = None
++        self.map_update_age_s = None
++        self.map_health_t = None
++        self.map_health_bad = 0       # unparseable messages, counted and ignored
+         # operator
+         self.abort = False
+         # EDM state, shadow comparison only (never used for decisions)
+@@ -506,6 +512,23 @@ class StateCache(object):
+                 self.fuel_epoch += 1
+             self._map_age = age
+ 
++    def on_map_health(self, t, text):
++        """/sdf_map/health JSON. Bad JSON, a non-object or a missing/non-numeric update_age_s is
++        ignored and counted (the previous values stay, and go stale by themselves)."""
++        try:
++            d = json.loads(text)
++            age = float(d['update_age_s'])
++            frozen = bool(d.get('frozen', False))
++            if not math.isfinite(age):
++                raise ValueError('update_age_s')
++        except (ValueError, TypeError, KeyError, AttributeError):
++            self.map_health_bad += 1
++            return
++        self.map_frozen, self.map_update_age_s, self.map_health_t = frozen, age, t
++
++    def map_health_age(self):
++        return None if self.map_health_t is None else self.now - self.map_health_t
++
+     def on_abort(self, t, abort):
+         if abort:
+             self.abort = True             # latched: an abort is never withdrawn mid-flight
+diff --git a/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/params.py b/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/params.py
+index 31776d69..58940a79 100644
+--- a/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/params.py
++++ b/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/params.py
+@@ -78,6 +78,10 @@ class MissionParams:
+     recover_settle_max_s: float = 8.0       # spin anyway after this long holding
+     recover_spin_rate_dps: float = 24.0     # 360 deg in 15 s
+     recover_spin_deg: float = 360.0
++    # FUEL map frozen (/sdf_map/health update_age_s): while exploring, FUEL holds without a time
++    # limit when the map stops integrating scans. This many seconds frozen = return home. 0 = off.
++    map_frozen_return_s: float = 45.0
++    map_health_fresh_s: float = 3.0         # health older than this is stale: never triggers
+     # Localisation cross-check: FAST-LIO's velocity (from its pose) against the downward optical
+     # flow (/flow/velocity). A disagreement held this long while airborne = FAST-LIO sliding.
+     # Calibrated on the 2026-10-18 eval bundles (flow proxied by truth + 0.05 m/s noise): healthy
+@@ -289,7 +293,8 @@ def load(get):
+         setattr(p, k, float(bt.get(k, getattr(p, k))))
+     p.range_fail_check = bool(bt.get('range_fail_check', p.range_fail_check))
+     p.tick_fail_max = int(bt.get('tick_fail_max', p.tick_fail_max))
+-    for k in ('fuel_silence_s', 'fuel_restart_timeout_s', 'fuel_restart_min_clock_s',
++    for k in ('fuel_silence_s', 'map_frozen_return_s', 'map_health_fresh_s',
++              'fuel_restart_timeout_s', 'fuel_restart_min_clock_s',
+               'fuel_restart_max_coverage_pct', 'recover_settle_speed', 'recover_settle_max_s',
+               'recover_spin_rate_dps', 'recover_spin_deg'):
+         setattr(p, k, float(bt.get(k, getattr(p, k))))
+diff --git a/catkin_ws/src/nidar_mission_bt/test/test_mapfrozen.py b/catkin_ws/src/nidar_mission_bt/test/test_mapfrozen.py
+new file mode 100644
+index 00000000..99b1c133
+--- /dev/null
++++ b/catkin_ws/src/nidar_mission_bt/test/test_mapfrozen.py
+@@ -0,0 +1,83 @@
++#!/usr/bin/env python3
++"""FUEL map-frozen return limit (map_frozen_return_s, from /sdf_map/health)."""
++import json
++import os
++import sys
++import unittest
++
++sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'src'))
++sys.path.insert(0, os.path.dirname(__file__))
++
++from test_tree import Sim                                                   # noqa: E402
++
++
++def health(age, frozen=True):
++    return json.dumps({'frozen': frozen, 'update_age_s': age,
++                       'fault': 'map_frozen' if frozen else ''})
++
++
++class TestMapFrozen(unittest.TestCase):
++    def explore(self):
++        s = Sim()
++        s.nominal_until_exploring()
++        self.assertEqual(s.ctx.phase, 'EXPLORATION')
++        return s
++
++    def test_default_is_45s(self):
++        self.assertEqual(Sim().p.map_frozen_return_s, 45.0)
++
++    def test_fresh_frozen_at_limit_returns(self):
++        s = self.explore()
++        s.c.on_map_health(s.t, health(45.0))
++        s.step()
++        self.assertEqual(s.ctx.return_reason, 'FUEL map frozen')
++        self.assertTrue(s.ctx.handover_needed)
++        self.assertIn('stop_exploration', s.ctx.out.would)
++
++    def test_below_limit_does_not(self):
++        s = self.explore()
++        s.c.on_map_health(s.t, health(44.0))
++        s.step(5)
++        self.assertIsNone(s.ctx.return_reason)
++
++    def test_stale_health_does_not(self):
++        s = self.explore()
++        s.c.on_map_health(s.t - (s.p.map_health_fresh_s + 1.0), health(200.0))   # received 4 s ago
++        s.step(5)
++        self.assertIsNone(s.ctx.return_reason)
++        self.assertTrue(any('map-frozen limit inactive' in n for _, n in s.ctx.notes))
++
++    def test_absent_health_does_not(self):
++        s = self.explore()
++        s.step(20)
++        self.assertIsNone(s.ctx.return_reason)
++
++    def test_outside_exploration_does_not(self):
++        s = Sim()
++        for _ in range(30):                       # on the pad / takeoff: frozen is normal
++            s.c.on_map_health(s.t, health(500.0))
++            s.step(pose=(0.0, 0.0, 0.0))
++        self.assertNotEqual(s.ctx.phase, 'EXPLORATION')
++        self.assertIsNone(s.ctx.return_reason)
++
++    def test_zero_disables(self):
++        s = Sim()
++        s.p.map_frozen_return_s = 0.0
++        s.nominal_until_exploring()
++        s.c.on_map_health(s.t, health(500.0))
++        s.step(5)
++        self.assertIsNone(s.ctx.return_reason)
++
++    def test_bad_json_ignored_and_counted(self):
++        s = self.explore()
++        for bad in ('{not json', '[]', '{"frozen": true}', '{"update_age_s": "x"}',
++                    '{"update_age_s": NaN}', None):
++            s.c.on_map_health(s.t, bad)
++        self.assertEqual(s.c.map_health_bad, 6)
++        s.step(5)
++        self.assertIsNone(s.c.map_health_t)
++        self.assertIsNone(s.ctx.return_reason)
++
++
++if __name__ == '__main__':
++    unittest.main()
+diff --git a/catkin_ws/src/nidar_config/config/mission_config.yaml b/catkin_ws/src/nidar_config/config/mission_config.yaml
+--- a/catkin_ws/src/nidar_config/config/mission_config.yaml
++++ b/catkin_ws/src/nidar_config/config/mission_config.yaml
+@@ -1159,0 +1160,1 @@ mission_bt:
++    map_frozen_return_s: 45.0      # /sdf_map/health update_age_s this long while exploring = return home (FUEL holds without a limit when frozen). 0 = off

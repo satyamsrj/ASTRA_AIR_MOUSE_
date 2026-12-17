@@ -1,0 +1,219 @@
+--- a/catkin_ws/src/nidar_gcs/backend/app/main.py	2026-10-27 12:49:53.467613907 +0000
++++ b/catkin_ws/src/nidar_gcs/backend/app/main.py	2026-11-18 15:41:45.508687072 +0000
+@@ -145,6 +145,7 @@
+         "health": {k: v.model_dump() for k, v in state["health"].items()},
+         "autonomy": state["autonomy"].model_dump(),
+         "survivors": [s.model_dump() for s in state["survivors"]],
++        "clearance": state.get("clearance"),
+         "link": state["link"],
+         "onboard": state["onboard"],
+         "armed": state["armed"],
+@@ -383,6 +384,7 @@
+                     "health": {k: v.model_dump() for k, v in state["health"].items()},
+                     "autonomy": state["autonomy"].model_dump(),
+                     "survivors": [s.model_dump() for s in state["survivors"]],
++                    "clearance": state.get("clearance"),
+                     "sim": {
+                         "state": state.get("sim_state", "STOPPED"),
+                         "scenario": state.get("scenario"),
+--- a/catkin_ws/src/nidar_gcs/backend/app/services/sim_service.py	2026-10-27 12:41:40.753517459 +0000
++++ b/catkin_ws/src/nidar_gcs/backend/app/services/sim_service.py	2026-11-18 15:41:45.508687072 +0000
+@@ -369,6 +369,28 @@
+             elif any(line.startswith(p) for p in ORCH_INFO):
+                 self.add_event(line[:300].upper(), "INFO")
+ 
++    WALL_EVENT_REARM_M = 0.10    # hysteresis above the guard's hard radius
++    WALL_EVENT_MIN_S = 5.0
++
++    def _narrate_wall(self, st: Dict[str, Any], mav: Dict[str, Any]) -> None:
++        """Timeline event when the nearest wall goes inside the guard's hard radius (armed only),
++        once per approach (re-armed 0.10 m above hard) and at most every 5 s."""
++        c = self.clearance()
++        if not c or not c.get("fresh") or not c.get("active") or not mav.get("armed"):
++            return
++        d, hard = c.get("d"), c.get("hard")
++        if d is None or hard is None:
++            return
++        if d > hard + self.WALL_EVENT_REARM_M:
++            self._wall_armed = True
++        elif d < hard and getattr(self, "_wall_armed", True) \
++                and time.time() - getattr(self, "_wall_event_t", 0.0) >= self.WALL_EVENT_MIN_S:
++            self._wall_armed = False
++            self._wall_event_t = time.time()
++            bear = c.get("bear")
++            self.add_event("WALL CLOSE %.2f M (HARD %.2f M)%s" % (
++                d, hard, "" if bear is None else " — BEARING %+d°" % round(bear)), "WARN")
++
+     def _update(self) -> None:
+         now = time.time()
+         self._tail_orchestrator()
+@@ -457,6 +479,7 @@
+         if cov is not None and cov >= self.coverage_milestone + 10.0:
+             self.coverage_milestone = int(cov // 10) * 10
+             self.add_event("COVERAGE %d%%" % self.coverage_milestone, "INFO")
++        self._narrate_wall(st, mav)
+         if edge("explore_done", bool(st.get("exploration_done"))) and p["explore_done"]:
+             self.add_event("EXPLORATION COMPLETE — COVERAGE %.1f%%" % (cov or 0.0), "SUCCESS")
+ 
+@@ -623,8 +646,23 @@
+             "sim_state": self.sim_state,
+             "scenario": self.scenario,
+             "coverage": (self.link.state.get("coverage") if self.link.connected else None),
++            "clearance": self.clearance(),
+         }
+ 
++    CLEARANCE_STALE_S = 1.0      # the guard publishes at 5 Hz
++
++    def clearance(self) -> Optional[Dict[str, Any]]:
++        """Wall closeness from the guard (/nidar/guard/clearance, forwarded by the bridge), with
++        `fresh` = the bridge received it within CLEARANCE_STALE_S. None without data (not linked,
++        guard not running or an older guard without the topic)."""
++        if not self.link.connected:
++            return None
++        c = self.link.state.get("clearance")
++        if not isinstance(c, dict):
++            return None
++        age = self.link.age("clearance")
++        return {**c, "fresh": age < self.CLEARANCE_STALE_S}
++
+     # -- map & camera ------------------------------------------------------------------------------
+ 
+     def get_map(self) -> Optional[Dict[str, Any]]:
+--- a/catkin_ws/src/nidar_gcs/backend/tests/test_clearance_feed.py	1970-01-01 00:00:00.000000000 +0000
++++ b/catkin_ws/src/nidar_gcs/backend/tests/test_clearance_feed.py	2026-11-18 15:42:03.407509100 +0000
+@@ -0,0 +1,81 @@
++#!/usr/bin/env python3
++"""Unit tests for the wall-clearance feed in SimulationService (clearance() and the
++"WALL CLOSE" timeline event). Skipped without the backend's own packages (scripts/setup_gcs.sh)."""
++import os
++import sys
++import time
++import unittest
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++sys.path.insert(0, os.path.join(HERE, ".."))
++sys.path.insert(1, os.path.join(os.environ.get("NIDAR_GCS_HOME",
++                                               os.path.expanduser("~/.local/share/nidar_gcs")), "pydeps"))
++
++try:
++    from app.services import sim_service as ss  # noqa: E402
++except ImportError as e:
++    ss = None
++
++
++def _feed(d, **kw):
++    c = {"d": d, "bear": 10.0, "age": 0.05, "active": True, "hard": 0.4, "slow": 0.85,
++         "sec": [None] * 12, "mem": [0] * 12}
++    c.update(kw)
++    return c
++
++
++@unittest.skipIf(ss is None, "backend dependencies missing")
++class ClearanceFeedTest(unittest.TestCase):
++    def setUp(self):
++        self.svc = ss.SimulationService()
++        self.link = self.svc.link
++        self.link.bridge_status = "connected"
++        self.link.state_time = time.time()
++
++    def _set(self, c, age=0.1):
++        self.link.state_time = time.time()
++        self.link.state = {"clearance": c, "age": {"clearance": age}}
++
++    def test_none_without_link_or_data(self):
++        self.link.bridge_status = "stopped"
++        self.assertIsNone(self.svc.clearance())
++        self.assertIsNone(self.svc.get_state()["clearance"])
++        self.link.bridge_status = "connected"
++        self.link.state = {"age": {}}
++        self.assertIsNone(self.svc.clearance())
++
++    def test_fresh_and_stale(self):
++        self._set(_feed(0.7), age=0.1)
++        c = self.svc.clearance()
++        self.assertTrue(c["fresh"])
++        self.assertEqual(c["d"], 0.7)
++        self._set(_feed(0.7), age=2.5)
++        self.assertFalse(self.svc.clearance()["fresh"])
++
++    def test_wall_event_once_per_approach(self):
++        mav = {"armed": True}
++        n0 = len(self.svc.events)
++        self._set(_feed(0.9)); self.svc._narrate_wall({}, mav)
++        self.assertEqual(len(self.svc.events), n0)
++        self._set(_feed(0.35)); self.svc._narrate_wall({}, mav)
++        self.assertEqual(len(self.svc.events), n0 + 1)
++        self.assertIn("WALL CLOSE 0.35", self.svc.events[-1].message)
++        self.assertEqual(self.svc.events[-1].level, "WARN")
++        self._set(_feed(0.30)); self.svc._narrate_wall({}, mav)       # still inside: no repeat
++        self.assertEqual(len(self.svc.events), n0 + 1)
++        self._set(_feed(0.9)); self.svc._narrate_wall({}, mav)        # re-arm
++        self.svc._wall_event_t = 0.0                                  # past the 5 s limiter
++        self._set(_feed(0.2)); self.svc._narrate_wall({}, mav)
++        self.assertEqual(len(self.svc.events), n0 + 2)
++
++    def test_no_event_when_disarmed_stale_or_inactive(self):
++        n0 = len(self.svc.events)
++        self._set(_feed(0.2)); self.svc._narrate_wall({}, {"armed": False})
++        self._set(_feed(0.2, active=False)); self.svc._narrate_wall({}, {"armed": True})
++        self._set(_feed(0.2), age=3.0); self.svc._narrate_wall({}, {"armed": True})
++        self._set(_feed(None)); self.svc._narrate_wall({}, {"armed": True})
++        self.assertEqual(len(self.svc.events), n0)
++
++
++if __name__ == "__main__":
++    unittest.main()
+--- a/catkin_ws/src/nidar_gcs/scripts/gcs_ros_bridge.py	2026-11-02 17:46:09.680144069 +0000
++++ b/catkin_ws/src/nidar_gcs/scripts/gcs_ros_bridge.py	2026-11-18 15:41:45.508687072 +0000
+@@ -13,7 +13,8 @@
+ Output messages (field "type"):
+   bridge      lifecycle: {"status": "waiting_master" | "connected" | "master_lost"}
+   state       10 Hz snapshot: vehicle pose/velocity/attitude in the arena `world` frame, MAVROS
+-              state, battery, EDM mission state, coverage, FUEL goal, topic liveness, paused flag
++              state, battery, EDM mission state, coverage, FUEL goal, topic liveness, paused flag,
++              `clearance` (last /nidar/guard/clearance JSON of the guard, wall closeness, 5 Hz)
+   map         /map_2d (nav_msgs/OccupancyGrid, frame `world`), at most 1 Hz, only when changed.
+               Cells: -1 unknown, 0 free, 100 wall (75 frontier = free next to unexplored space,
+               only with NIDAR_GCS_MAP_FRONTIER=1), run-length encoded as a flat
+@@ -207,6 +208,7 @@
+         self.onboard = None               # hardware: /nidar/onboard/status (commander checks)
+         self.cam_last_emit = 0.0
+         self.cam_times = []
++        self.clearance = None             # last /nidar/guard/clearance JSON dict (both profiles)
+         self.det = None                   # last detector JSON dict
+         self.det_times = []
+         self.map_last_emit = 0.0
+@@ -234,6 +236,8 @@
+         S('/map_2d', OccupancyGrid, self._map_cb, queue_size=1)
+         S('/rosout_agg', Log, self._log_cb, queue_size=200)
+         S('/survivor_detector/detections', String, self._det_cb, queue_size=1)
++        # Wall closeness from the guard: ~0.4 kB JSON at 5 Hz, small enough for the Wi-Fi link.
++        S('/nidar/guard/clearance', String, self._clearance_cb, queue_size=1)
+         if not HARDWARE:
+             S('/camera/image_raw', Image, self._img_cb, queue_size=1, buff_size=2 ** 24)
+         if SurvivorArray is not None:
+@@ -296,6 +300,15 @@
+             p = msg.pos_pts[-1]
+             self.goal_local = (p.x, p.y, p.z)
+ 
++    def _clearance_cb(self, msg):
++        try:
++            d = json.loads(msg.data)
++        except ValueError:
++            return
++        if isinstance(d, dict):
++            self.clearance = d
++            self.last['clearance'] = time.time()
++
+     def _det_cb(self, msg):
+         try:
+             d = json.loads(msg.data)
+@@ -555,7 +568,7 @@
+                  'current': None if math.isnan(bat.current) else round(bat.current, 2),
+                  'percentage': None if math.isnan(bat.percentage) else round(bat.percentage, 3)},
+              edm_state=self.edm_state, coverage=self.coverage, exploration_done=self.explore_done,
+-             age=age, camera_fps=round(self._rate(self.cam_times), 1),
++             clearance=self.clearance, age=age, camera_fps=round(self._rate(self.cam_times), 1),
+              detect_fps=round(self._rate(self.det_times), 1),
+              detect_latency_ms=(self.det or {}).get('latency_ms'),
+              detect_count=len((self.det or {}).get('boxes', [])) if age.get('yolo', 99) < 1.0 else 0,

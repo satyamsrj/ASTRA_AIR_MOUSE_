@@ -1,0 +1,30 @@
+--- a/catkin_ws/src/FAST_LIO/src/laserMapping.cpp
++++ b/catkin_ws/src/FAST_LIO/src/laserMapping.cpp
+@@ -827,9 +827,27 @@
+     sig_buffer.notify_all();
+ }
+ 
++static long g_imu_nonfinite_count = 0;   // 2026-11-22: IMU samples dropped as non-finite
++
+ void imu_cbk(const sensor_msgs::Imu::ConstPtr &msg_in) 
+ {
+     publish_count ++;
++    // 2026-11-22: drop a non-finite IMU sample (NaN/inf accel, gyro or stamp) before it reaches
++    // the buffer: one such sample propagates NaN into the whole state (see the non-finite state
++    // guard), so losing one 200 Hz sample is far cheaper.
++    {
++        const auto &a = msg_in->linear_acceleration, &w = msg_in->angular_velocity;
++        if (!std::isfinite(a.x) || !std::isfinite(a.y) || !std::isfinite(a.z) ||
++            !std::isfinite(w.x) || !std::isfinite(w.y) || !std::isfinite(w.z) ||
++            !std::isfinite(msg_in->header.stamp.toSec()))
++        {
++            ++g_imu_nonfinite_count;
++            ROS_ERROR_THROTTLE(1.0, "[FAST-LIO] NON-FINITE IMU sample dropped (stamp %.3f, acc %f %f %f, "
++                               "gyr %f %f %f; %ld dropped so far)", msg_in->header.stamp.toSec(),
++                               a.x, a.y, a.z, w.x, w.y, w.z, g_imu_nonfinite_count);
++            return;
++        }
++    }
+     // cout<<"IMU got at: "<<msg_in->header.stamp.toSec()<<endl;
+     sensor_msgs::Imu::Ptr msg(new sensor_msgs::Imu(*msg_in));
+ 

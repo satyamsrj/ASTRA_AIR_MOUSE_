@@ -1,0 +1,895 @@
+--- a/catkin_ws/src/fuel/fuel_planner/exploration_manager/launch/algorithm.xml
++++ b/catkin_ws/src/fuel/fuel_planner/exploration_manager/launch/algorithm.xml
+@@ -387,12 +387,16 @@
+          occupied voxel is at least what the vehicle already has (minus escape_margin), clamped
+          to [escape_min_clearance, escape_max_clearance]: never tighter than where it stands and
+          never more than 5 cm under obstacles_inflation. checkTrajCollision honours the same zone.
+-         Falls back to the old nudge when that finds nothing. 0 radius disables it. -->
+-    <param name="astar/escape_zone_radius" value="1.0" type="double"/>
++         Falls back to the old nudge when that finds nothing. 0 radius disables it.
++         2026-11-12 (wall-strike fix P4, PLANNING_DOCS/wall_strike_fix_proposal_2026-11-12.md):
++         radius 1.0 -> 0.5, ttl 10 -> 3 and min clearance 0.30 -> 0.32 (= the guard's clearance
++         hard_m). A 1 m zone held for 10 s let the trajectory run ALONG the wall at 0.35 m (run
++         173044 strike); now it is exit-only, and never plans where the guard would push back. -->
++    <param name="astar/escape_zone_radius" value="0.5" type="double"/>
+     <param name="astar/escape_margin" value="0.0" type="double"/>
+-    <param name="astar/escape_min_clearance" value="0.30" type="double"/>
++    <param name="astar/escape_min_clearance" value="0.32" type="double"/>
+     <param name="astar/escape_max_clearance" value="0.35" type="double"/>
+-    <param name="astar/escape_ttl" value="10.0" type="double"/>
++    <param name="astar/escape_ttl" value="3.0" type="double"/>
+ 
+   <!-- trajectory optimization -->
+     <param name="optimization/ld_smooth" value="20.0" type="double"/>
+--- a/catkin_ws/src/nidar_config/config/flight_envelope_guard.yaml
++++ b/catkin_ws/src/nidar_config/config/flight_envelope_guard.yaml
+@@ -61,3 +61,13 @@
+   # Range-staleness watchdog (mirrors vision_timeout above) -- required now that TFmini is PX4's
+   # sole height reference (EKF2_HGT_REF=2, no automatic Vision fallback inside PX4 for height).
+   range_timeout: 1.0
++  # Body-frame clearance guard (wall-strike fix P2, 2026-11-12): setpoints stay >= hard_m from any
++  # return of the current FAST-LIO body-frame scan, velocity toward a wall is capped at
++  # gain * (d - hard_m) below slow_m, a scan older than stale_s disables the check.
++  # GENERATED from nidar/guard/clearance by apply_mission_config.py.
++  clearance_enable: true
++  clearance_hard_m: 0.32
++  clearance_slow_m: 0.6
++  clearance_gain: 1.2
++  clearance_cloud_topic: /cloud_registered_body
++  clearance_stale_s: 0.3
+--- a/catkin_ws/src/nidar_config/config/mission_config.yaml
++++ b/catkin_ws/src/nidar_config/config/mission_config.yaml
+@@ -867,6 +867,21 @@
+     publish_rate: 20.0
+     vision_timeout: 1.0
+     range_timeout: 1.0
++    # Body-frame clearance guard (2026-11-12, wall-strike fix P2;
++    # PLANNING_DOCS/wall_strike_fix_proposal_2026-11-12.md). Uses the current FAST-LIO body-frame
++    # scan, so it needs neither FUEL's map nor localisation, and covers FUEL and mission commands
++    # alike: every accepted setpoint stays >= hard_m from any return (pushed out if already
++    # inside), and the velocity toward a wall is capped at gain * (d - hard_m) below slow_m.
++    # hard_m = collision radius 0.27 + 0.05. Narrower than 2 * hard_m (0.64 m) cannot be passed.
++    # A scan older than stale_s disables the check. Written to flight_envelope_guard.yaml by
++    # apply_mission_config.py.
++    clearance:
++      enable: true
++      hard_m: 0.32
++      slow_m: 0.60
++      gain: 1.2
++      cloud_topic: /cloud_registered_body
++      stale_s: 0.3
+ 
+   # ---------------------------------------------------------------------------
+   # SURVIVOR DETECTION  (Phase 4)
+--- a/catkin_ws/src/nidar_config/scripts/apply_mission_config.py
++++ b/catkin_ws/src/nidar_config/scripts/apply_mission_config.py
+@@ -872,6 +872,14 @@
+     # rad/s. Kept in lockstep with nidar/flight so the guard cannot slew faster than the rate
+     # the rest of the stack (and FAST-LIO) is sized for.
+     e.sub(r'max_yaw_rate:\s*([0-9.]+)', flight['max_yaw_rate'], 'max_yaw_rate')
++    # Body-frame clearance guard (nidar.guard.clearance).
++    cl = guard['clearance']
++    e.sub(r'^\s*clearance_enable:\s*(\S+)', str(bool(cl['enable'])).lower(), 'clearance_enable')
++    e.sub(r'^\s*clearance_hard_m:\s*([0-9.]+)', cl['hard_m'], 'clearance_hard_m')
++    e.sub(r'^\s*clearance_slow_m:\s*([0-9.]+)', cl['slow_m'], 'clearance_slow_m')
++    e.sub(r'^\s*clearance_gain:\s*([0-9.]+)', cl['gain'], 'clearance_gain')
++    e.sub(r'^\s*clearance_cloud_topic:\s*(\S+)', cl['cloud_topic'], 'clearance_cloud_topic')
++    e.sub(r'^\s*clearance_stale_s:\s*([0-9.]+)', cl['stale_s'], 'clearance_stale_s')
+     total += e.flush(args.check)
+ 
+     # --- Gazebo world -------------------------------------------------------
+--- a/catkin_ws/src/nidar_safety/CMakeLists.txt
++++ b/catkin_ws/src/nidar_safety/CMakeLists.txt
+@@ -9,3 +9,9 @@
+   scripts/flight_envelope_guard.py
+   DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
+ )
++
++# Plain file, not a PROGRAM: clearance.py is imported by flight_envelope_guard.py from its own
++# directory, so it must sit next to it but must not be installed/relayed as an executable.
++install(FILES scripts/clearance.py
++  DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
++)
+--- /dev/null
++++ b/catkin_ws/src/nidar_safety/scripts/clearance.py
+@@ -0,0 +1,119 @@
++"""Body-frame clearance geometry for flight_envelope_guard.py (pure numpy, no ROS).
++
++Works on the current LiDAR scan in the vehicle body frame, so it needs neither the FUEL map
++nor localisation (PLANNING_DOCS/wall_strike_fix_proposal_2026-11-12.md, P2). All geometry is
++2-D: the scan is cropped to a thin horizontal slab around the sensor first.
++
++Frame: body x forward, y left, metres. The vehicle is at the origin; a command is the
++horizontal displacement (cx, cy) from the vehicle to the setpoint, in that frame.
++"""
++import numpy as np
++
++CODE_CLAMP = 'CLEARANCE_CLAMP'
++CODE_PUSH = 'CLEARANCE_PUSH'
++
++
++def crop_scan(xyz, body_half_m=0.30, z_band_m=0.15, r_min_m=0.10, r_max_m=2.0):
++    """(N,3) body-frame points -> (M,2) xy of the obstacles that matter for horizontal motion.
++
++    Keeps |z| < z_band_m and r_min_m <= range <= r_max_m, and drops the vehicle's own body box
++    (|x| and |y| < body_half_m: props, landing gear, mounts).
++    """
++    xyz = np.asarray(xyz, dtype=np.float64).reshape(-1, 3)
++    if xyz.shape[0] == 0:
++        return np.zeros((0, 2))
++    ok = np.isfinite(xyz).all(axis=1)
++    xyz = xyz[ok]
++    r = np.hypot(xyz[:, 0], xyz[:, 1])
++    keep = (np.abs(xyz[:, 2]) < z_band_m) & (r >= r_min_m) & (r <= r_max_m)
++    keep &= ~((np.abs(xyz[:, 0]) < body_half_m) & (np.abs(xyz[:, 1]) < body_half_m))
++    return xyz[keep, :2]
++
++
++def nearest_obstacle(pts, spread_m=0.05):
++    """(d_min, n_away) for the vehicle at the origin.
++
++    n_away is the unit vector pointing away from the nearest points (all points within
++    spread_m of the minimum are averaged, so a flat wall gives its normal rather than the
++    direction of one noisy return). (inf, None) for an empty scan.
++    """
++    if pts.shape[0] == 0:
++        return float('inf'), None
++    d = np.hypot(pts[:, 0], pts[:, 1])
++    d_min = float(d.min())
++    near = pts[d <= d_min + spread_m]
++    u = near / np.maximum(np.hypot(near[:, 0], near[:, 1]), 1e-9)[:, None]
++    m = -u.mean(axis=0)
++    nm = float(np.hypot(m[0], m[1]))
++    if nm < 1e-6:                       # surrounded symmetrically: no preferred direction
++        m = -u[0]
++        nm = float(np.hypot(m[0], m[1]))
++    return d_min, (m[0] / nm, m[1] / nm)
++
++
++def clamp_segment(pts, cmd_xy, r_hard, step_m=0.05, max_samples=200):
++    """Shorten the segment origin -> cmd_xy to its last sample that is >= r_hard from every point.
++
++    Returns ((x, y), clamped). Assumes the origin itself is already clear (see apply_clearance).
++    """
++    cx, cy = float(cmd_xy[0]), float(cmd_xy[1])
++    length = float(np.hypot(cx, cy))
++    if pts.shape[0] == 0 or length < 1e-9:
++        return (cx, cy), False
++    # Only points within |cmd| + r_hard of the vehicle can be within r_hard of the segment.
++    pts = pts[(pts * pts).sum(axis=1) <= (length + r_hard) ** 2]
++    if pts.shape[0] == 0:
++        return (cx, cy), False
++    n = min(max(int(np.ceil(length / step_m)), 1), max_samples)
++    t = np.linspace(0.0, 1.0, n + 1)
++    s = np.stack([t * cx, t * cy], axis=1)                       # (n+1, 2)
++    d2 = ((s[:, None, :] - pts[None, :, :]) ** 2).sum(axis=2).min(axis=1)
++    bad = np.nonzero(d2 < r_hard * r_hard)[0]
++    if bad.size == 0:
++        return (cx, cy), False
++    k = max(int(bad[0]) - 1, 0)
++    return (float(s[k, 0]), float(s[k, 1])), True
++
++
++def cap_velocity(vel_xy, d_min, n_away, r_hard, r_slow, gain):
++    """Cap the velocity component toward the obstacle at max(0, gain * (d_min - r_hard)).
++
++    Only below r_slow; motion away from or along the wall is untouched. Returns (vx, vy).
++    """
++    vx, vy = float(vel_xy[0]), float(vel_xy[1])
++    if n_away is None or d_min >= r_slow:
++        return vx, vy
++    toward = -(vx * n_away[0] + vy * n_away[1])
++    cap = max(0.0, gain * (d_min - r_hard))
++    if toward <= cap:
++        return vx, vy
++    excess = toward - cap
++    return vx + excess * n_away[0], vy + excess * n_away[1]
++
++
++def apply_clearance(pts, cmd_xy, vel_xy, r_hard=0.32, r_slow=0.60, gain=1.2, step_m=0.05,
++                    near=None):
++    """Apply the clearance rules to one command.
++
++    pts: (M,2) cropped scan (crop_scan). cmd_xy: displacement vehicle -> setpoint, body frame.
++    vel_xy: feed-forward velocity, body frame.
++    near: optional precomputed nearest_obstacle(pts) (the guard caches it once per scan).
++    Returns (cmd_xy, vel_xy, code) with code None / CODE_CLAMP / CODE_PUSH.
++    """
++    d_min, n = near if near is not None else nearest_obstacle(pts)
++    code = None
++    if d_min < r_hard:
++        # Already inside the hard radius: move away from the nearest points until clear.
++        push = r_hard - d_min
++        cmd = (n[0] * push, n[1] * push)
++        code = CODE_PUSH
++    else:
++        cmd, clamped = clamp_segment(pts, cmd_xy, r_hard, step_m)
++        if clamped:
++            code = CODE_CLAMP
++    vel = cap_velocity(vel_xy, d_min, n, r_hard, r_slow, gain)
++    return cmd, vel, code
++
++
++def scan_is_fresh(age_s, stale_s):
++    return age_s is not None and 0.0 <= age_s <= stale_s
+--- a/catkin_ws/src/nidar_safety/scripts/flight_envelope_guard.py
++++ b/catkin_ws/src/nidar_safety/scripts/flight_envelope_guard.py
+@@ -31,14 +31,17 @@
+ import csv
+ import math
+ import time
++import numpy as np
+ import rospy
+ from quadrotor_msgs.msg import PositionCommand
+ from mavros_msgs.msg import PositionTarget, State
+ from nav_msgs.msg import Odometry
+ from geometry_msgs.msg import PoseStamped
+-from sensor_msgs.msg import Range
++from sensor_msgs.msg import PointCloud2, Range
+ from std_msgs.msg import Bool, String
+ 
++import clearance as clr   # same directory as this script (scripts/), pure numpy
++
+ 
+ def limit_setpoint_step(cur_xy, req_xy, max_step_m):
+     """Bound the horizontal step from cur_xy to req_xy to at most max_step_m.
+@@ -65,6 +68,26 @@
+     return (cx + dx * scale, cy + dy * scale), True
+ 
+ 
++_PF_DTYPES = {1: 'i1', 2: 'u1', 3: 'i2', 4: 'u2', 5: 'i4', 6: 'u4', 7: 'f4', 8: 'f8'}
++
++
++def cloud_to_xyz(msg):
++    """PointCloud2 -> (N,3) float64 x,y,z, without the per-point python loop of read_points."""
++    fields = {f.name: f for f in msg.fields}
++    n = msg.width * msg.height
++    if n == 0 or not all(k in fields for k in 'xyz'):
++        return np.zeros((0, 3))
++    order = '>' if msg.is_bigendian else '<'
++    dt = np.dtype({
++        'names': ['x', 'y', 'z'],
++        'formats': [order + _PF_DTYPES[fields[k].datatype] for k in 'xyz'],
++        'offsets': [fields[k].offset for k in 'xyz'],
++        'itemsize': msg.point_step,
++    })
++    a = np.frombuffer(msg.data, dtype=dt, count=n)
++    return np.stack([a['x'], a['y'], a['z']], axis=1).astype(np.float64)
++
++
+ def euler_from_quaternion(q):
+     x, y, z, w = q[0], q[1], q[2], q[3]
+     sinr_cosp = 2.0 * (w * x + y * z)
+@@ -135,6 +158,25 @@
+         # jump verbatim. Z is untouched -- vertical motion (takeoff climb, landing descent) is not
+         # what this incident was about, and limiting it here would fight _z_floor()/land_zw_min.
+         self.max_setpoint_step_m = rospy.get_param(param_ns + 'max_setpoint_step_m', 0.5)
++        # Body-frame clearance guard (wall-strike fix P2, 2026-11-12;
++        # PLANNING_DOCS/wall_strike_fix_proposal_2026-11-12.md). Last line of defense that needs
++        # neither FUEL's map nor localisation: the current FAST-LIO body-frame scan, cropped to a
++        # slab around the sensor, bounds every accepted setpoint to >= clearance_hard_m from any
++        # return, pushes the setpoint out if the vehicle is already inside that radius, and caps
++        # the velocity toward the wall at clearance_gain * (d - hard) below clearance_slow_m. A
++        # scan older than clearance_stale_s disables it (the pre-existing behaviour).
++        self.clearance_enable = bool(rospy.get_param(param_ns + 'clearance_enable', True))
++        self.clearance_hard_m = rospy.get_param(param_ns + 'clearance_hard_m', 0.32)
++        self.clearance_slow_m = rospy.get_param(param_ns + 'clearance_slow_m', 0.60)
++        self.clearance_gain = rospy.get_param(param_ns + 'clearance_gain', 1.2)
++        self.clearance_stale_s = rospy.get_param(param_ns + 'clearance_stale_s', 0.3)
++        self.clearance_cloud_topic = rospy.get_param(param_ns + 'clearance_cloud_topic',
++                                                     '/cloud_registered_body')
++        self.clearance_pts = np.zeros((0, 2))
++        self.clearance_near = (float('inf'), None)   # nearest_obstacle(clearance_pts), per scan
++        self.clearance_scan_time = rospy.Time(0)
++        self.clearance_state = 'OK'    # OK | OFF | NO_SCAN | STALE (NO_SCAN/STALE only in flight)
++        self.clearance_event_count = 0
+         # Odometry body in base_link (FLU), metres. FUEL plans for the odometry body (FAST-LIO's
+         # IMU); PX4 flies base_link to whatever it is sent. With the flight-controller IMU these
+         # coincide (0,0,0). With the Mid-360's built-in IMU (x500_mid360) the body is ~8 cm above
+@@ -228,6 +270,10 @@
+         self.last_cmd_rx_time = rospy.Time(0)   # last command from the lease owner (any verdict)
+         self.offboard_since = rospy.Time(0)
+ 
++        # An accepted command is published by fuel_cb with velocity feed-forward; timer_cb skips
++        # its position-only re-send while the last one is younger than this (P1).
++        self.ff_fresh_s = rospy.get_param(param_ns + 'ff_fresh_s', 0.15)
++
+         # Diagnostics counters
+         self.accepted_count = 0
+         self.rejected_count = 0
+@@ -259,6 +305,9 @@
+         self.sub_fuel = rospy.Subscriber('/planning/pos_cmd', PositionCommand, self.fuel_cb, queue_size=10)
+         self.sub_owner = rospy.Subscriber('/mission/cmd_owner', String, self.owner_cb, queue_size=1)
+         self.sub_landing = rospy.Subscriber('/mission/landing', Bool, self.landing_cb, queue_size=1)
++        if self.clearance_enable:
++            self.sub_cloud = rospy.Subscriber(self.clearance_cloud_topic, PointCloud2,
++                                              self.cloud_cb, queue_size=1, buff_size=2 ** 24)
+ 
+         # ROS Publishers
+         self.pub_target = rospy.Publisher('/mavros/setpoint_raw/local', PositionTarget, queue_size=10)
+@@ -329,6 +378,64 @@
+     def range_cb(self, msg):
+         self.last_range_time = rospy.Time.now()
+ 
++    def cloud_cb(self, msg):
++        """Cache the cropped body-frame scan (done once per scan, not per command)."""
++        self.clearance_pts = clr.crop_scan(cloud_to_xyz(msg))
++        self.clearance_near = clr.nearest_obstacle(self.clearance_pts)
++        stamp = msg.header.stamp
++        self.clearance_scan_time = stamp if stamp.to_sec() > 0.0 else rospy.Time.now()
++
++    def _clearance_filter(self, pose_w, xw, yw, vx_w, vy_w):
++        """Apply the body-frame clearance rules to a world-frame setpoint and velocity.
++
++        Returns (xw, yw, vx_w, vy_w, code); code is None (inputs returned unchanged) or
++        CLEARANCE_CLAMP / CLEARANCE_PUSH. Inactive (no change) while landing, with no pose, or
++        with a missing/stale scan.
++        """
++        if not self.clearance_enable:
++            self.clearance_state = 'OFF'
++            return xw, yw, vx_w, vy_w, None
++        if self.landing or pose_w is None or self.current_pose is None:
++            return xw, yw, vx_w, vy_w, None
++        st = self.current_state
++        in_flight = st is not None and st.armed and st.mode == 'OFFBOARD'
++        if self.clearance_scan_time.to_sec() == 0.0:
++            age = None
++        else:
++            age = (rospy.Time.now() - self.clearance_scan_time).to_sec()
++        if not clr.scan_is_fresh(age, self.clearance_stale_s):
++            self.clearance_state = ('NO_SCAN' if age is None else 'STALE') if in_flight else 'OK'
++            if in_flight:
++                what = ("no scan ever received on " + self.clearance_cloud_topic if age is None else
++                        f"scan stale ({age:.2f}s > {self.clearance_stale_s:.2f}s)")
++                rospy.logwarn_throttle(
++                    10.0, f"[FlightEnvelopeGuard] CLEARANCE INACTIVE: {what} -- armed in OFFBOARD "
++                          f"without the wall-clearance check")
++            return xw, yw, vx_w, vy_w, None
++        self.clearance_state = 'OK'
++        q = self.current_pose.pose.orientation
++        _, _, yaw_c = euler_from_quaternion([q.x, q.y, q.z, q.w])
++        yaw_w = yaw_c + math.pi / 2.0      # camera_init +x is world +y (see camera_to_world)
++        c, s = math.cos(yaw_w), math.sin(yaw_w)
++        dx, dy = xw - pose_w[0], yw - pose_w[1]
++        cmd_b = (c * dx + s * dy, -s * dx + c * dy)
++        vel_b = (c * vx_w + s * vy_w, -s * vx_w + c * vy_w)
++        cmd_o, vel_o, code = clr.apply_clearance(
++            self.clearance_pts, cmd_b, vel_b,
++            self.clearance_hard_m, self.clearance_slow_m, self.clearance_gain,
++            near=self.clearance_near)
++        if code is not None:
++            xw = pose_w[0] + c * cmd_o[0] - s * cmd_o[1]
++            yw = pose_w[1] + s * cmd_o[0] + c * cmd_o[1]
++            self.clearance_event_count += 1
++            rospy.logwarn_throttle(
++                1.0, f"[FlightEnvelopeGuard] {code}: requested body=({cmd_b[0]:.2f},{cmd_b[1]:.2f}) "
++                     f"-> ({cmd_o[0]:.2f},{cmd_o[1]:.2f}); {self.clearance_event_count} so far")
++        if vel_o != vel_b:
++            vx_w = c * vel_o[0] - s * vel_o[1]
++            vy_w = s * vel_o[0] + c * vel_o[1]
++        return xw, yw, vx_w, vy_w, code
++
+     def validate_command(self, cmd):
+         """
+         Validate position command in Authoritative Gazebo World Frame.
+@@ -491,6 +598,25 @@
+         # owner counts, whether or not it is later rejected (bounds, stale sensors).
+         self.last_cmd_rx_time = rospy.Time.now()
+ 
++        # NaN/inf anywhere in the command would pass every comparison below (all False) and
++        # reach PX4 as a setpoint.
++        vals = (xc, yc, zc, msg.velocity.x, msg.velocity.y, msg.velocity.z, msg.yaw)
++        if not all(math.isfinite(v) for v in vals):
++            self.rejected_count += 1
++            rospy.logwarn_throttle(
++                1.0, "[FlightEnvelopeGuard] REJECT [NON_FINITE]: command has a NaN/inf value | "
++                     "holding last safe position")
++            self.pub_status.publish("REJECT: code=NON_FINITE")
++            self.diag_writer.writerow([
++                rospy.Time.now().to_sec(), 'REJECT', 'NON_FINITE',
++                xc, yc, zc, msg.velocity.x, msg.velocity.y, msg.velocity.z,
++                '', '', '',
++                '', '', '', '', '', '',
++                pose_w[0] if pose_w else '', pose_w[1] if pose_w else '', pose_w[2] if pose_w else '',
++            ])
++            self.diag_file.flush()
++            return
++
+         vision_age = (rospy.Time.now() - self.last_vision_time).to_sec()
+         if self.last_vision_time.to_sec() == 0.0 or vision_age > self.vision_timeout:
+             # Vision (FAST-LIO) is stale or never seen -- PX4's EKF has no aiding source and may
+@@ -583,6 +709,20 @@
+                         f"from current=({cur_xw:.2f},{cur_yw:.2f})"
+                     )
+ 
++            # Directional velocity clamping below works on world-frame velocities (rotation only,
++            # no translation); they are formed here so the clearance guard can cap them first.
++            vx_w = -msg.velocity.y
++            vy_w = msg.velocity.x
++            vz = msg.velocity.z
++
++            # Body-frame clearance guard (P2): after the step limiter, before the velocity clamp.
++            xw_clamped, yw_clamped, vx_w, vy_w, clr_code = self._clearance_filter(
++                pose_w, xw_clamped, yw_clamped, vx_w, vy_w)
++            if clr_code is None and self.clearance_state in ('NO_SCAN', 'STALE'):
++                clr_code = 'CLEARANCE_' + self.clearance_state   # diag/status only, not a clamp
++            if clr_code is not None:
++                code = clr_code if code == "ACCEPT" else f"{code}+{clr_code}"
++
+             # Inverse-transform clamped world position back to camera_init frame
+             px_c, py_c, pz_c = self.world_to_camera(xw_clamped, yw_clamped, zw_clamped)
+ 
+@@ -597,11 +737,6 @@
+                 target.position.z -= bz
+ 
+             # Directional velocity clamping near world-frame boundary margins
+-            # Transform velocities to world frame (rotation only, no translation)
+-            vx_w = -msg.velocity.y
+-            vy_w = msg.velocity.x
+-            vz = msg.velocity.z
+-
+             if xw_clamped <= self.eff_xw_min + 0.3:
+                 vx_w = max(0.0, vx_w)
+             elif xw_clamped >= self.eff_xw_max - 0.3:
+@@ -636,6 +771,13 @@
+             self.last_valid_time = rospy.Time.now()
+             self.stream_stopped = False
+ 
++            # Publish each accepted command at once, with its velocity feed-forward (wall-strike
++            # fix P1, 2026-11-12). timer_cb used to be the only publisher and re-sent the stored
++            # target position-only, so PX4 flew a pure P position loop (~1/MPC_XY_P = 1.05 s lag,
++            # 0.46-0.49 m at cruise) and overshot into walls. timer_cb now only fills gaps.
++            target.header.stamp = self.last_valid_time
++            self.pub_target.publish(target)
++
+             rospy.loginfo_throttle(
+                 5.0,
+                 f"[FlightEnvelopeGuard] ACCEPT camera_init=({px_c:.2f},{py_c:.2f},{pz_c:.2f}) -> world=({xw_clamped:.2f},{yw_clamped:.2f},{zw_clamped:.2f})"
+@@ -715,8 +857,14 @@
+             (now - self.last_valid_time).to_sec() < 2.0
+         )
+ 
++        if has_recent_valid and (now - self.last_valid_time).to_sec() < self.ff_fresh_s:
++            # fuel_cb already published this command (with velocity feed-forward) moments ago and
++            # streams at the command rate; a position-only re-send now would override it.
++            return
++
+         if has_recent_valid:
+-            # Stream last safe position command with ZERO velocity and strict position type_mask
++            # Command stream gap: hold the last safe position with ZERO velocity and strict
++            # position type_mask
+             target.type_mask = (
+                 PositionTarget.IGNORE_VX |
+                 PositionTarget.IGNORE_VY |
+--- /dev/null
++++ b/catkin_ws/src/nidar_safety/test/test_clearance.py
+@@ -0,0 +1,173 @@
++#!/usr/bin/env python3
++"""Unit tests for scripts/clearance.py (pure numpy, no ROS). Run with:
++    python3 test_clearance.py
++"""
++import math
++import os
++import sys
++import time
++import unittest
++
++import numpy as np
++
++sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'scripts'))
++import clearance as clr  # noqa: E402
++
++
++def wall_x(dist, half=1.5, n=121):
++    """Flat wall at body x = dist, spanning y in [-half, half]."""
++    ys = np.linspace(-half, half, n)
++    return np.stack([np.full_like(ys, dist), ys], axis=1)
++
++
++class CropScanTest(unittest.TestCase):
++    def test_keeps_wall_drops_body_floor_far_and_nan(self):
++        xyz = np.array([
++            [0.80, 0.0, 0.00],      # wall return: kept
++            [0.80, 0.0, 0.40],      # above the z band
++            [0.80, 0.0, -0.40],     # floor
++            [0.20, 0.10, 0.0],      # inside the body box
++            [0.05, 0.05, 0.0],      # inside the body box (and < r_min)
++            [2.50, 0.0, 0.0],       # beyond 2 m
++            [np.nan, 0.0, 0.0],
++            [0.0, -0.45, 0.14],     # kept, just inside the band
++            [0.31, 0.0, 0.0],       # just outside the box: kept
++        ])
++        out = clr.crop_scan(xyz)
++        self.assertEqual(out.shape, (3, 2))
++        np.testing.assert_allclose(sorted(map(tuple, out.tolist())),
++                                   sorted([(0.80, 0.0), (0.0, -0.45), (0.31, 0.0)]))
++
++    def test_empty(self):
++        self.assertEqual(clr.crop_scan(np.zeros((0, 3))).shape, (0, 2))
++
++
++class NearestObstacleTest(unittest.TestCase):
++    def test_wall_normal_points_away(self):
++        d, n = clr.nearest_obstacle(wall_x(0.5))
++        self.assertAlmostEqual(d, 0.5)
++        self.assertAlmostEqual(n[0], -1.0, places=2)      # wall ahead -> away is -x
++        self.assertAlmostEqual(n[1], 0.0, places=2)
++
++    def test_empty_scan(self):
++        d, n = clr.nearest_obstacle(np.zeros((0, 2)))
++        self.assertTrue(math.isinf(d))
++        self.assertIsNone(n)
++
++
++class ClampSegmentTest(unittest.TestCase):
++    def test_clear_path_unchanged(self):
++        (x, y), clamped = clr.clamp_segment(wall_x(2.0), (0.5, 0.0), 0.32)
++        self.assertFalse(clamped)
++        self.assertEqual((x, y), (0.5, 0.0))
++
++    def test_stops_at_hard_radius(self):
++        (x, y), clamped = clr.clamp_segment(wall_x(0.70), (0.6, 0.0), 0.32)
++        self.assertTrue(clamped)
++        self.assertLessEqual(x, 0.70 - 0.32 + 1e-9)
++        self.assertGreater(x, 0.70 - 0.32 - 0.06)         # within one 0.05 m sample
++        self.assertAlmostEqual(y, 0.0)
++
++    def test_motion_along_wall_is_untouched(self):
++        (x, y), clamped = clr.clamp_segment(wall_x(0.60), (0.0, 0.5), 0.32)
++        self.assertFalse(clamped)
++
++    def test_oblique_segment_keeps_direction(self):
++        (x, y), clamped = clr.clamp_segment(wall_x(0.70), (0.5, 0.5), 0.32)
++        self.assertTrue(clamped)
++        self.assertAlmostEqual(x, y, places=6)
++
++    def test_far_points_prefiltered_same_result(self):
++        pts = np.vstack([wall_x(0.70), np.array([[5.0, 0.0], [-3.0, 2.0]])])
++        a = clr.clamp_segment(pts, (0.6, 0.0), 0.32)
++        b = clr.clamp_segment(wall_x(0.70), (0.6, 0.0), 0.32)
++        self.assertEqual(a, b)
++        # only far points: nothing to hit
++        self.assertEqual(clr.clamp_segment(np.array([[5.0, 0.0]]), (0.6, 0.0), 0.32),
++                         ((0.6, 0.0), False))
++
++    def test_empty_scan(self):
++        self.assertEqual(clr.clamp_segment(np.zeros((0, 2)), (1.0, 0.0), 0.32),
++                         ((1.0, 0.0), False))
++
++
++class CapVelocityTest(unittest.TestCase):
++    n = (-1.0, 0.0)       # wall ahead
++
++    def test_values_from_the_proposal(self):
++        for d, cap in ((0.32, 0.0), (0.46, 0.168), (0.60, 0.336)):
++            vx, vy = clr.cap_velocity((1.0, 0.0), d - 1e-9 if d >= 0.60 else d, self.n,
++                                      0.32, 0.60, 1.2)
++            self.assertAlmostEqual(vx, cap, places=2)
++            self.assertAlmostEqual(vy, 0.0)
++
++    def test_beyond_slow_radius_untouched(self):
++        self.assertEqual(clr.cap_velocity((1.0, 0.3), 0.61, self.n, 0.32, 0.60, 1.2), (1.0, 0.3))
++
++    def test_away_and_along_untouched(self):
++        self.assertEqual(clr.cap_velocity((-0.5, 0.4), 0.35, self.n, 0.32, 0.60, 1.2), (-0.5, 0.4))
++        vx, vy = clr.cap_velocity((0.0, 0.7), 0.35, self.n, 0.32, 0.60, 1.2)
++        self.assertAlmostEqual(vx, 0.0)
++        self.assertAlmostEqual(vy, 0.7)
++
++    def test_only_normal_component_is_capped(self):
++        vx, vy = clr.cap_velocity((1.0, 0.7), 0.32, self.n, 0.32, 0.60, 1.2)
++        self.assertAlmostEqual(vx, 0.0)
++        self.assertAlmostEqual(vy, 0.7)
++
++    def test_below_hard_radius_no_motion_toward(self):
++        vx, _ = clr.cap_velocity((0.3, 0.0), 0.25, self.n, 0.32, 0.60, 1.2)
++        self.assertAlmostEqual(vx, 0.0)
++
++
++class ApplyClearanceTest(unittest.TestCase):
++    def test_clear_returns_none_code(self):
++        cmd, vel, code = clr.apply_clearance(wall_x(2.0), (0.4, 0.0), (0.3, 0.0))
++        self.assertIsNone(code)
++        self.assertEqual(cmd, (0.4, 0.0))
++        self.assertEqual(vel, (0.3, 0.0))
++
++    def test_clamp(self):
++        cmd, vel, code = clr.apply_clearance(wall_x(0.55), (0.5, 0.0), (0.5, 0.0))
++        self.assertEqual(code, clr.CODE_CLAMP)
++        self.assertLessEqual(cmd[0], 0.55 - 0.32 + 1e-9)
++        self.assertLess(vel[0], 0.5)
++
++    def test_push_out_when_inside_hard_radius(self):
++        cmd, vel, code = clr.apply_clearance(wall_x(0.25 + 0.05), (0.3, 0.0), (0.4, 0.0))
++        self.assertEqual(code, clr.CODE_PUSH)
++        self.assertAlmostEqual(cmd[0], -(0.32 - 0.30), places=2)    # away from the wall
++        self.assertAlmostEqual(cmd[1], 0.0, places=2)
++        self.assertAlmostEqual(vel[0], 0.0, places=6)               # no motion toward it
++
++    def test_push_out_is_directional(self):
++        pts = np.array([[0.0, 0.31], [0.05, 0.31], [-0.05, 0.31]])  # wall on the left
++        cmd, _, code = clr.apply_clearance(pts, (0.0, 0.3), (0.0, 0.0))
++        self.assertEqual(code, clr.CODE_PUSH)
++        self.assertLess(cmd[1], 0.0)
++
++    def test_precomputed_near_matches(self):
++        pts = wall_x(0.45)
++        a = clr.apply_clearance(pts, (0.4, 0.0), (0.5, 0.0))
++        b = clr.apply_clearance(pts, (0.4, 0.0), (0.5, 0.0), near=clr.nearest_obstacle(pts))
++        self.assertEqual(a, b)
++
++    def test_cost_is_small(self):
++        rng = np.random.RandomState(0)
++        pts = rng.uniform(-2.0, 2.0, size=(3000, 2))
++        pts = pts[np.hypot(pts[:, 0], pts[:, 1]) > 0.8]
++        near = clr.nearest_obstacle(pts)
++        t0 = time.perf_counter()
++        for _ in range(100):
++            clr.apply_clearance(pts, (0.5, 0.1), (0.4, 0.0), near=near)
++        per_call = (time.perf_counter() - t0) / 100
++        self.assertLess(per_call, 0.005)
++
++    def test_scan_is_fresh(self):
++        self.assertTrue(clr.scan_is_fresh(0.1, 0.3))
++        self.assertFalse(clr.scan_is_fresh(0.31, 0.3))
++        self.assertFalse(clr.scan_is_fresh(None, 0.3))
++
++
++if __name__ == '__main__':
++    unittest.main()
+--- a/catkin_ws/src/nidar_safety/test/test_flight_envelope_guard.py
++++ b/catkin_ws/src/nidar_safety/test/test_flight_envelope_guard.py
+@@ -22,10 +22,12 @@
+     sys.path.insert(0, _catkin_py)
+ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'scripts'))
+ 
++import numpy as np  # noqa: E402
+ import rospy  # noqa: E402
+ from types import SimpleNamespace  # noqa: E402
+-from mavros_msgs.msg import State  # noqa: E402
++from mavros_msgs.msg import PositionTarget, State  # noqa: E402
+ from geometry_msgs.msg import PoseStamped  # noqa: E402
++from sensor_msgs.msg import PointCloud2, PointField  # noqa: E402
+ from quadrotor_msgs.msg import PositionCommand  # noqa: E402
+ from std_msgs.msg import String  # noqa: E402
+ import flight_envelope_guard as feg  # noqa: E402
+@@ -123,15 +125,32 @@
+         g.last_cmd_rx_time = rospy.Time(0)
+         g.offboard_since = rospy.Time(0)
+         g.accepted_count = g.rejected_count = 0
++        g.ff_fresh_s = 0.15
++        g.clearance_enable = False
++        g.clearance_hard_m, g.clearance_slow_m, g.clearance_gain = 0.32, 0.60, 1.2
++        g.clearance_stale_s = 0.3
++        g.clearance_pts = np.zeros((0, 2))
++        g.clearance_scan_time = rospy.Time(0)
++        g.clearance_event_count = 0
++        g.clearance_near = (float('inf'), None)
++        g.clearance_state = 'OK'
++        g.clearance_cloud_topic = '/cloud_registered_body'
+         g.diag_writer, g.diag_file = _Null(), _Null()
+         g.pub_status = _Null()
+-        self.sent = []
+-        g.pub_target = SimpleNamespace(publish=self.sent.append)
++        # sent: what timer_cb streamed (the stream tests below count these); all_sent: every
++        # publish, including the immediate one fuel_cb makes for an accepted command (P1).
++        self.sent, self.all_sent, self._in_tick = [], [], False
++        g.pub_target = SimpleNamespace(publish=self._publish)
+         self.g = g
+ 
+     def tearDown(self):
+         rospy.Time.now = self._orig_now
+ 
++    def _publish(self, msg):
++        self.all_sent.append(msg)
++        if self._in_tick:
++            self.sent.append(msg)
++
+     def pose(self, x, y, z):
+         p = PoseStamped()
+         p.pose.position.x, p.pose.position.y, p.pose.position.z = y * 0 + x, y, z
+@@ -154,7 +173,11 @@
+         self.g.state_cb(st)
+ 
+     def tick(self):
+-        self.g.timer_cb(None)
++        self._in_tick = True
++        try:
++            self.g.timer_cb(None)
++        finally:
++            self._in_tick = False
+ 
+     # -- fix 1 -------------------------------------------------------------------------------
+     def test_landing_stale_range_descent_accepted(self):
+@@ -250,8 +273,12 @@
+         self.tick()
+         self.assertTrue(g.stream_stopped)
+         g.fuel_cb(self.cmd(0.0, 0.0, 1.5))
++        self.assertEqual(len(self.all_sent), 2)     # fuel_cb publishes at once (timer then skips)
+         self.tick()
+-        self.assertEqual(len(self.sent), 1)
++        self.assertEqual(len(self.sent), 0)
++        self.t += 0.2
++        self.tick()
++        self.assertEqual(len(self.sent), 1)         # stale again: timer streams the hold
+         self.assertFalse(g.stream_stopped)
+ 
+     def test_startup_streams_before_any_command(self):
+@@ -377,6 +404,177 @@
+         g.fuel_cb(self.cmd(7.5, 0.0, 0.4))
+         self.assertEqual(g.accepted_count, 0)
+ 
++    # -- P1: velocity feed-forward reaches PX4 -----------------------------------------------
++    def test_accepted_command_publishes_at_once_with_velocity(self):
++        g = self.g
++        self.world_pose(0.0, 0.0, 1.5)
++        m = self.cmd(0.0, 2.0, 1.5)       # 2 m ahead: step limiter -> 0.5 m
++        m.velocity.x, m.velocity.y = 0.6, 0.0      # camera_init x = world +y
++        g.fuel_cb(m)
++        self.assertEqual(g.accepted_count, 1)
++        self.assertEqual(len(self.all_sent), 1)               # published by fuel_cb, no timer needed
++        t = self.all_sent[0]
++        for bit in (PositionTarget.IGNORE_VX, PositionTarget.IGNORE_VY, PositionTarget.IGNORE_VZ):
++            self.assertEqual(t.type_mask & bit, 0)
++        self.assertAlmostEqual(t.velocity.x, 0.6)
++        self.assertTrue(t.type_mask & PositionTarget.IGNORE_YAW_RATE)
++
++    def test_timer_skips_while_command_is_fresh(self):
++        g = self.g
++        self.world_pose(0.0, 0.0, 1.5)
++        g.fuel_cb(self.cmd(0.0, 0.3, 1.5))
++        self.assertEqual(len(self.all_sent), 1)
++        self.t += 0.10
++        self.tick()
++        self.assertEqual(len(self.all_sent), 1)               # younger than 0.15 s: nothing sent
++
++    def test_timer_resends_stale_command_position_only(self):
++        g = self.g
++        self.world_pose(0.0, 0.0, 1.5)
++        m = self.cmd(0.0, 0.3, 1.5)
++        m.velocity.x = 0.6
++        g.fuel_cb(m)
++        self.t += 0.20
++        self.tick()
++        self.assertEqual(len(self.all_sent), 2)
++        t = self.all_sent[1]
++        for bit in (PositionTarget.IGNORE_VX, PositionTarget.IGNORE_VY, PositionTarget.IGNORE_VZ):
++            self.assertNotEqual(t.type_mask & bit, 0)
++        self.assertEqual((t.velocity.x, t.velocity.y, t.velocity.z), (0.0, 0.0, 0.0))
++        self.t += 2.0                                     # beyond the 2 s hold window: fallback hold
++        self.tick()
++        self.assertEqual(len(self.all_sent), 3)
++
++    # -- P2: hook into fuel_cb ---------------------------------------------------------------
++    def scan_wall_ahead(self, dist):
++        """Wall straight ahead of the vehicle (yaw 0 in camera_init = world +y), body frame."""
++        g = self.g
++        ys = np.linspace(-1.0, 1.0, 81)
++        g.clearance_pts = np.stack([np.full_like(ys, dist), ys], axis=1)
++        g.clearance_near = feg.clr.nearest_obstacle(g.clearance_pts)
++        g.clearance_scan_time = rospy.Time.from_sec(self.t)
++        g.clearance_enable = True
++
++    def test_clearance_clamps_setpoint_toward_wall(self):
++        g = self.g
++        self.world_pose(0.0, 0.0, 1.5)
++        self.scan_wall_ahead(0.80)            # body x forward = world +y
++        g.fuel_cb(self.cmd(0.0, 0.5, 1.5))    # 0.5 m ahead would end 0.30 m from the wall
++        self.assertEqual(g.accepted_count, 1)
++        self.assertEqual(g.clearance_event_count, 1)
++        # camera_init x = world y = body forward (yaw 0 + pi/2 world -> body x is world +y)
++        self.assertLessEqual(self.all_sent[0].position.x, 0.80 - 0.32 + 1e-6)
++        self.assertGreater(self.all_sent[0].position.x, 0.40)
++
++    def test_clearance_caps_velocity_toward_wall(self):
++        g = self.g
++        self.world_pose(0.0, 0.0, 1.5)
++        self.scan_wall_ahead(0.50)            # d_min 0.50 -> cap 1.2 * 0.18 = 0.216 m/s
++        m = self.cmd(0.0, 0.0, 1.5)
++        m.velocity.x = 0.8
++        g.fuel_cb(m)
++        self.assertAlmostEqual(self.all_sent[0].velocity.x, 0.216, places=3)
++
++    def test_clearance_stale_scan_is_ignored(self):
++        g = self.g
++        self.world_pose(0.0, 0.0, 1.5)
++        self.scan_wall_ahead(0.80)
++        self.t += 0.5                         # scan 0.5 s old > 0.3 s
++        g.last_vision_time = g.last_range_time = rospy.Time.from_sec(self.t)
++        g.fuel_cb(self.cmd(0.0, 0.5, 1.5))
++        self.assertEqual(g.clearance_event_count, 0)
++        self.assertAlmostEqual(self.all_sent[0].position.x, 0.5)
++
++    def test_clearance_disabled_or_landing_is_ignored(self):
++        g = self.g
++        self.world_pose(0.0, 0.0, 1.5)
++        self.scan_wall_ahead(0.80)
++        g.clearance_enable = False
++        g.fuel_cb(self.cmd(0.0, 0.5, 1.5))
++        self.assertAlmostEqual(self.all_sent[0].position.x, 0.5)
++        g.clearance_enable = True
++        g.landing = True
++        g.fuel_cb(self.cmd(0.0, 0.5, 1.5))
++        self.assertAlmostEqual(self.all_sent[1].position.x, 0.5)
++
++    def test_clearance_follows_vehicle_yaw(self):
++        g = self.g
++        self.world_pose(0.0, 0.0, 1.5)
++        g.current_pose.pose.orientation.z = math.sin(math.pi / 4)   # camera_init yaw +90 deg
++        g.current_pose.pose.orientation.w = math.cos(math.pi / 4)   # body x = camera_init +y = world -x
++        self.scan_wall_ahead(0.80)                                  # wall at world x = -0.8
++        g.fuel_cb(self.cmd(-0.5, 0.0, 1.5))
++        self.assertEqual(g.clearance_event_count, 1)
++        xw = -self.all_sent[0].position.y                               # camera_to_world, origin spawn
++        self.assertGreaterEqual(xw, -(0.80 - 0.32) - 1e-6)
++
++    def test_clearance_no_scan_in_flight_warns_and_reports(self):
++        g = self.g
++        g.clearance_enable = True
++        self.state()                                   # armed, OFFBOARD
++        self.world_pose(0.0, 0.0, 1.5)
++        warns = []
++        orig = rospy.logwarn_throttle
++        rospy.logwarn_throttle = lambda period, msg, *a, **k: warns.append((period, msg))
++        statuses = []
++        g.pub_status = SimpleNamespace(publish=statuses.append)
++        try:
++            g.fuel_cb(self.cmd(0.0, 0.3, 1.5))
++        finally:
++            rospy.logwarn_throttle = orig
++        self.assertEqual(g.accepted_count, 1)
++        self.assertEqual(g.clearance_state, 'NO_SCAN')
++        self.assertTrue(any('CLEARANCE INACTIVE' in m and period == 10.0 for period, m in warns))
++        self.assertIn('CLEARANCE_NO_SCAN', statuses[-1])
++        # stale scan: same, different state
++        self.scan_wall_ahead(2.0)
++        self.t += 0.5
++        g.last_vision_time = g.last_range_time = rospy.Time.from_sec(self.t)
++        g.fuel_cb(self.cmd(0.0, 0.3, 1.5))
++        self.assertEqual(g.clearance_state, 'STALE')
++        self.assertIn('CLEARANCE_STALE', statuses[-1])
++
++    def test_clearance_no_scan_on_ground_is_quiet(self):
++        g = self.g
++        g.clearance_enable = True
++        self.state(armed=False, mode='AUTO.TAKEOFF')
++        self.world_pose(0.0, 0.0, 1.5)
++        g.fuel_cb(self.cmd(0.0, 0.3, 1.5))
++        self.assertEqual(g.clearance_state, 'OK')
++
++    def test_cloud_cb_uses_header_stamp_and_caches_nearest(self):
++        g = self.g
++        m = PointCloud2()
++        m.header.stamp = rospy.Time.from_sec(self.t - 0.2)
++        pts = np.array([[0.8, 0.0, 0.0], [0.0, 1.5, 0.0]], dtype=np.float32)
++        m.height, m.width, m.point_step = 1, 2, 12
++        m.row_step = 24
++        m.fields = [PointField(name=n, offset=4 * i, datatype=PointField.FLOAT32, count=1)
++                    for i, n in enumerate('xyz')]
++        m.data = pts.tobytes()
++        g.cloud_cb(m)
++        self.assertAlmostEqual(g.clearance_scan_time.to_sec(), self.t - 0.2)
++        self.assertAlmostEqual(g.clearance_near[0], 0.8, places=5)
++        m.header.stamp = rospy.Time(0)                # no stamp: falls back to receipt time
++        g.cloud_cb(m)
++        self.assertAlmostEqual(g.clearance_scan_time.to_sec(), self.t)
++
++    def test_non_finite_command_rejected(self):
++        g = self.g
++        self.world_pose(0.0, 0.0, 1.5)
++        for field in ('px', 'vx', 'yaw'):
++            m = self.cmd(0.0, 0.3, 1.5)
++            if field == 'px':
++                m.position.x = float('nan')
++            elif field == 'vx':
++                m.velocity.x = float('inf')
++            else:
++                m.yaw = float('nan')
++            g.fuel_cb(m)
++        self.assertEqual(g.accepted_count, 0)
++        self.assertEqual(g.rejected_count, 3)
++        self.assertEqual(len(self.all_sent), 0)
++
+ 
+ if __name__ == '__main__':
+     unittest.main()

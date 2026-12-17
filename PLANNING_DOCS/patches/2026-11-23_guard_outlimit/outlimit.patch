@@ -1,0 +1,1008 @@
+--- a/catkin_ws/src/nidar_config/config/flight_envelope_guard.yaml
++++ b/catkin_ws/src/nidar_config/config/flight_envelope_guard.yaml
+@@ -140,6 +140,17 @@
+   clearance_push_vel: true
+   clearance_push_vel_damp: 0.5
+   clearance_push_vel_max: 0.3
++  # 2026-11-22 guard smoothing (guardsmooth/README.md; 0 = off = the stop fix as of 22 Nov):
++  # low-pass of the measured velocity used by pos_stop / push damping, slew (and continuous
++  # release) of the outward push feed-forward, immediate deeper than r_push - push_ff_deep_m.
++  clearance_stop_vm_tau_s: 0.2
++  clearance_push_ff_rate: 0.6
++  clearance_push_ff_deep_m: 0.05
++  # 2026-11-23 outlimit (GENERATED from nidar/guard/clearance): 2nd-order limiter on the sent
++  # horizontal velocity (accel <= out_rate, jerk <= out_jerk), protective changes pass at once.
++  # clearance_out_rate 0 = off (rollback).
++  clearance_out_rate: 0.8
++  clearance_out_jerk: 1.5
+   # Acceleration feed-forward limits (GENERATED from nidar/guard by apply_mission_config.py)
+   max_accel_ff_xy: 1.0
+   max_accel_ff_z: 0.5
+--- a/catkin_ws/src/nidar_config/config/mission_config.yaml
++++ b/catkin_ws/src/nidar_config/config/mission_config.yaml
+@@ -1024,6 +1024,16 @@
+       push_vel: true            # false = rollback of (2)
+       push_vel_damp: 0.5        # x measured inward speed added to the outward FF
+       push_vel_max: 0.3         # m/s cap of the outward FF on a PUSH
++      # 2026-11-22 guard smoothing: the stop-fix terms added sent-command jerk (EKF velocity noise
++      # in pos_stop / push damping, a step at every PUSH onset and release). 0 = off.
++      stop_vm_tau_s: 0.2        # s low-pass of the measured velocity used by pos_stop + push damping
++      push_ff_rate: 0.6         # m/s^2 slew of the outward push FF and its release (0 = off)
++      push_ff_deep_m: 0.05      # m: nearest wall closer than r_push - this -> push FF immediate
++      # 2026-11-23 outlimit: last stage of the guard's horizontal output, a 2nd-order limiter on
++      # the sent velocity (accel FF sent = limiter accel). Anything more protective than the
++      # limiter state on a wall within slow_m (cap, slowing, brake, deep PUSH) passes at once.
++      out_rate: 0.8             # m/s^2 max accel of the sent horizontal velocity (0 = off)
++      out_jerk: 1.5             # m/s^3 max jerk of it
+ 
+   # ---------------------------------------------------------------------------
+   # SURVIVOR DETECTION  (Phase 4)
+--- a/catkin_ws/src/nidar_config/scripts/apply_mission_config.py
++++ b/catkin_ws/src/nidar_config/scripts/apply_mission_config.py
+@@ -1233,7 +1233,11 @@
+                 'brake_t_min_s',
+                 # 2026-11-22 stop fix (optional as well)
+                 'pos_stop', 'pos_stop_acc', 'pos_stop_lat_s', 'pos_stop_margin_m',
+-                'push_vel', 'push_vel_damp', 'push_vel_max'):
++                'push_vel', 'push_vel_damp', 'push_vel_max',
++                # 2026-11-22 guard smoothing (optional as well)
++                'stop_vm_tau_s', 'push_ff_rate', 'push_ff_deep_m',
++                # 2026-11-23 outlimit: output limiter (optional as well)
++                'out_rate', 'out_jerk'):
+         if key not in cl:
+             continue
+         val = str(bool(cl[key])).lower() if isinstance(cl[key], bool) else cl[key]
+--- a/catkin_ws/src/nidar_safety/scripts/clearance.py
++++ b/catkin_ws/src/nidar_safety/scripts/clearance.py
+@@ -1160,3 +1160,100 @@
+             x += gap * n[0]
+             y += gap * n[1]
+     return x, y
++
++
++def _protect(out, ref, walls, vel=None, passes=3):
++    """Per-wall protective override (2026-11-22 outlimit). walls: (n_away, deep) pairs. The
++    output's speed toward each wall is limited to the reference's, floored at 0 (moving further
++    out than the output already is, is not protective) unless deep (PUSH deeper than r_push -
++    push_ff_deep_m: the outward reference passes at once). vel (accel only): the velocity sent;
++    while it is toward a wall, an outward reference accel (brake) is protective, unfloored.
++    Repeated passes (walls on opposite sides interact); a violation left after them returns
++    the reference itself. So out is never more toward any wall than allowed. Returns
++    ((x, y), changed)."""
++    x, y = float(out[0]), float(out[1])
++    rx, ry = float(ref[0]), float(ref[1])
++    lims = []
++    for n, deep in walls:
++        lim = -(rx * n[0] + ry * n[1])
++        if not deep and not (vel is not None and -(vel[0] * n[0] + vel[1] * n[1]) > 1e-6):
++            lim = max(lim, 0.0)
++        lims.append((n, lim))
++    changed = False
++    for _ in range(passes):
++        hit = False
++        for n, lim in lims:
++            gap = -(x * n[0] + y * n[1]) - lim
++            if gap > 1e-9:
++                x += gap * n[0]
++                y += gap * n[1]
++                hit = changed = True
++        if not hit:
++            return (x, y), changed
++    for n, lim in lims:
++        if -(x * n[0] + y * n[1]) - lim > 1e-9:
++            return (rx, ry), True
++    return (x, y), changed
++
++
++class OutputLimiter2(object):
++    """2026-11-22 outlimit. Second-order limiter on the horizontal velocity the guard sends:
++    the velocity moves toward the guard's value with acceleration <= rate (m/s^2), the
++    acceleration changes at most jerk (m/s^3), braking early enough not to overshoot
++    (|a| <= sqrt(2 jerk |error|)). The acceleration feed-forward sent is the limiter's own
++    acceleration, so the two are consistent. PROTECTIVE BYPASS (no lag): on every wall normal
++    given (n_away), the output is never more toward the wall than the guard's velocity /
++    acceleration (cap engaging, slowing for a wall, PUSH outward speed, brake: passed at once,
++    per component, the limiter state jumps with it and loses any acceleration toward that wall);
++    only motion into walls, releases and along-wall changes are smoothed. rate <= 0: off."""
++
++    def __init__(self, rate=0.0, jerk=0.0):
++        self.rate, self.jerk = float(rate), float(jerk)
++        self.v = None
++        self.a = (0.0, 0.0)
++
++    def reset(self, v, a=(0.0, 0.0)):
++        self.v = (float(v[0]), float(v[1]))
++        self.a = (float(a[0]), float(a[1]))
++
++    def step(self, v_t, a_t, dt, walls=()):
++        """v_t, a_t: the guard's horizontal velocity / acceleration; dt: s since the last call;
++        walls: (n_away unit normal, deep) pairs, same axes (see _protect). Returns
++        (v, a, bypassed)."""
++        walls = [(n, bool(deep)) for n, deep in walls if n is not None]
++        if self.v is None or self.rate <= 0.0:
++            self.reset(v_t, a_t)
++            return self.v, (float(a_t[0]), float(a_t[1])), False
++        dt = max(0.0, float(dt))
++        vx, vy = self.v
++        ax, ay = self.a
++        if dt > 0.0:
++            ex, ey = float(v_t[0]) - vx, float(v_t[1]) - vy
++            m = math.hypot(ex, ey)
++            mag = min(self.rate, m / dt)
++            if self.jerk > 0.0:
++                mag = min(mag, math.sqrt(2.0 * self.jerk * m))
++            dx, dy = (ex / m * mag, ey / m * mag) if m > 1e-9 else (0.0, 0.0)
++            if self.jerk > 0.0:
++                gx, gy = dx - ax, dy - ay
++                gn = math.hypot(gx, gy)
++                lim = self.jerk * dt
++                if gn > lim:
++                    gx, gy = gx * lim / gn, gy * lim / gn
++                ax, ay = ax + gx, ay + gy
++            else:
++                ax, ay = dx, dy
++            nx_, ny_ = vx + ax * dt, vy + ay * dt
++            # never step past the target along the error (discrete-time overshoot)
++            if m > 1e-9 and ((nx_ - vx) * ex + (ny_ - vy) * ey) > m * m:
++                nx_, ny_ = float(v_t[0]), float(v_t[1])
++            vx, vy = nx_, ny_
++        (vx, vy), bv = _protect((vx, vy), v_t, walls)
++        if bv:                       # the state follows the bypass; no accel toward those walls
++            for n, _ in walls:
++                ta = -(ax * n[0] + ay * n[1])
++                if ta > 0.0:
++                    ax, ay = ax + ta * n[0], ay + ta * n[1]
++        self.v, self.a = (vx, vy), (ax, ay)
++        a_out, ba = _protect((ax, ay), a_t, walls, vel=self.v)
++        return self.v, a_out, bv or ba
+--- a/catkin_ws/src/nidar_safety/scripts/flight_envelope_guard.py
++++ b/catkin_ws/src/nidar_safety/scripts/flight_envelope_guard.py
+@@ -503,9 +503,31 @@
+     clearance_push_vel = False           # (2) on/off
+     clearance_push_vel_damp = 0.5        # x measured toward speed added to the outward speed
+     clearance_push_vel_max = 0.3         # m/s: max outward feed-forward on a PUSH
++    # 2026-11-22 guard smoothing (/home/developer/nidar_analysis/p6_2026-11-22/guardsmooth/,
++    # ported 23 Nov onto the no-shaper tree): the two stop-fix terms added sent-command jerk (EKF
++    # velocity noise through pos_stop and the push damping; a step at every PUSH onset and
++    # release). (a) clearance_stop_vm_tau_s: first-order low-pass of the measured velocity used
++    # ONLY by pos_stop and the push damping (brake, cap and prediction keep the raw one);
++    # (b) clearance_push_ff_rate: the outward push feed-forward (what push_velocity adds) rises at
++    # most this fast, except deeper than r_push - clearance_push_ff_deep_m from the nearest wall,
++    # where it is immediate; (c) after the PUSH the same boost decays at that rate instead of
++    # stepping to FUEL's value (never toward a wall within slow_m: clr.limit_toward).
++    # 0 = off (stop-fix behaviour of 22 Nov, pre-smoothing).
++    clearance_stop_vm_tau_s = 0.0        # s; 0 = raw measured velocity
++    clearance_push_ff_rate = 0.0         # m/s^2; 0 = no slew / no decay
++    clearance_push_ff_deep_m = 0.05      # m below r_push at which the push FF bypasses the slew
++    # 2026-11-23 outlimit (/home/developer/nidar_analysis/p6_2026-11-22/outlimit/): last stage of
++    # the horizontal output, clr.OutputLimiter2 (2nd-order limiter on the sent velocity: accel <=
++    # clearance_out_rate, jerk <= clearance_out_jerk; the accel FF sent is the limiter's accel).
++    # Protective bypass per wall within slow_m (cap engaging, slowing for a wall, brake, PUSH
++    # outward: passed at once). Reset on mode change / not OFFBOARD / landing / dt > 0.5 s /
++    # no live clearance check. clearance_out_rate 0 = off (output exactly as before).
++    clearance_out_rate = 0.0             # m/s^2 max accel of the sent horizontal velocity; 0 = off
++    clearance_out_jerk = 0.0             # m/s^3 max jerk of it; 0 = accel limit only
+     _STOP_PARAMS = ('clearance_pos_stop', 'clearance_pos_stop_acc', 'clearance_pos_stop_lat_s',
+                     'clearance_pos_stop_margin_m', 'clearance_push_vel', 'clearance_push_vel_damp',
+-                    'clearance_push_vel_max')
++                    'clearance_push_vel_max', 'clearance_stop_vm_tau_s', 'clearance_push_ff_rate',
++                    'clearance_push_ff_deep_m', 'clearance_out_rate', 'clearance_out_jerk')
+ 
+     def _init_clearance_runtime(self):
+         """Runtime state of the wall-contact fixes (also called by the unit tests)."""
+@@ -514,6 +536,11 @@
+         self._pose_prev = None          # (t_s, x, y)
+         self.clearance_memory = []      # (stamp_s, cropped pts body frame, (x, y, yaw)), oldest first
+         self.vel_msg_c = None           # (vx, vy) camera_init from /mavros/local_position/velocity_local
++        self._vm_lp = None              # (t, vx, vy) low-passed measured velocity (stop smoothing)
++        self._push_boost = None         # (t, bx, by) body-frame outward push FF actually sent
++        self.out_lim = clr.OutputLimiter2()   # 2026-11-23 outlimit (rate/jerk set per call)
++        self.out_lim_time = None        # rospy time (s) of the last limiter step; None = restart
++        self.out_lim_bypass = False     # protective bypass on the last step (diag)
+         self.vel_msg_time = rospy.Time(0)
+         self.clr_latched = False        # PUSH hysteresis (FUEL/accepted-command path)
+         self.clr_hold_latched = False   # PUSH hysteresis of the hold paths (separate state)
+@@ -689,6 +716,9 @@
+ 
+     def state_cb(self, msg):
+         was_offboard = self.current_state is not None and self.current_state.mode == 'OFFBOARD'
++        prev = self.current_state
++        if prev is None or prev.mode != msg.mode or prev.armed != msg.armed:
++            self.out_lim_time = None    # 2026-11-23 outlimit: restart on any mode / arming change
+         self.current_state = msg
+         if msg.mode == 'OFFBOARD' and not was_offboard:
+             self.offboard_since = rospy.Time.now()
+@@ -962,6 +992,7 @@
+         self._clr_brake_margins = None
+         self._clr_pos_ctx = None
+         self._clr_stop_v = None
++        self._clr_r_push = None
+         if not self.clearance_enable:
+             self.clearance_state = 'OFF'
+             self.clr_latched = False
+@@ -999,6 +1030,7 @@
+         if vm_c is not None:
+             vm_w = (-vm_c[1], vm_c[0])
+             vm_b = (c * vm_w[0] + s * vm_w[1], -s * vm_w[0] + c * vm_w[1])
++        vm_s = self._stop_vm_b(vm_c, c, s)       # 2026-11-22 smoothing (a): pos_stop / push damping
+         sectors = self._sectors()
+         # 2026-11-20 WS-2 fit margin (default 0 since follow-up 2): only the velocity cap uses the
+         # margin-shifted list; the brake always uses the true-distance sectors.
+@@ -1037,16 +1069,22 @@
+             cap_shape=self._ws2_cap_shape(),
+             walls=list(sectors) if self._ws2_on('clearance_push_normal') else None)
+         self._clr_pos_ctx = (c, s, cap_sectors, vel_b, r_slow_cap, list(sectors) + rear_cap)
++        self._clr_r_push = r_push                     # 2026-11-23 outlimit: deep-push walls
+         if code == clr.CODE_PUSH and self._ws2_on('clearance_push_vel'):
+             # 2026-11-22 stop fix (2): outward velocity feed-forward plus damping of the measured
+             # inward speed on every wall inside r_push (the nearest one always included).
+             d0, n0 = self.clearance_near
+             inside = [(d0, n0)] + [(d, n) for d, n in sectors if n is not None and d < r_push]
++            vel_pre = vel_o
+             vel_o = clr.push_velocity(vel_o, inside, r_push, self.clearance_gain,
+                                       self.clearance_push_vel_damp, self.clearance_push_vel_max,
+-                                      vm_b)
++                                      vm_s)
++            deep = d0 < r_push - self.clearance_push_ff_deep_m
++            vel_o = self._push_ff_shape(vel_pre, vel_o, True, deep, sectors)
++        elif self.clearance_push_ff_rate > 0.0 or getattr(self, '_push_boost', None) is not None:
++            vel_o = self._push_ff_shape(vel_o, vel_o, False, False, sectors)
+         # 2026-11-22 stop fix (1): measured and sent (capped) velocity for _pos_stop_b.
+-        self._clr_stop_v = (vm_b, vel_o)
++        self._clr_stop_v = (vm_s, vel_o)
+         self.clr_latched = code == clr.CODE_PUSH      # only the push is latched (doors stay passable)
+         self.clr_near_wall = self.clearance_near[0] < self.clearance_yaw_cap_m
+         if code is not None:
+@@ -1131,6 +1169,57 @@
+         self.clr_diag_brake = (self.clr_brake_w[1], -self.clr_brake_w[0], vn)
+         return self.clr_brake_w
+ 
++    def _stop_vm_b(self, vm_c, c, s):
++        """2026-11-22 smoothing (a): measured velocity (camera_init, None = unknown) low-passed
++        with clearance_stop_vm_tau_s (first sample / gap > 0.5 s restarts at the measurement),
++        rotated to the body frame. Used only by pos_stop and the push damping. tau 0 = raw."""
++        if vm_c is None:
++            self._vm_lp = None
++            return None
++        now_s = rospy.Time.now().to_sec()
++        tau = self.clearance_stop_vm_tau_s
++        lp = getattr(self, '_vm_lp', None)
++        if tau <= 0.0 or lp is None or not 0.0 <= now_s - lp[0] <= 0.5:
++            vx, vy = vm_c[0], vm_c[1]
++        else:
++            a = (now_s - lp[0]) / (tau + (now_s - lp[0]))
++            vx, vy = lp[1] + a * (vm_c[0] - lp[1]), lp[2] + a * (vm_c[1] - lp[2])
++        self._vm_lp = (now_s, vx, vy)
++        vm_w = (-vy, vx)
++        return (c * vm_w[0] + s * vm_w[1], -s * vm_w[0] + c * vm_w[1])
++
++    def _push_ff_shape(self, vel_pre, vel_tgt, pushing, deep, sectors):
++        """2026-11-22 smoothing (b)+(c): the outward boost the push adds to the feed-forward
++        (vel_tgt - vel_pre, body frame) changes by at most clearance_push_ff_rate m/s^2, unless
++        `deep` (nearest wall closer than r_push - clearance_push_ff_deep_m: immediate). After the
++        PUSH (pushing False) the remaining boost decays at that rate to FUEL's velocity; it is
++        dropped at once when it would point more toward a wall within slow_m than vel_pre. Off
++        (rate 0): vel_tgt unchanged."""
++        rate = self.clearance_push_ff_rate
++        if rate <= 0.0:
++            self._push_boost = None
++            return vel_tgt
++        now_s = rospy.Time.now().to_sec()
++        st = getattr(self, '_push_boost', None)
++        if st is not None and 0.0 <= now_s - st[0] <= 0.5:
++            pb, dt = (st[1], st[2]), min(now_s - st[0], 0.2)
++        else:
++            pb, dt = (0.0, 0.0), 0.02
++        tb = (vel_tgt[0] - vel_pre[0], vel_tgt[1] - vel_pre[1])
++        if deep:
++            b = tb
++        else:
++            dx, dy = tb[0] - pb[0], tb[1] - pb[1]
++            mag, lim = math.hypot(dx, dy), rate * dt
++            k = lim / mag if mag > lim else 1.0
++            b = (pb[0] + k * dx, pb[1] + k * dy)
++        self._push_boost = (now_s, b[0], b[1]) if (pushing or math.hypot(*b) > 1e-6) else None
++        out = (vel_pre[0] + b[0], vel_pre[1] + b[1])
++        if not pushing:
++            out = clr.limit_toward(out, vel_pre,
++                                   [(d, n) for d, n in sectors if d < self.clearance_slow_m])
++        return out
++
+     def _pos_stop_b(self, b):
+         """2026-11-22 stop fix (1): clr.cap_displacement_stop on the body-frame displacement b
+         (vehicle -> setpoint), on the raw wall sectors of the last filter call, with the measured
+@@ -1336,6 +1425,56 @@
+         as_.reset(a)
+         return v[0], v[1], a[0], a[1]
+ 
++    def _out_walls(self, code):
++        """2026-11-23 outlimit: (n_away world, deep) for clr.OutputLimiter2 from the last filter
++        call: every wall sector of it within the slow range (_world_sectors, incl. the rear-cap
++        sector) plus the nearest wall there. deep (outward reference passes at once) = on a PUSH, a wall
++        closer than r_push - clearance_push_ff_deep_m; with the push FF slew off
++        (clearance_push_ff_rate 0) every wall inside r_push, i.e. the push FF is never delayed
++        more than the guard smoothing itself delays it."""
++        ctx = getattr(self, '_clr_pos_ctx', None)
++        if ctx is None:
++            return []
++        c, s = ctx[0], ctx[1]
++        r_push = getattr(self, '_clr_r_push', None)
++        push = code == clr.CODE_PUSH and r_push is not None
++        r_deep = (r_push - self.clearance_push_ff_deep_m if self.clearance_push_ff_rate > 0.0
++                  else r_push) if push else None
++        r_slow = max(self.clearance_slow_m, ctx[4])        # ctx[4]: cap range incl. hysteresis
++        # (_sectors() falls back to the nearest wall at ANY distance; only walls within the slow
++        # range are protective here, else a far wall would bypass the smoothing.)
++        walls = [(d, n) for d, n in self._world_sectors() if d < r_slow]
++        d0, n0 = self.clearance_near
++        if n0 is not None and d0 < r_slow:
++            walls.append((d0, (c * n0[0] - s * n0[1], s * n0[0] + c * n0[1])))
++        return [(n, push and d < r_deep) for d, n in walls if n is not None]
++
++    def _limit_out(self, vx_w, vy_w, ax_w, ay_w, walls, landing, brake=(0.0, 0.0)):
++        """2026-11-23 outlimit: clr.OutputLimiter2 on the sent horizontal velocity / accel (world).
++        The accel sent is the limiter's own accel (consistent with the smoothed velocity) PLUS
++        this tick's clearance brake `brake` (already in ax_w/ay_w; it has its own smoothing and
++        urgent bypass and is never delayed here). Off (clearance_out_rate <= 0), landing, not
++        armed in OFFBOARD or without a live clearance check: passes unchanged and the limiter
++        restarts. Also restarts after a gap > 0.5 s, a mode / arming / landing change or a hold
++        publish (out_lim_time None)."""
++        now_s = rospy.Time.now().to_sec()
++        st = self.current_state
++        on = (self.clearance_out_rate > 0.0 and not landing
++              and getattr(self, '_clr_pos_ctx', None) is not None
++              and st is not None and st.armed and st.mode == 'OFFBOARD')
++        lim, last = self.out_lim, self.out_lim_time
++        self.out_lim_bypass = False
++        bx, by = float(brake[0]), float(brake[1])
++        if not on or last is None or not 0.0 <= now_s - last <= 0.5:
++            lim.reset((vx_w, vy_w), (ax_w - bx, ay_w - by))     # pass-through this tick
++            self.out_lim_time = now_s if on else None
++            return vx_w, vy_w, ax_w, ay_w
++        self.out_lim_time = now_s
++        lim.rate, lim.jerk = float(self.clearance_out_rate), max(0.0, float(self.clearance_out_jerk))
++        v, a, self.out_lim_bypass = lim.step((vx_w, vy_w), (ax_w - bx, ay_w - by), now_s - last,
++                                             walls)
++        return v[0], v[1], a[0] + bx, a[1] + by
++
+     def _clearance_hold_xy(self, pose_w, xw, yw):
+         """Clearance (clamp / push) for a position-only hold point, world frame, zero velocity.
+         Never while landing (the filter returns unchanged there); callers skip stop states."""
+@@ -1345,14 +1484,17 @@
+         # Own state: a hold call must not touch the FUEL path's latch / near-wall / brake state.
+         keep = (self.clr_latched, self.clr_near_wall, self.clr_brake_w, self.clr_diag_brake,
+                 self._clr_brake_ctx, getattr(self, '_clr_pos_ctx', None),
+-                getattr(self, 'clr_rear_cap', False), getattr(self, '_clr_stop_v', None))
++                getattr(self, 'clr_rear_cap', False), getattr(self, '_clr_stop_v', None),
++                getattr(self, '_push_boost', None), getattr(self, '_vm_lp', None),
++                getattr(self, '_clr_r_push', None))
+         self.clr_latched = self.clr_hold_latched
+         try:
+             xw2, yw2, _, _, _, _, _ = self._clearance_filter(pose_w, xw, yw, 0.0, 0.0)
+             self.clr_hold_latched = self.clr_latched
+         finally:
+             (self.clr_latched, self.clr_near_wall, self.clr_brake_w, self.clr_diag_brake,
+-             self._clr_brake_ctx, self._clr_pos_ctx, self.clr_rear_cap, self._clr_stop_v) = keep
++             self._clr_brake_ctx, self._clr_pos_ctx, self.clr_rear_cap, self._clr_stop_v,
++             self._push_boost, self._vm_lp, self._clr_r_push) = keep
+         # A push must not move the hold point past the world envelope.
+         xw2 = min(max(xw2, self.eff_xw_min), self.eff_xw_max)
+         yw2 = min(max(yw2, self.eff_yw_min), self.eff_yw_max)
+@@ -1493,6 +1635,8 @@
+         if msg.data and not self.landing:
+             rospy.logwarn(f"[FlightEnvelopeGuard] mission landing: Z floor {self.eff_zw_min:.2f} -> "
+                           f"{self.land_zw_min:.2f} m for the mission's commands; X/Y limits unchanged")
++        if bool(msg.data) != self.landing:
++            self.out_lim_time = None    # 2026-11-23 outlimit: restart on landing on/off
+         self.landing = bool(msg.data)
+ 
+     def _z_floor(self):
+@@ -1711,6 +1855,7 @@
+             xw_clamped, yw_clamped, vx_w, vy_w, ax_w, ay_w, clr_code = self._clearance_filter(
+                 pose_w, xw_clamped, yw_clamped, vx_w, vy_w, ax_w, ay_w)
+             clr_code_raw = clr_code
++            out_walls = self._out_walls(clr_code_raw)    # 2026-11-23 outlimit (same filter call)
+             self.clr_code_last, self.clr_code_time = clr_code, rospy.Time.now()   # GCS feed only
+             # 2026-11-17 smooth B: continuous sent position (PUSH passes at once).
+             xw_clamped, yw_clamped = self._smooth_position(
+@@ -1764,6 +1909,7 @@
+ 
+             # Acceleration feed-forward: none while landing; otherwise bounded in magnitude
+             # (applied last, after every other accel filter).
++            bax = bay = 0.0
+             if self.landing or land_cap is not None:
+                 ax_w = ay_w = az = 0.0
+                 target.type_mask |= (PositionTarget.IGNORE_AFX | PositionTarget.IGNORE_AFY |
+@@ -1803,6 +1949,34 @@
+                 vy_w, ay_w = min(0.0, vy_w), min(0.0, ay_w)
+             if self.landing or land_cap is not None:
+                 ax_w = ay_w = 0.0
++            # 2026-11-23 outlimit: 2nd-order limiter on the sent horizontal velocity, the LAST
++            # horizontal stage (accel FF sent = limiter accel). Protective bypass on every wall of
++            # this filter call and on the world-boundary margins (same 0.3 m as the clamps above).
++            bnd = []
++            if xw_clamped <= self.eff_xw_min + 0.3:
++                bnd.append((1.0, 0.0))
++            elif xw_clamped >= self.eff_xw_max - 0.3:
++                bnd.append((-1.0, 0.0))
++            if yw_clamped <= self.eff_yw_min + 0.3:
++                bnd.append((0.0, 1.0))
++            elif yw_clamped >= self.eff_yw_max - 0.3:
++                bnd.append((0.0, -1.0))
++            vx_w, vy_w, ax_w, ay_w = self._limit_out(
++                vx_w, vy_w, ax_w, ay_w, out_walls + [(n, False) for n in bnd],
++                self.landing or land_cap is not None, (bax, bay))
++            if self.out_lim_time is not None:
++                # Belt and braces (no-op by construction: the boundary normals are limiter walls).
++                v_lim = (vx_w, vy_w)
++                if xw_clamped <= self.eff_xw_min + 0.3:
++                    vx_w, ax_w = max(0.0, vx_w), max(0.0, ax_w)
++                elif xw_clamped >= self.eff_xw_max - 0.3:
++                    vx_w, ax_w = min(0.0, vx_w), min(0.0, ax_w)
++                if yw_clamped <= self.eff_yw_min + 0.3:
++                    vy_w, ay_w = max(0.0, vy_w), max(0.0, ay_w)
++                elif yw_clamped >= self.eff_yw_max - 0.3:
++                    vy_w, ay_w = min(0.0, vy_w), min(0.0, ay_w)
++                if (vx_w, vy_w) != v_lim:
++                    self.out_lim.v = (vx_w, vy_w)
+ 
+             # Transform velocities back to camera_init frame
+             target.velocity.x = vy_w
+@@ -1935,6 +2109,9 @@
+             # fuel_cb already published this command (with velocity feed-forward) moments ago and
+             # streams at the command rate; a position-only re-send now would override it.
+             return
++        # 2026-11-23 outlimit: a position-only hold goes out below, not the limiter's output, so
++        # the limiter restarts from the next accepted command.
++        self.out_lim_time = None
+ 
+         if has_recent_valid:
+             # Command stream gap: hold the last safe position with ZERO velocity and strict
+--- a/catkin_ws/src/nidar_safety/test/test_clearance.py
++++ b/catkin_ws/src/nidar_safety/test/test_clearance.py
+@@ -1250,5 +1250,148 @@
+         self.assertAlmostEqual(v[0], -0.12)
+         self.assertAlmostEqual(v[1], -0.06)
+ 
++
++class OutputLimiter2Test(unittest.TestCase):
++    """2026-11-23 outlimit: clr.OutputLimiter2 / clr._protect (2nd-order limiter on the sent
++    horizontal velocity with a per-wall protective bypass)."""
++    DT = 0.008                                    # guard command rate ~125 Hz
++
++    def run_seq(self, lim, targets, walls=(), acc=None):
++        vs, as_, bs = [], [], []
++        for i, vt in enumerate(targets):
++            at = acc[i] if acc is not None else (0.0, 0.0)
++            v, a, b = lim.step(vt, at, self.DT, walls)
++            vs.append(v)
++            as_.append(a)
++            bs.append(b)
++        return np.array(vs), np.array(as_), bs
++
++    def test_off_is_exact_passthrough(self):
++        rng = np.random.RandomState(3)
++        for lim in (clr.OutputLimiter2(), clr.OutputLimiter2(0.0, 1.5), clr.OutputLimiter2(-1.0, 1.5)):
++            for _ in range(50):
++                vt, at = tuple(rng.uniform(-1, 1, 2)), tuple(rng.uniform(-1, 1, 2))
++                n = tuple(rng.uniform(-1, 1, 2))
++                v, a, b = lim.step(vt, at, self.DT, [(n, False)])
++                self.assertEqual(v, (float(vt[0]), float(vt[1])))
++                self.assertEqual(a, (float(at[0]), float(at[1])))
++                self.assertFalse(b)
++
++    def test_bounds_accel_and_jerk_free_space(self):
++        rng = np.random.RandomState(1)
++        tg = []
++        for k in range(12):                       # random steps, ramps and noise, 2-D
++            base = rng.uniform(-0.8, 0.8, 2)
++            tg += [tuple(base + rng.normal(0.0, 0.05, 2)) for _ in range(60)]
++        lim = clr.OutputLimiter2(0.8, 1.5)
++        lim.reset((0.0, 0.0))
++        v, a, bs = self.run_seq(lim, tg)
++        self.assertFalse(any(bs))
++        dv = np.diff(np.vstack([[0.0, 0.0], v]), axis=0) / self.DT
++        self.assertLessEqual(np.hypot(*dv.T).max(), 0.8 + 1e-6)
++        # the accel sent is the limiter's own: v_k = v_{k-1} + a_k dt (except overshoot clips)
++        self.assertLess(np.abs(dv - a).max(axis=1).mean(), 0.05)
++        da = np.diff(np.vstack([[0.0, 0.0], a]), axis=0) / self.DT
++        self.assertLessEqual(np.hypot(*da.T).max(), 1.5 + 1e-6)
++
++    def test_step_settles_without_overshoot(self):
++        lim = clr.OutputLimiter2(0.8, 1.5)
++        lim.reset((0.0, 0.0))
++        v, a, _ = self.run_seq(lim, [(0.6, 0.0)] * 400)
++        self.assertLess(v[:, 0].max(), 0.6 + 0.01)
++        self.assertAlmostEqual(v[-1, 0], 0.6, places=6)
++        self.assertAlmostEqual(a[-1, 0], 0.0, places=6)
++        self.assertLess(v[10, 0], 0.6 * 0.1)      # really smoothed (not a pass-through)
++
++    def test_cap_engaging_passes_at_once_along_wall_smoothed(self):
++        wall = [((-1.0, 0.0), False)]             # wall at +x (n_away points to -x)
++        lim = clr.OutputLimiter2(0.8, 1.5)
++        lim.reset((0.5, 0.0), (0.3, 0.0))
++        v, a, b = lim.step((0.18, 0.5), (0.0, 0.0), self.DT, wall)
++        self.assertTrue(b)
++        self.assertAlmostEqual(v[0], 0.18, places=9)          # toward speed = cap, same tick
++        self.assertLessEqual(abs(v[1]), 0.8 * self.DT + 1e-9)  # along-wall change still smoothed
++        self.assertLessEqual(a[0], 1e-9)                       # no accel toward the wall left
++        self.assertLessEqual(lim.a[0], 1e-9)
++        v2, _, _ = lim.step((0.18, 0.5), (0.0, 0.0), self.DT, wall)
++        self.assertLessEqual(v2[0], 0.18 + 1e-9)
++
++    def test_slowing_toward_wall_to_zero_is_instant(self):
++        wall = [((0.0, -1.0), False)]             # wall at +y
++        lim = clr.OutputLimiter2(0.8, 1.5)
++        lim.reset((0.2, 0.6))
++        v, _, b = lim.step((0.2, 0.0), (0.0, 0.0), self.DT, wall)
++        self.assertTrue(b)
++        self.assertAlmostEqual(v[1], 0.0, places=9)
++
++    def test_push_outward_shallow_stops_inward_deep_passes_at_once(self):
++        n = (-1.0, 0.0)                           # wall at +x
++        lim = clr.OutputLimiter2(0.8, 1.5)
++        lim.reset((0.3, 0.0))
++        v, _, b = lim.step((-0.2, 0.0), (0.0, 0.0), self.DT, [(n, False)])
++        self.assertTrue(b)
++        self.assertAlmostEqual(v[0], 0.0, places=9)            # shallow: never toward, ramps out
++        v, _, _ = lim.step((-0.2, 0.0), (0.0, 0.0), self.DT, [(n, False)])
++        self.assertLessEqual(v[0], 0.0)
++        self.assertGreater(v[0], -0.2)
++        lim.reset((0.3, 0.0))
++        v, _, b = lim.step((-0.2, 0.0), (0.0, 0.0), self.DT, [(n, True)])
++        self.assertTrue(b)
++        self.assertAlmostEqual(v[0], -0.2, places=9)           # deep: outward speed at once
++
++    def test_brake_toward_wall_passes_at_once(self):
++        n = (-1.0, 0.0)
++        lim = clr.OutputLimiter2(0.8, 1.5)
++        lim.reset((0.3, 0.0), (0.0, 0.0))
++        v, a, b = lim.step((0.3, 0.0), (-1.2, 0.0), self.DT, [(n, False)])
++        self.assertGreater(v[0], 0.0)                          # still moving toward the wall
++        self.assertTrue(b)
++        self.assertLessEqual(a[0], -1.2 + 1e-9)                # full brake, not jerk-limited
++        lim.reset((-0.3, 0.0), (0.0, 0.0))                     # moving away: brake not needed
++        _, a, _ = lim.step((-0.3, 0.0), (-1.2, 0.0), self.DT, [(n, False)])
++        self.assertLessEqual(a[0], 1e-9)                       # but never accel toward the wall
++
++    def test_never_more_toward_any_wall_than_reference(self):
++        rng = np.random.RandomState(7)
++        lim = clr.OutputLimiter2(0.8, 1.5)
++        lim.reset((0.0, 0.0))
++        for k in range(3000):
++            vt = tuple(rng.uniform(-0.7, 0.7, 2))
++            at = tuple(rng.uniform(-1.0, 1.0, 2))
++            walls = []
++            for _ in range(rng.randint(0, 3)):
++                ang = rng.uniform(0, 2 * math.pi)
++                walls.append(((math.cos(ang), math.sin(ang)), bool(rng.rand() < 0.3)))
++            v, a, _ = lim.step(vt, at, self.DT, walls)
++            for nn, deep in walls:
++                tv = -(vt[0] * nn[0] + vt[1] * nn[1])
++                ov = -(v[0] * nn[0] + v[1] * nn[1])
++                self.assertLessEqual(ov, (tv if deep else max(tv, 0.0)) + 1e-6)
++                ta = -(at[0] * nn[0] + at[1] * nn[1])
++                oa = -(a[0] * nn[0] + a[1] * nn[1])
++                self.assertLessEqual(oa, (ta if (deep or ov > 1e-6) else max(ta, 0.0)) + 1e-6)
++
++    def test_conflicting_walls_fall_back_to_reference(self):
++        walls = [((-1.0, 0.0), True), ((1.0, 0.0), True)]     # corridor, both deep
++        (x, y), ch = clr._protect((0.4, 0.1), (0.05, 0.0), walls)
++        self.assertTrue(ch)
++        self.assertLessEqual(x, 0.05 + 1e-9)
++        self.assertGreaterEqual(x, 0.05 - 1e-9)                # pinned to the reference on x
++        (x, y), ch = clr._protect((0.1, 0.2), (0.3, 0.0), [((-1.0, 0.0), False)])
++        self.assertFalse(ch)
++        self.assertEqual((x, y), (0.1, 0.2))
++
++    def test_reset_and_first_step(self):
++        lim = clr.OutputLimiter2(0.8, 1.5)
++        v, a, b = lim.step((0.4, -0.2), (0.1, 0.0), self.DT)  # no state yet: pass-through
++        self.assertEqual((v, a, b), ((0.4, -0.2), (0.1, 0.0), False))
++        lim.reset((0.0, 0.0))
++        self.assertEqual((lim.v, lim.a), ((0.0, 0.0), (0.0, 0.0)))
++        v, _, _ = lim.step((0.4, -0.2), (0.0, 0.0), self.DT)
++        self.assertLess(math.hypot(*v), 0.01)                 # smoothed from the reset state
++        v0, _, _ = lim.step((0.4, -0.2), (0.0, 0.0), 0.0)      # dt 0: no motion
++        self.assertEqual(v0, v)
++
++
+ if __name__ == '__main__':
+     unittest.main()
+--- a/catkin_ws/src/nidar_safety/test/test_flight_envelope_guard.py
++++ b/catkin_ws/src/nidar_safety/test/test_flight_envelope_guard.py
+@@ -2226,18 +2226,21 @@
+         g.fuel_cb(self.cmd(0.0, 0.5, 1.5))
+         self.assertGreaterEqual(self.all_sent[-1].velocity.x, -1e-9)
+ 
+-    def closed_loop_drift(self, fuel, walls_fn, steps, drift_mps, kp=0.6):
++    def closed_loop_drift(self, fuel, walls_fn, steps, drift_mps, kp=0.6, vnoise=0.0, seed=1,
++                          rec=None):
+         """PX4-like loop (MPC_XY_P kp, as the sim airframe's 0.6) on the EKF state, while the true
+         vehicle drifts drift_mps toward +y (world) unseen by the EKF (run 20261122_172240: EKF
+         y-velocity 0.03-0.07 m/s vs ground truth 0.14-0.15). Scans from the true position.
+         Returns the minimum true distance."""
+         g = self.g
+         pe, v, ar, off, dmin = np.zeros(2), np.zeros(2), np.zeros(2), np.zeros(2), 9.0
++        rng = np.random.RandomState(seed)
+         for i in range(steps):
+             self.t += 0.01
+             g.last_vision_time = g.last_range_time = rospy.Time.from_sec(self.t)
+             self.world_pose(pe[0], pe[1], 1.5)
+-            self.set_vel(v[1], -v[0])
++            vn = rng.normal(0.0, vnoise, 2) if vnoise > 0.0 else (0.0, 0.0)   # EKF velocity noise
++            self.set_vel(v[1] + vn[1], -v[0] - vn[0])
+             off[1] += drift_mps * 0.01
+             walls = walls_fn(pe + off)
+             dmin = min(dmin, min(d for _, d in walls))
+@@ -2251,6 +2254,8 @@
+             psp = np.array([-t.position.y, t.position.x])
+             vff = np.array([-t.velocity.y, t.velocity.x])
+             aff = np.array([-t.acceleration_or_force.y, t.acceleration_or_force.x])
++            if rec is not None:
++                rec.append((self.t, vff[0], vff[1], dmin))
+             a = aff + 1.8 * (vff + kp * (psp - pe) - v)
+             nrm = math.hypot(*a)
+             if nrm > 4.6:
+@@ -2305,5 +2310,361 @@
+             self.assertGreater(out[True]['dmin'], 0.40, msg='off %.2f' % off)
+             self.assertGreater(out[True]['sent'][-1][1], out[False]['sent'][-1][1] - 0.10)
+ 
++    # -- 2026-11-22 guard smoothing (guardsmooth/README.md) --------------------------------------
++    def smoothing(self, tau, rate, deep=0.05):
++        self.g.clearance_stop_vm_tau_s = tau
++        self.g.clearance_push_ff_rate = rate
++        self.g.clearance_push_ff_deep_m = deep
++
++    def test_smoothing_shipped_config(self):
++        import yaml
++        with open(self.GUARD_YAML) as fh:
++            cfg = yaml.safe_load(fh)['flight_envelope_guard']
++        with open(self.MISSION_YAML) as fh:
++            cl = yaml.safe_load(fh)['nidar']['guard']['clearance']
++        self.assertEqual(cfg['clearance_stop_vm_tau_s'], 0.2)
++        self.assertEqual(cfg['clearance_push_ff_rate'], 0.6)
++        self.assertEqual(cfg['clearance_push_ff_deep_m'], 0.05)
++        for k in ('stop_vm_tau_s', 'push_ff_rate', 'push_ff_deep_m'):
++            self.assertEqual(cl[k], cfg['clearance_' + k], msg=k)
++            self.assertIn('clearance_' + k, feg.FlightEnvelopeGuard._STOP_PARAMS)
++        F = feg.FlightEnvelopeGuard                              # class defaults: off
++        self.assertEqual((F.clearance_stop_vm_tau_s, F.clearance_push_ff_rate), (0.0, 0.0))
++
++    def test_smoothing_vm_lowpass(self):
++        g = self.g
++        self.smoothing(0.2, 0.0)
++        self.t = 10.0
++        self.assertEqual(g._stop_vm_b((0.0, 0.0), 1.0, 0.0), (0.0, 0.0))     # first sample = raw
++        self.t = 10.1
++        v = g._stop_vm_b((0.0, 1.0), 1.0, 0.0)           # camera (0, 1) -> world (-1, 0) -> body
++        self.assertAlmostEqual(math.hypot(*v), 0.1 / 0.3, places=6)          # one 0.1 s step
++        self.t = 10.7                                     # gap > 0.5 s: restarts at the measurement
++        self.assertAlmostEqual(math.hypot(*g._stop_vm_b((0.0, 1.0), 1.0, 0.0)), 1.0, places=6)
++        self.smoothing(0.0, 0.0)
++        self.t = 10.8
++        self.assertAlmostEqual(math.hypot(*g._stop_vm_b((0.0, 2.0), 1.0, 0.0)), 2.0, places=6)
++        self.assertIsNone(g._stop_vm_b(None, 1.0, 0.0))
++
++    def test_smoothing_push_ff_slew_deep_bypass_and_release(self):
++        g = self.g
++        self.smoothing(0.0, 0.6)
++        pre, tgt = (0.0, 0.0), (-0.2, 0.0)
++        self.t = 1.0
++        o = g._push_ff_shape(pre, tgt, True, False, [])           # first call: dt 0.02
++        self.assertAlmostEqual(o[0], -0.6 * 0.02, places=9)
++        self.t = 1.1
++        o = g._push_ff_shape(pre, tgt, True, False, [])           # then rate x dt
++        self.assertAlmostEqual(o[0], -0.012 - 0.06, places=9)
++        self.t = 1.2
++        o = g._push_ff_shape(pre, tgt, True, True, [])            # deep: immediate
++        self.assertAlmostEqual(o[0], -0.2, places=9)
++        self.t = 1.3                                              # release: decays, no step
++        o = g._push_ff_shape(pre, pre, False, False, [])
++        self.assertAlmostEqual(o[0], -0.2 + 0.06, places=6)
++        for k in range(10):
++            self.t += 0.1
++            o = g._push_ff_shape(pre, pre, False, False, [])
++        self.assertAlmostEqual(o[0], 0.0, places=9)
++        self.assertIsNone(g._push_boost)                          # fully released
++        self.smoothing(0.0, 0.0)                                  # off: pass-through, no state
++        self.assertEqual(g._push_ff_shape(pre, tgt, True, False, []), tgt)
++        self.assertIsNone(g._push_boost)
++
++    def test_smoothing_decaying_boost_never_points_toward_a_wall_in_slow_range(self):
++        g = self.g
++        self.smoothing(0.0, 0.6)
++        self.t = 2.0
++        g._push_ff_shape((0.0, 0.0), (0.2, 0.0), True, True, [])  # boost +0.2 x (deep: immediate)
++        self.t = 2.1
++        wall_ahead = [(0.5, (-1.0, 0.0))]                         # wall at +x within slow_m
++        self.assertEqual(g._push_ff_shape((0.0, 0.0), (0.0, 0.0), False, False, wall_ahead),
++                         (0.0, 0.0))                              # dropped at once
++        self.t = 2.0
++        g._push_ff_shape((0.0, 0.0), (0.2, 0.0), True, True, [])
++        self.t = 2.1
++        far = [(3.0, (-1.0, 0.0))]                                # beyond slow_m: ignored
++        self.assertAlmostEqual(g._push_ff_shape((0.0, 0.0), (0.0, 0.0), False, False, far)[0],
++                               0.2 - 0.06, places=6)
++
++    def test_smoothing_shallow_push_ramps_but_deep_push_is_immediate(self):
++        shallow = [('front', 0.39)]                               # 1 cm inside hard_m
++        raw = self._smoothed_one(shallow, 0.0, 0.0).velocity.x
++        slewed = self._smoothed_one(shallow, 0.2, 0.6).velocity.x
++        self.assertAlmostEqual(raw, -(1.2 * 0.01 + 0.5 * 0.1), places=6)
++        self.assertAlmostEqual(slewed, -0.6 * 0.02, places=6)    # first sample: rate x 0.02 s
++        deep = self._smoothed_one([('front', 0.30)], 0.2, 0.6).velocity.x
++        self.assertAlmostEqual(deep, -(1.2 * 0.10 + 0.5 * 0.1), places=6)   # unlatched r_push 0.40
++        later = self._smoothed_one(shallow, 0.2, 0.6, n=3).velocity.x      # keeps ramping up
++        self.assertLess(later, slewed)
++        self.assertGreater(later, -(1.2 * 0.06 + 0.5 * 0.1) - 1e-9)
++
++    def _smoothed_one(self, walls, tau, rate, vel_fwd=0.1, cmd_w=(0.0, 0.5), n=1):
++        """Stop-fix guard with the given smoothing settings; n steps of 0.05 s, FUEL velocity 0."""
++        self.setUp()
++        g = self.g
++        self.stopfix_on(True)
++        self.smoothing(tau, rate)
++        for _ in range(n):
++            self.t += 0.05
++            g.last_vision_time = g.last_range_time = rospy.Time.from_sec(self.t)
++            self.world_pose(0.0, 0.0, 1.5)
++            self.set_vel(vel_fwd, 0.0)
++            self.scan_pts(self.walls_body(walls))
++            g.fuel_cb(self.cmd(cmd_w[0], cmd_w[1], 1.5))
++        return self.all_sent[-1]
++
++    def test_smoothing_keeps_the_stopfix_minimum_distance(self):
++        """Same closed-loop model as the stop-fix test (MPC_XY_P 0.6, unseen drift toward the wall):
++        the minimum true distance with the smoothing is not below the stop fix alone (sim 0.360
++        at 0.10 m/s; before the stop fix 0.282), with and without EKF velocity noise."""
++        fuel = lambda p: ((p[0] + 0.3, p[1] + 0.9), (0.0, 0.0))
++        walls = lambda p: [('front', 0.67 - p[1]), ('left', 0.58 + p[0])]
++        for drift, vn in ((0.10, 0.0), (0.10, 0.05), (0.15, 0.0), (0.20, 0.05)):
++            res = {}
++            for sm in (False, True):
++                self.setUp()
++                self.stopfix_on(True)
++                if sm:
++                    self.smoothing(0.2, 0.6)
++                else:
++                    self.smoothing(0.0, 0.0)
++                res[sm] = self.closed_loop_drift(fuel, walls, 700, drift, vnoise=vn)
++            self.assertGreater(res[True], res[False] - 0.005, msg='drift %.2f vn %.2f %r' % (
++                drift, vn, res))
++            if drift == 0.10:
++                self.assertGreater(res[True], 0.34)
++
++    # -- 2026-11-23 outlimit: clr.OutputLimiter2 as the last horizontal stage -------------------
++    def outlim(self, rate=0.8, jerk=1.5):
++        self.g.clearance_out_rate, self.g.clearance_out_jerk = rate, jerk
++
++    def test_outlimit_shipped_config(self):
++        import yaml
++        with open(self.GUARD_YAML) as fh:
++            cfg = yaml.safe_load(fh)['flight_envelope_guard']
++        with open(self.MISSION_YAML) as fh:
++            cl = yaml.safe_load(fh)['nidar']['guard']['clearance']
++        self.assertEqual((cfg['clearance_out_rate'], cfg['clearance_out_jerk']), (0.8, 1.5))
++        for k in ('out_rate', 'out_jerk'):
++            self.assertEqual(cl[k], cfg['clearance_' + k], msg=k)
++            self.assertIn('clearance_' + k, feg.FlightEnvelopeGuard._STOP_PARAMS)
++        F = feg.FlightEnvelopeGuard                              # class defaults: off
++        self.assertEqual((F.clearance_out_rate, F.clearance_out_jerk), (0.0, 0.0))
++        # wall thresholds untouched
++        self.assertEqual((cfg['clearance_hard_m'], cfg['clearance_slow_m']), (0.4, 0.85))
++        self.assertEqual(cfg['clearance_pos_stop_margin_m'], 0.0)
++
++    def _ol_fly(self, vel_fn, walls_fn, n, meas_fn=None, dt=0.008, state=True, record=None):
++        """Scripted (open-loop) flight at the origin, yaw 0: FUEL velocity vel_fn(i) (world xy),
++        walls_fn(i) body walls, measured velocity meas_fn(i) (world xy). Returns sent world
++        (v, a) arrays. record: list that gets the _limit_out inputs / outputs per tick."""
++        g = self.g
++        if state:
++            self.state()
++        if record is not None:
++            orig = g._limit_out
++
++            def spy(vx, vy, ax, ay, walls, landing, brake=(0.0, 0.0)):
++                out = orig(vx, vy, ax, ay, walls, landing, brake)
++                record.append(dict(ref=(vx, vy, ax, ay), walls=list(walls), brake=brake,
++                                   out=out, on=g.out_lim_time is not None))
++                return out
++            g._limit_out = spy
++        vs, as_ = [], []
++        for i in range(n):
++            self.t += dt
++            g.last_vision_time = g.last_range_time = rospy.Time.from_sec(self.t)
++            self.world_pose(0.0, 0.0, 1.5)
++            mv = meas_fn(i) if meas_fn else (0.0, 0.0)
++            self.set_vel(mv[1], -mv[0])
++            if i % 12 == 0:
++                self.scan_pts(self.walls_body(walls_fn(i)))
++            vf = vel_fn(i)
++            m = self.cmd(0.4 * vf[0], 0.4 * vf[1], 1.5)
++            m.velocity.x, m.velocity.y = vf[1], -vf[0]
++            g.fuel_cb(m)
++            t = self.all_sent[-1]
++            vs.append((-t.velocity.y, t.velocity.x))
++            as_.append((-t.acceleration_or_force.y, t.acceleration_or_force.x))
++        return np.array(vs), np.array(as_)
++
++    def test_outlimit_bounds_accel_and_jerk_in_free_space(self):
++        self.stopfix_on(True)
++        self.outlim(0.8, 1.5)
++        step = lambda i: (0.0, 0.0) if i < 5 else ((0.0, 0.6) if i < 250 else (0.4, 0.2))
++        rec = []
++        v, a = self._ol_fly(step, lambda i: [('front', 3.0)], 600, record=rec)
++        self.assertTrue(all(r['on'] and not r['walls'] for r in rec))   # free space, no bypass
++        dv = np.diff(v, axis=0) / 0.008
++        da = np.diff(a, axis=0) / 0.008
++        self.assertLessEqual(np.hypot(*dv.T).max(), 0.8 + 1e-6)
++        self.assertLessEqual(np.hypot(*da.T).max(), 1.5 + 1e-6)
++        # accel FF sent = the limiter's accel (consistent with the sent velocity; the only
++        # mismatch is the tick a step is clipped at its target, < 0.1 m/s^2)
++        self.assertLess(np.abs(dv - a[1:]).max(), 0.1)
++        self.assertLess(np.abs(dv - a[1:]).mean(), 0.005)
++        self.assertAlmostEqual(v[249, 1], 0.6, places=3)
++        self.assertAlmostEqual(v[-1, 0], 0.4, places=3)
++        self.assertAlmostEqual(v[-1, 1], 0.2, places=3)
++        self.setUp()                                            # off: the step goes out at once
++        self.stopfix_on(True)
++        self.outlim(0.0, 0.0)
++        v0, _ = self._ol_fly(step, lambda i: [('front', 3.0)], 260)
++        self.assertGreater(np.hypot(*(np.diff(v0, axis=0) / 0.008).T).max(), 5.0)
++
++    def _ol_scene(self):
++        """Approach and contact sequence: cruise toward a front wall that comes closer (slow
++        range, cap, shallow and deep PUSH), with the vehicle measured moving toward it."""
++        dist = lambda i: max(0.28, 3.0 - 0.006 * i)
++        vel = lambda i: (0.15 * math.sin(i * 0.02), 0.5)                # mostly toward the wall
++        meas = lambda i: (0.0, 0.35 if 300 < i < 480 else 0.1)
++        walls = lambda i: [('front', dist(i)), ('left', 0.75)]
++        return vel, walls, meas, 520
++
++    def test_outlimit_disabled_is_identical_to_before(self):
++        """clearance_out_rate 0 (class default): every published field equals the guard with the
++        limiter stage removed altogether."""
++        vel, walls, meas, n = self._ol_scene()
++        msgs = {}
++        for variant in ('off', 'removed'):
++            self.setUp()
++            self.stopfix_on(True)
++            self.outlim(0.0, 1.5)
++            if variant == 'removed':
++                self.g._limit_out = lambda vx, vy, ax, ay, w, l, b=(0.0, 0.0): (vx, vy, ax, ay)
++            self._ol_fly(vel, walls, n, meas)
++            msgs[variant] = [(m.position.x, m.position.y, m.position.z, m.velocity.x, m.velocity.y,
++                              m.velocity.z, m.acceleration_or_force.x, m.acceleration_or_force.y,
++                              m.acceleration_or_force.z, m.type_mask, m.yaw)
++                             for m in self.all_sent]
++        self.assertEqual(len(msgs['off']), n)
++        self.assertEqual(msgs['off'], msgs['removed'])
++        self.assertIsNone(self.g.out_lim_time)
++
++    def test_outlimit_protective_bypass_in_the_guard(self):
++        """Every tick of an approach (slow range -> cap -> PUSH, measured motion toward the wall so
++        the brake acts): the sent velocity is never more toward any wall than the guard's own
++        (floored at 0 unless deep PUSH), the brake is added in full, and the tick the cap engages
++        goes out at once."""
++        vel, walls, meas, n = self._ol_scene()
++        self.stopfix_on(True)
++        self.outlim(0.8, 1.5)
++        rec = []
++        self._ol_fly(vel, walls, n, meas, record=rec)
++        on = [r for r in rec if r['on']]
++        self.assertGreater(len(on), n - 5)
++        n_wall = n_deep = n_brake = 0
++        for r in on:
++            vx, vy, ax, ay = r['ref']
++            ox, oy, oax, oay = r['out']
++            bx, by = r['brake']
++            n_brake += math.hypot(bx, by) > 1e-3
++            for nn, deep in r['walls']:
++                n_wall += 1
++                n_deep += deep
++                tv, ov = -(vx * nn[0] + vy * nn[1]), -(ox * nn[0] + oy * nn[1])
++                self.assertLessEqual(ov, (tv if deep else max(tv, 0.0)) + 1e-9)
++                # accel without the brake obeys the same rule (unfloored while moving toward);
++                # the brake itself is never reduced
++                ta = -((ax - bx) * nn[0] + (ay - by) * nn[1])
++                oa = -((oax - bx) * nn[0] + (oay - by) * nn[1])
++                self.assertLessEqual(oa, (ta if (deep or ov > 1e-6) else max(ta, 0.0)) + 1e-9)
++        self.assertGreater(n_wall, 100)
++        self.assertGreater(n_deep, 5)
++        self.assertGreater(n_brake, 5)
++        # the first tick with the front wall within slow_m whose cap binds: sent toward speed is
++        # the guard's capped one on that very tick
++        first = next(r for r in on if any(nn[1] < -0.9 for nn, _ in r['walls'])
++                     and r['ref'][1] < 0.5 - 1e-3)
++        self.assertLessEqual(first['out'][1], first['ref'][1] + 1e-9)
++
++    def test_outlimit_resets(self):
++        g = self.g
++        self.stopfix_on(True)
++        self.outlim(0.8, 1.5)
++        far = lambda i: [('front', 3.0)]
++        self._ol_fly(lambda i: (0.0, 0.5), far, 300)          # settled at 0.5 m/s
++        self.assertIsNotNone(g.out_lim_time)
++        # (1) mode change -> restart: the next command goes out unchanged (0 m/s at once)
++        self.state(mode='POSCTL')
++        self.assertIsNone(g.out_lim_time)
++        v, _ = self._ol_fly(lambda i: (0.0, 0.0), far, 1)       # _ol_fly sets OFFBOARD again
++        self.assertAlmostEqual(v[-1, 1], 0.0, places=9)
++        v, _ = self._ol_fly(lambda i: (0.0, 0.5), far, 2)
++        self.assertLess(v[-1, 1], 0.05)                          # smoothing again afterwards
++        # (2) a gap > 0.5 s -> restart
++        self.t += 0.6
++        v, _ = self._ol_fly(lambda i: (0.3, 0.0), far, 1, state=False)
++        self.assertAlmostEqual(v[-1, 0], 0.3, places=9)
++        # (3) landing: pass-through, limiter idle, accel FF zero
++        g.landing_cb(SimpleNamespace(data=True))
++        self.assertIsNone(g.out_lim_time)
++        v, a = self._ol_fly(lambda i: (0.0, 0.2), far, 3, state=False)
++        self.assertIsNone(g.out_lim_time)
++        self.assertAlmostEqual(v[-1, 1], 0.2, places=9)
++        self.assertEqual(tuple(a[-1]), (0.0, 0.0))
++        g.landing_cb(SimpleNamespace(data=False))
++        # (4) a hold published by timer_cb (command gap) -> restart
++        self._ol_fly(lambda i: (0.0, 0.5), far, 50, state=False)
++        self.assertIsNotNone(g.out_lim_time)
++        self.t += 0.3                                            # > ff_fresh_s, < 2 s
++        self._in_tick = True
++        g.timer_cb(None)
++        self._in_tick = False
++        self.assertIsNone(g.out_lim_time)
++        # (5) not OFFBOARD at all: pass-through
++        self.state(mode='POSCTL')
++        g.current_state.mode = 'POSCTL'
++        v, _ = self._ol_fly(lambda i: (0.0, 0.2), far, 2, state=False)
++        self.assertAlmostEqual(v[-1, 1], 0.2, places=9)
++        self.assertIsNone(g.out_lim_time)
++
++    def test_outlimit_closed_loop_min_distance_and_jerk(self):
++        """PX4-like closed loop (closed_loop: MPC_XY_P 0.95, vel P 1.8, 25 deg tilt) and the stop
++        fix drift loop (MPC_XY_P 0.6, unseen drift): the minimum true wall distance with the
++        limiter is not below the one without (within 5 mm). (Near walls the protective bypass
++        dominates, so this test does not claim a jerk reduction; see the offline replay.)"""
++        def jrms(sent_v):
++            j = np.diff(sent_v, n=2, axis=0) / 0.01 ** 2
++            return float(np.sqrt(np.mean(np.sum(j ** 2, axis=1))))
++        cases = [
++            (lambda t, p: ((p[0], p[1] + 0.6), (0.0, 0.5)), lambda p: [('front', 1.6 - p[1])], 500),
++            (lambda t, p: ((p[0] + 0.3, p[1] + 0.6), (0.3, 0.5)),
++             lambda p: [('front', 1.6 - p[1]), ('left', 0.7 + p[0])], 500),
++        ]
++        for k, (fuel, walls, steps) in enumerate(cases):
++            res = {}
++            for on in (False, True):
++                self.setUp()
++                self.stopfix_on(True)
++                self.outlim(0.8 if on else 0.0, 1.5)
++                self.state()
++                vrec = []
++                g = self.g
++                orig = g._limit_out
++
++                def spy(*a, **kw):
++                    out = orig(*a, **kw)
++                    vrec.append(out[:2])
++                    return out
++                g._limit_out = spy
++                r = self.closed_loop(fuel, walls, (0.0, 0.0), steps, vnoise=0.03)
++                res[on] = (r['dmin'], jrms(np.array(vrec)))
++            self.assertGreater(res[True][0], res[False][0] - 0.005, msg='case %d %r' % (k, res))
++            self.assertGreater(res[True][0], 0.30, msg='case %d %r' % (k, res))
++        fuel = lambda p: ((p[0] + 0.3, p[1] + 0.9), (0.0, 0.0))
++        walls = lambda p: [('front', 0.67 - p[1]), ('left', 0.58 + p[0])]
++        for drift, vn in ((0.10, 0.0), (0.10, 0.05), (0.20, 0.05)):
++            res = {}
++            for on in (False, True):
++                self.setUp()
++                self.stopfix_on(True)
++                self.outlim(0.8 if on else 0.0, 1.5)
++                self.state()
++                res[on] = self.closed_loop_drift(fuel, walls, 700, drift, vnoise=vn)
++            self.assertGreater(res[True], res[False] - 0.005, msg='drift %.2f %r' % (drift, res))
++
++
+ if __name__ == '__main__':
+     unittest.main()

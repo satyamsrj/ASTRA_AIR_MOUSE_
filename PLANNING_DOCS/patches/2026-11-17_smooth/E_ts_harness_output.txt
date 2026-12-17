@@ -1,0 +1,10 @@
+-- spline 0.72 m/s for 1.5 s, ramp to 0.30 m/s, 90 deg turn (R 1 m) from s = 2 m --
+A (velocity cap only)              max|v_ff| 0.660  max pos-speed 0.720  max|dv|/tick 0.0042  pos/vel mismatch 0.0006 m/tick  PX4 v_ff+P*err max 0.744 m/s  lag max 0.000 end 0.000 m
+E (position-consistent cap)        max|v_ff| 0.660  max pos-speed 0.662  max|dv|/tick 0.0070  pos/vel mismatch 0.0000 m/tick  PX4 v_ff+P*err max 0.661 m/s  lag max 0.094 end 0.000 m
+A, hand-over 1.0/1.2 s             max|v_ff| 0.660  max pos-speed 0.720  max|dv|/tick 0.0042  pos/vel mismatch 0.0006 m/tick  PX4 v_ff+P*err max 0.744 m/s  lag max 0.000 end 0.000 m
+E, hand-over 1.0/1.2 s             max|v_ff| 0.660  max pos-speed 0.662  max|dv|/tick 0.0070  pos/vel mismatch 0.0000 m/tick  PX4 v_ff+P*err max 0.661 m/s  lag max 0.094 end 0.000 m
+-- spline 0.85 m/s for 1.5 s, ramp to 0.30 m/s, 90 deg turn (R 1 m) from s = 2 m --
+A (velocity cap only)              max|v_ff| 0.660  max pos-speed 0.850  max|dv|/tick 0.0055  pos/vel mismatch 0.0019 m/tick  PX4 v_ff+P*err max 0.945 m/s  lag max 0.000 end 0.000 m
+E (position-consistent cap)        max|v_ff| 0.660  max pos-speed 0.792  max|dv|/tick 0.0085  pos/vel mismatch 0.0013 m/tick  PX4 v_ff+P*err max 0.678 m/s  lag max 0.300 end 0.000 m
+A, hand-over 1.0/1.2 s             max|v_ff| 0.660  max pos-speed 0.850  max|dv|/tick 0.0055  pos/vel mismatch 0.0019 m/tick  PX4 v_ff+P*err max 0.945 m/s  lag max 0.000 end 0.000 m
+E, hand-over 1.0/1.2 s             max|v_ff| 0.660  max pos-speed 0.792  max|dv|/tick 0.0085  pos/vel mismatch 0.0013 m/tick  PX4 v_ff+P*err max 0.678 m/s  lag max 0.300 end 0.000 m

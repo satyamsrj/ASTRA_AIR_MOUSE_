@@ -1,0 +1,10 @@
+--- simulation/PX4-Autopilot-v1.16.2/ROMFS/px4fmu_common/init.d-posix/airframes/CMakeLists.txt	2026-11-06 17:53:18.000000000 +0000
++++ /home/developer/NIDAR/simulation/PX4-Autopilot-v1.16.2/ROMFS/px4fmu_common/init.d-posix/airframes/CMakeLists.txt	2026-11-20 19:27:55.089846992 +0000
+@@ -41,6 +41,7 @@
+ 	1026_gazebo-classic_x500_mid360
+ 	1027_gazebo-classic_x500_airy96
+ 	1028_gazebo-classic_x500_jt128
++	1029_gazebo-classic_f450_mid360
+ 	1013_gazebo-classic_iris_vision
+ 	1013_gazebo-classic_iris_vision.post
+ 	1015_gazebo-classic_iris_depth_camera

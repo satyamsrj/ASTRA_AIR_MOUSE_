@@ -1,0 +1,39 @@
+corridor 1.6 m, path 0.45 m off wall dist0 0.5 ld_dist   10 | wall min 0.470 mean 0.676 m | dur 2.94 s vmax 0.69 end off 1.20 m
+corridor 1.6 m, path 0.45 m off wall dist0 0.6 ld_dist   10 | wall min 0.473 mean 0.704 m | dur 4.73 s vmax 0.73 end off 0.35 m
+corridor 1.6 m, path 0.45 m off wall dist0 0.6 ld_dist   15 | wall min 0.484 mean 0.708 m | dur 3.79 s vmax 0.68 end off 0.77 m
+corridor 1.6 m, path 0.45 m off wall dist0 0.6 ld_dist   20 | wall min 0.491 mean 0.724 m | dur 4.87 s vmax 0.71 end off 0.35 m
+corridor 1.6 m, path 0.45 m off wall dist0 0.7 ld_dist   20 | wall min 0.498 mean 0.731 m | dur 4.92 s vmax 0.70 end off 0.35 m
+corridor 1.6 m, path 0.45 m off wall dist0 0.5 ld_dist   20 | wall min 0.484 mean 0.712 m | dur 4.76 s vmax 0.73 end off 0.35 m
+corridor 2.0 m, path 0.50 m off wall dist0 0.5 ld_dist   10 | wall min 0.518 mean 0.770 m | dur 2.73 s vmax 0.74 end off 1.41 m
+corridor 2.0 m, path 0.50 m off wall dist0 0.6 ld_dist   10 | wall min 0.522 mean 0.803 m | dur 3.10 s vmax 0.71 end off 1.19 m
+corridor 2.0 m, path 0.50 m off wall dist0 0.6 ld_dist   15 | wall min 0.530 mean 0.821 m | dur 3.39 s vmax 0.68 end off 1.05 m
+corridor 2.0 m, path 0.50 m off wall dist0 0.6 ld_dist   20 | wall min 0.538 mean 0.836 m | dur 3.71 s vmax 0.68 end off 0.91 m
+corridor 2.0 m, path 0.50 m off wall dist0 0.7 ld_dist   20 | wall min 0.544 mean 0.871 m | dur 5.08 s vmax 0.65 end off 0.50 m
+corridor 2.0 m, path 0.50 m off wall dist0 0.5 ld_dist   20 | wall min 0.531 mean 0.798 m | dur 3.13 s vmax 0.71 end off 1.21 m
+corridor 1.2 m, centred path       dist0 0.5 ld_dist   10 | wall min 0.600 mean 0.600 m | dur 2.13 s vmax 0.70 end off 1.64 m
+corridor 1.2 m, centred path       dist0 0.6 ld_dist   10 | wall min 0.600 mean 0.600 m | dur 2.13 s vmax 0.70 end off 1.64 m
+corridor 1.2 m, centred path       dist0 0.6 ld_dist   15 | wall min 0.600 mean 0.600 m | dur 2.13 s vmax 0.70 end off 1.64 m
+corridor 1.2 m, centred path       dist0 0.6 ld_dist   20 | wall min 0.600 mean 0.600 m | dur 2.13 s vmax 0.70 end off 1.64 m
+corridor 1.2 m, centred path       dist0 0.7 ld_dist   20 | wall min 0.600 mean 0.600 m | dur 2.13 s vmax 0.70 end off 1.64 m
+corridor 1.2 m, centred path       dist0 0.5 ld_dist   20 | wall min 0.600 mean 0.600 m | dur 2.13 s vmax 0.70 end off 1.64 m
+door 1.0 m, diagonal through it    dist0 0.5 ld_dist   10 | wall min 0.471 mean 0.940 m | dur 6.07 s vmax 0.67 end off 0.04 m
+door 1.0 m, diagonal through it    dist0 0.6 ld_dist   10 | wall min 0.464 mean 0.976 m | dur 6.01 s vmax 0.71 end off 0.07 m
+door 1.0 m, diagonal through it    dist0 0.6 ld_dist   15 | wall min 0.455 mean 0.972 m | dur 5.02 s vmax 0.82 end off 0.20 m
+door 1.0 m, diagonal through it    dist0 0.6 ld_dist   20 | wall min 0.488 mean 1.113 m | dur 5.54 s vmax 0.83 end off 0.89 m
+door 1.0 m, diagonal through it    dist0 0.7 ld_dist   20 | wall min 0.493 mean 1.171 m | dur 5.56 s vmax 0.90 end off 1.06 m
+door 1.0 m, diagonal through it    dist0 0.5 ld_dist   20 | wall min 0.472 mean 0.934 m | dur 6.21 s vmax 0.65 end off 0.04 m
+door 0.9 m, straight through it    dist0 0.5 ld_dist   10 | wall min 0.450 mean 0.992 m | dur 5.18 s vmax 0.70 end off 0.15 m
+door 0.9 m, straight through it    dist0 0.6 ld_dist   10 | wall min 0.450 mean 1.117 m | dur 5.33 s vmax 0.77 end off 0.68 m
+door 0.9 m, straight through it    dist0 0.6 ld_dist   15 | wall min 0.450 mean 1.013 m | dur 5.30 s vmax 0.75 end off 0.02 m
+door 0.9 m, straight through it    dist0 0.6 ld_dist   20 | wall min 0.450 mean 1.082 m | dur 4.96 s vmax 0.82 end off 0.47 m
+door 0.9 m, straight through it    dist0 0.7 ld_dist   20 | wall min 0.450 mean 1.033 m | dur 5.30 s vmax 0.78 end off 0.04 m
+door 0.9 m, straight through it    dist0 0.5 ld_dist   20 | wall min 0.450 mean 1.122 m | dur 5.34 s vmax 0.78 end off 0.69 m
+corner 1.6 m, cut inner corner     dist0 0.5 ld_dist   10 | wall min 0.792 mean 0.809 m | dur 6.05 s vmax 0.81 end off 1.81 m
+corner 1.6 m, cut inner corner     dist0 0.6 ld_dist   10 | wall min 0.789 mean 0.801 m | dur 8.84 s vmax 0.92 end off 0.25 m
+corner 1.6 m, cut inner corner     dist0 0.6 ld_dist   15 | wall min 0.793 mean 0.813 m | dur 10.29 s vmax 0.80 end off 0.20 m
+corner 1.6 m, cut inner corner     dist0 0.6 ld_dist   20 | wall min 0.788 mean 0.810 m | dur 11.54 s vmax 0.68 end off 0.17 m
+corner 1.6 m, cut inner corner     dist0 0.7 ld_dist   20 | wall min 0.788 mean 0.807 m | dur 10.25 s vmax 0.76 end off 0.09 m
+corner 1.6 m, cut inner corner     dist0 0.5 ld_dist   20 | wall min 0.787 mean 0.803 m | dur 9.20 s vmax 0.96 end off 0.27 m
+pass-through, start 0.0 m/s: speed at the view: end-on-view 0.00 m/s (dur 0.05 s, ends 1.20 m short), pass-through 0.77 m/s (dur 1.71 s, vmax 0.77)
+pass-through, start 0.2 m/s: speed at the view: end-on-view 0.21 m/s (dur 0.06 s, ends 1.19 m short), pass-through 0.81 m/s (dur 1.63 s, vmax 0.81)
+pass-through, start 0.5 m/s: speed at the view: end-on-view 0.51 m/s (dur 0.11 s, ends 1.14 m short), pass-through 0.79 m/s (dur 1.58 s, vmax 0.80)

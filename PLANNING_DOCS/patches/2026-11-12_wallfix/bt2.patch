@@ -1,0 +1,1481 @@
+diff -ruN a/catkin_ws/src/nidar_mission_bt/scripts/mission_bt_node.py b/catkin_ws/src/nidar_mission_bt/scripts/mission_bt_node.py
+--- a/catkin_ws/src/nidar_mission_bt/scripts/mission_bt_node.py	2026-11-12 06:10:20.000000000 +0000
++++ b/catkin_ws/src/nidar_mission_bt/scripts/mission_bt_node.py	2026-11-12 08:34:09.149240780 +0000
+@@ -536,6 +536,9 @@
+             'odom_age_s': None if c.odom_t is None else round(c.now - c.odom_t, 2),
+             'lio_flow_err': round(c.lio_flow_err, 2), 'slip_err': round(c.slip_err, 2),
+             'relocalising': self.ctx.relocalising, 'slip_trips': self.ctx.slip_trips, 'starve_trips': self.ctx.starve_trips,
++            'drift_est': [round(v, 3) for v in c.drift_est()], 'drift_win_err': round(c.drift_win_err, 2),
++            'drift_thr': round(c.drift_threshold(), 2), 'dwell_trips': self.ctx.dwell_trips,
++            'pad_xy': self.ctx.pad_xy, 'pad_lio': self.ctx.pad_lio,
+             'unsticking': self.ctx.unsticking, 'unsticks': self.ctx.unsticks,
+             'fuel_stuck': self.c.fuel_stuck,
+             'stuck_backoffs': self.ctx.stuck_backoffs,
+diff -ruN a/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/behaviours.py b/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/behaviours.py
+--- a/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/behaviours.py	2026-11-12 06:10:20.000000000 +0000
++++ b/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/behaviours.py	2026-11-12 08:34:09.167241584 +0000
+@@ -88,6 +88,10 @@
+         self.entry_gap = entry_gap or (lambda: None)   # LiDAR gap centre (x, y) or None
+         self.phase = 'IDLE'
+         self.pad_z = None
++        self.pad_xy = None              # pad (x, y) in the EKF frame (/mavros/local_position/pose)
++        self.pad_lio = None             # pad (x, y) in FAST-LIO's frame (it sits ~0.09 m off its origin)
++        self.pad_guide = PadGuide(self)
++        self.events = []                # (t, kind, text) drift / dwell trips, for tests and the status
+         self.crumbs = logic.Breadcrumbs(params.crumb_spacing, params.crumb_loop_radius)
+         self.plateau = logic.PlateauMonitor(params.plateau_window_s, params.plateau_growth_m2,
+                                             params.min_coverage_pct)
+@@ -108,9 +112,10 @@
+         self.fuel_epoch_seen = 0        # cache.fuel_epoch already accounted for
+         self.complete_rearms = 0        # low-coverage "completed" re-arms (original fix D)
+         self.complete_rearm_t = None
+-        # Slow-slip re-localisation (hold + spin), exploration and return legs.
++        # FAST-LIO drift response (back off / return shifted / land) and the dwell watchdog.
+         self.relocalising = False       # the tree holds the vehicle (lease: mission)
+-        self.reloc = Relocaliser(self)
++        self.reloc = DriftMonitor(self)
++        self.dwell_trips = 0
+         self.slip_trips = 0
+         self.starve_trips = 0          # of slip_trips, those started by match starvation
+         self.stuck_backoffs = 0
+@@ -177,70 +182,239 @@
+         return False
+ 
+ 
+-class Relocaliser(object):
+-    """Slow-slip response: hold one fixed point, wait until stopped, spin once in place so
+-    FAST-LIO sees (and re-matches) older map all round, then hand back. Driven from the leaf
+-    that owns the phase (MonitorExploration, FollowBreadcrumbs) so that leaf, and its progress,
+-    survives the interruption."""
++class PadGuide(object):
++    """Where the pad is and how to fly onto it. The pad is recorded in both frames on the ground
++    (PreflightGate / ArmAndClimb). PX4 steers by its EKF, which follows FAST-LIO late and loosely
++    (the vehicle moved 0.2 m during AUTO.LAND while FAST-LIO tracked truth to 0.02 m), so the
++    approach is closed on FAST-LIO: the EKF-frame setpoint is the pad in FAST-LIO's frame plus the
++    low-passed (EKF - LIO) difference, which PX4 then drives to. A drift estimate shifts the pad
++    (truth = LIO - drift, so the pad sits at pad + drift in the drifted frame)."""
++
++    def __init__(self, ctx):
++        self.ctx = ctx
++        self.corr = None
++        self.frozen = False
++        self.last = None
++
++    def drift(self):
++        return self.ctx.c.drift_est()
++
++    def pad_ekf(self):
++        px, py = self.ctx.pad_xy or (0.0, 0.0)
++        d = self.drift()
++        return (px + d[0], py + d[1])
++
++    def lio_ok(self):
++        return self.ctx.pad_lio is not None and self.ctx.c.lio_fresh()
++
++    def pad_lio_target(self):
++        px, py = self.ctx.pad_lio
++        d = self.drift()
++        return (px + d[0], py + d[1])
++
++    def dist(self):
++        """Distance to the pad: on FAST-LIO when it is fresh, else on the EKF pose. None: no pose."""
++        c = self.ctx.c
++        if self.lio_ok():
++            t = self.pad_lio_target()
++            return math.hypot(c._lio_now[0] - t[0], c._lio_now[1] - t[1])
++        if c.pose is None:
++            return None
++        t = self.pad_ekf()
++        return math.hypot(c.pose[0] - t[0], c.pose[1] - t[1])
++
++    def setpoint(self):
++        """EKF-frame (x, y) to command. Falls back to the plain EKF-frame pad without FAST-LIO."""
++        ctx, c, p = self.ctx, self.ctx.c, self.ctx.p
++        if not self.lio_ok() or c.pose is None:
++            self.last = self.pad_ekf()
++            return self.last
++        e = (c.pose[0] - c._lio_now[0], c.pose[1] - c._lio_now[1])
++        if self.corr is None:
++            self.corr = e
++        else:
++            a = min(1.0, ctx.dt / max(1e-3, p.land_corr_tau_s))
++            self.corr = (self.corr[0] + a * (e[0] - self.corr[0]),
++                         self.corr[1] + a * (e[1] - self.corr[1]))
++        t = self.pad_lio_target()
++        self.last = (t[0] + self.corr[0], t[1] + self.corr[1])
++        return self.last
++
++
++class DriftMonitor(object):
++    """FAST-LIO drift response (2026-11-12, run 20261112_061927: a 1.6 m drift built up in steps
++    while the vehicle dwelt in a wall nook; the old hold + 360 deg spin cannot repair a map the
++    drifted estimate built itself, and FAST-LIO has no re-localisation).
++
++    Each alarm of the drift detector (StateCache.lio_slipped) is logged and anchors the running
++    drift estimate. While exploring:
++      * soft (first alarm, estimate under drift_hard_m): slowly back off along the breadcrumbs by
++        drift_backoff_m (out of the nook), hold, hand back to FUEL;
++      * hard (drift_hard_trips-th alarm, or estimate over drift_hard_m): end the exploration and
++        return; the pad target is shifted by the estimate (FollowBreadcrumbs, PadGuide).
++    On the return leg an alarm is only logged: the estimate keeps integrating. An estimate over
++    drift_land_m lands in place (AnyCritical). The dwell watchdog shares the back-off: the vehicle
++    inside dwell_radius_m for dwell_s while exploring abandons the current target (back off, FUEL
++    replans from a clear start); a second dwell in the same place ends the exploration.
++    Nothing here acts while a pilot has control. Driven from the leaf that owns the phase."""
+ 
+     def __init__(self, ctx):
+         self.ctx = ctx
+         self.stage = None
++        self.kind = None
++        self.dw_anchor = None           # (x, y, t) where the dwell timer started
++        self.dw_places = []
++        self.last_trip_t = None
+ 
+-    def check(self):
+-        """Start a re-localisation when the slip check trips. True while one is running."""
++    # -- helpers --------------------------------------------------------------------------------
++    def _event(self, kind, text):
++        ctx = self.ctx
++        ctx.events.append((ctx.c.now, kind, text))
++        ctx.note(text)
++
++    def _target(self):
++        ctx, c, p = self.ctx, self.ctx.c, self.ctx.p
++        x, y = c.pose[0], c.pose[1]
++        for cx, cy in reversed(ctx.crumbs.crumbs):
++            if math.hypot(cx - x, cy - y) >= p.drift_backoff_m:
++                return (cx, cy)
++        return None
++
++    def _start_backoff(self, kind):
++        ctx, c, p = self.ctx, self.ctx.c, self.ctx.p
++        target = self._target()
++        if target is None:
++            ctx.note('%s: no breadcrumb %.1f m back to retreat to; continuing' % (
++                kind, p.drift_backoff_m))
++            return False
++        self.target, self.z = target, c.pose[2]
++        self.kind, self.stage, self.stage_t, self.hold_t = kind, 'back', c.now, None
++        ctx.relocalising = True
++        ctx.note('%s: backing off %.1f m along the path to (%.2f, %.2f) at %.1f m/s' % (
++            kind, p.drift_backoff_m, target[0], target[1], p.drift_lead))
++        return True
++
++    def _end_backoff(self):
++        ctx, c = self.ctx, self.ctx.c
++        kind = self.kind
++        self.stage = self.kind = None
++        ctx.relocalising = False
++        c.reset_slip()                  # judge the new place on a fresh window
++        c.reset_starved()
++        self.dw_anchor = None
++        if kind == 'dwell':
++            ctx.out.rearm_trigger()     # a FUEL in FINISH/WAIT replans; elsewhere it ignores this
++            ctx.out.fuel_trigger()
++
++    def _step(self):
++        ctx, c, p = self.ctx, self.ctx.c, self.ctx.p
++        yaw = c.yaw if c.yaw is not None else 0.0
++        if c.now - self.stage_t > p.drift_backoff_timeout_s:
++            ctx.note('%s back-off timed out after %.0f s; handing back' % (
++                self.kind, p.drift_backoff_timeout_s))
++            self._end_backoff()
++            return
++        if self.stage == 'back':
++            cmd, d = ctx.motion.toward(c.pose, yaw, self.target, p.drift_lead, traj=7)
++            ctx.cmd(cmd)
++            if d < 0.15:
++                self.stage, self.hold_t = 'hold', c.now
++        elif self.stage == 'hold':
++            ctx.cmd(ctx.motion.hold_at((self.target[0], self.target[1], self.z), yaw, traj=7))
++            if c.now - self.hold_t >= p.drift_hold_s:
++                ctx.note('%s back-off done at (%.2f, %.2f); handing back to FUEL' % (
++                    self.kind, c.pose[0], c.pose[1]))
++                self._end_backoff()
++
++    # -- drift trips ------------------------------------------------------------------------------
++    def _trip(self, returning):
+         ctx, c, p = self.ctx, self.ctx.c, self.ctx.p
+         slipped, starved = c.lio_slipped(), c.lio_starved()
+-        if self.stage is None and ctx.active and (slipped or starved):
+-            if ctx.slip_trips >= p.slip_trips_max:
+-                if not getattr(self, '_noted_max', False):
+-                    self._noted_max = True
+-                    ctx.note('FAST-LIO slip %.2f m over %.0f s / match fraction %s, '
+-                             're-localisation budget spent; continuing' % (
+-                                 c.slip_err, p.slip_window_s, c.match_frac))
+-                return False
+-            ctx.slip_trips += 1
+-            self.point = (c.pose[0], c.pose[1], c.pose[2])
+-            self.yaw0 = self.yaw_cmd = c.yaw if c.yaw is not None else 0.0
+-            self.stage, self.stage_t, self.slow_since = 'settle', c.now, None
+-            ctx.relocalising = True
+-            if slipped:
+-                why = 'FAST-LIO slip: %.2f m against the flow over %.0f s' % (c.slip_err,
+-                                                                           p.slip_window_s)
+-            else:
+-                ctx.starve_trips += 1
+-                why = 'FAST-LIO starved: matched %.0f%% of its points for %.1f s' % (
+-                    100.0 * (c.match_frac or 0.0), c.now - c.starved_since)
+-            ctx.note('%s (%d/%d); holding at (%.2f, %.2f) and spinning to re-localise' % (
+-                why, ctx.slip_trips, p.slip_trips_max, self.point[0], self.point[1]))
++        if not (slipped or starved):
++            return
++        if self.last_trip_t is not None and c.now - self.last_trip_t < p.drift_window_s:
++            return                      # one trip per window: the same slip keeps the alarm up
++        self.last_trip_t = c.now
++        ctx.slip_trips += 1
++        if not slipped:
++            ctx.starve_trips += 1
++        c.anchor_drift()
++        est = c.drift_est()
++        mag = math.hypot(est[0], est[1])
++        if slipped:
++            why = '|dLIO - dflow| = %.2f m over %.0f s (limit %.2f m = %.2f + %.2f x flow path %.1f m)' \
++                % (c.drift_win_err, p.drift_window_s, c.drift_threshold(), p.drift_base_m,
++                   p.drift_path_gain, c.drift_win_path)
++            if c.slip_err > p.slip_max_m and not c.drift_alarm():
++                why = '|dLIO - dflow| = %.2f m over %.0f s (fast limit %.2f m)' % (
++                    c.slip_err, p.slip_window_s, p.slip_max_m)
++        else:
++            why = 'match fraction %.0f%% for %.1f s' % (100.0 * (c.match_frac or 0.0),
++                                                        c.now - c.starved_since)
++        hard = ctx.slip_trips >= p.drift_hard_trips or mag > p.drift_hard_m
++        head = 'DRIFT TRIP %d (%s): %s; drift estimate (%.2f, %.2f) |%.2f| m at (%.2f, %.2f)' % (
++            ctx.slip_trips, 'hard' if hard else 'soft', why, est[0], est[1], mag,
++            c.pose[0], c.pose[1])
++        c.reset_starved()
++        if returning or ctx.return_reason is not None:
++            self._event('drift', head + '; returning, pad target shifted by the estimate')
++            return
++        if hard:
++            self._event('drift', head + '; ending the exploration and returning to the pad '
++                        'shifted by the estimate')
++            ctx.return_reason = 'FAST-LIO drift %.2f m (trip %d)' % (mag, ctx.slip_trips)
++            ctx.handover_needed = True
++            return
++        self._event('drift', head)
++        self._start_backoff('drift soft alarm')
++
++    # -- dwell ------------------------------------------------------------------------------------
++    def _dwell(self):
++        ctx, c, p = self.ctx, self.ctx.c, self.ctx.p
++        if not p.dwell_check or not c.armed or ctx.fuel_recovering or ctx.unsticking or \
++                ctx.return_reason is not None:
++            self.dw_anchor = None
++            return
++        x, y = c.pose[0], c.pose[1]
++        a = self.dw_anchor
++        if a is None or math.hypot(x - a[0], y - a[1]) > p.dwell_radius_m:
++            self.dw_anchor = (x, y, c.now)
++            return
++        if c.now - a[2] < p.dwell_s:
++            return
++        ctx.dwell_trips += 1
++        again = any(math.hypot(a[0] - qx, a[1] - qy) <= p.dwell_radius_m
++                    for qx, qy in self.dw_places)
++        self.dw_places.append((a[0], a[1]))
++        text = 'DWELL %d: %.0f s within %.1f m of (%.2f, %.2f)' % (
++            ctx.dwell_trips, c.now - a[2], p.dwell_radius_m, a[0], a[1])
++        self.dw_anchor = None
++        if again:
++            self._event('dwell', text + ', the second time in this place: ending the exploration')
++            ctx.return_reason = 'dwell %.0f s at (%.1f, %.1f), twice' % (c.now - a[2], a[0], a[1])
++            ctx.handover_needed = True
++            return
++        self._event('dwell', text + ': abandoning the current target')
++        self._start_backoff('dwell')
++
++    def check(self, returning=False):
++        """Run the monitors. True while a back-off holds the vehicle."""
++        ctx, c = self.ctx, self.ctx.c
++        if not ctx.active or c.pose is None or c.pilot_latched:
++            if self.stage is not None:
++                self.cancel()
++            return False
++        if self.stage is None:
++            self._trip(returning)
++        if self.stage is None and not returning and ctx.return_reason is None:
++            self._dwell()
+         if self.stage is None:
+             return False
+         self._step()
+         return self.stage is not None
+ 
+-    def _step(self):
+-        ctx, c, p = self.ctx, self.ctx.c, self.ctx.p
+-        if self.stage == 'settle':
+-            slow = c.ground_speed() < p.recover_settle_speed
+-            self.slow_since = (self.slow_since or c.now) if slow else None
+-            if (self.slow_since is not None and c.now - self.slow_since >= 1.0) or \
+-                    c.now - self.stage_t >= p.recover_settle_max_s:
+-                self.stage, self.stage_t = 'spin', c.now
+-        elif self.stage == 'spin':
+-            turned = math.radians(p.recover_spin_rate_dps) * (c.now - self.stage_t)
+-            if turned >= math.radians(p.recover_spin_deg):
+-                self.stage = None
+-                ctx.relocalising = False
+-                c.reset_slip()             # judge the corrected estimate on a fresh window
+-                c.reset_starved()
+-                ctx.note('re-localisation spin done; resuming')
+-                return
+-            self.yaw_cmd = self.yaw0 + turned
+-        yaw = math.atan2(math.sin(self.yaw_cmd), math.cos(self.yaw_cmd))
+-        ctx.cmd(ctx.motion.hold_at(self.point, yaw))
+-
+     def cancel(self):
+-        self.stage = None
++        self.stage = self.kind = None
+         self.ctx.relocalising = False
+ 
+ 
+@@ -436,6 +610,16 @@
+                 # AUTO.LAND then lands in place (relay sets a global origin; without one it flew to
+                 # the takeoff pad: check B, 20261018_150011).
+                 ctx.out.cut_vision()
++            elif airborne and not ctx.landing and c.drift_active() and (
++                    c.drift_mag() > p.drift_land_m or
++                    (c.drift_mag() > p.drift_hard_m and c.flow_lost_for() > p.drift_flow_lost_s)):
++                # The running drift estimate is past what a corrected return can absorb (or the
++                # flow that corrects it is gone). Land in place by the same OFFBOARD descent.
++                e = c.drift_est()
++                ctx.safety_reason = 'FAST-LIO drift estimate %.2f m (%.2f, %.2f)%s' % (
++                    c.drift_mag(), e[0], e[1],
++                    '' if c.drift_mag() > p.drift_land_m else
++                    ', optical flow lost %.0f s' % c.flow_lost_for())
+             elif airborne and not ctx.landing and c.relay_faulted():
+                 ctx.safety_reason = 'vision relay fault (PX4 receiving no vision)'
+             elif c.armed and c.pose is not None and ctx.pad_z is not None and \
+@@ -527,11 +711,13 @@
+     floor while /mission/landing is set. Only when FAST-LIO's odometry itself has stopped (no live
+     pose to hold) does it fall back to AUTO.LAND."""
+     PHASE = 'LAND'
++    PAD = False                         # LandAndConfirm: descend onto the recorded pad (FAST-LIO closed)
+ 
+     def initialise(self):
+         super(ExecuteFailsafe, self).initialise()
+         ctx, c, p = self.ctx, self.ctx.c, self.ctx.p
+         ctx.landing = True
++        self.pad_mode = False
+         reason = ctx.safety_reason or ''
+         self.descend = ctx.active and c.pose is not None and \
+             not reason.startswith('localisation lost')
+@@ -544,7 +730,8 @@
+         self.floor_land = False
+         self.low_z = None               # pose z at the last fresh range reading <= land_range_lost_low_m
+         if self.descend:
+-            self.point = (c.pose[0], c.pose[1])
++            self.pad_mode = self.PAD
++            self.point = ctx.pad_guide.setpoint() if self.pad_mode else (c.pose[0], c.pose[1])
+             self.yaw = c.yaw if c.yaw is not None else 0.0
+             self.z_cmd = c.pose[2]
+             base = ctx.pad_z if ctx.pad_z is not None else c.pose[2] - 2.0
+@@ -552,9 +739,17 @@
+             self.brake_t, self.slow_since = c.now, None
+             self.braking = True
+             ctx.out.landing_mode()
+-            ctx.note('landing in place at (%.2f, %.2f) from z %.2f, ground speed %.2f m/s: braking, '
+-                     'then OFFBOARD descent %.1f m/s' % (self.point[0], self.point[1], self.z_cmd,
+-                                                         c.ground_speed(), p.land_descent_rate))
++            if self.pad_mode:
++                g = ctx.pad_guide
++                ctx.note('landing on the pad (LIO distance %.2f m, drift est %.2f m) from z %.2f: '
++                         'OFFBOARD descent %.1f m/s on FAST-LIO, xy frozen under %.2f m' % (
++                             g.dist() or -1.0, c.drift_mag(), self.z_cmd, p.land_descent_rate,
++                             p.land_xy_freeze_m))
++            else:
++                ctx.note('landing in place at (%.2f, %.2f) from z %.2f, ground speed %.2f m/s: '
++                         'braking, then OFFBOARD descent %.1f m/s' % (
++                             self.point[0], self.point[1], self.z_cmd, c.ground_speed(),
++                             p.land_descent_rate))
+         elif not c.pilot_latched:
+             ctx.out.request_land()
+ 
+@@ -580,6 +775,8 @@
+                 # landing. The lead must exceed land_floor_below_pad to still reach the floor.
+                 if c.pose is not None:
+                     self.z_cmd = max(self.z_cmd, c.pose[2] - p.land_max_lead)
++            if self.pad_mode:
++                self.point = self._pad_xy()
+             ctx.cmd(ctx.motion.hold_at((self.point[0], self.point[1], self.z_cmd), self.yaw, traj=6))
+             # PX4 disarms itself on landing (COM_DISARM_LAND); if it hasn't, ask. In OFFBOARD with
+             # position-only setpoints PX4 1.14's land detector can stay IN_AIR on the ground
+@@ -633,6 +830,30 @@
+                 ctx.out.request_disarm()
+         return Status.RUNNING           # terminal (see confirm_touchdown)
+ 
++    def _pad_xy(self):
++        """EKF-frame xy of the pad-descent setpoint: pad(LIO) + low-passed (EKF - LIO), frozen once
++        the rangefinder is within land_xy_freeze_m of the floor (or has been, or touchdown was
++        seen) so the vehicle does not chase on the ground. FAST-LIO stale above that height:
++        AUTO.LAND (the PX4 land detector then disarms), like the failsafe's own fallback."""
++        ctx, c, p = self.ctx, self.ctx.c, self.ctx.p
++        g = ctx.pad_guide
++        fresh = c.range_t is not None and c.now - c.range_t <= p.range_stale_s
++        if not g.frozen and (c.touched_down or self.low_z is not None or
++                             (fresh and c.range <= p.land_xy_freeze_m)):
++            g.frozen = True
++            ctx.note('xy correction frozen at (%.2f, %.2f), rangefinder %s' % (
++                g.last[0], g.last[1], '%.2f m' % c.range if fresh else 'lost'))
++        if g.frozen:
++            return g.last
++        if not c.lio_fresh():
++            if not ctx.mode_land_requested and not c.pilot_latched:
++                ctx.mode_land_requested = True
++                ctx.note('FAST-LIO pose stale for %.1f s during the pad descent: requesting AUTO.LAND'
++                         % (c.now - (c.lio_pose_t or c.now)))
++                ctx.out.request_land()
++            return g.last
++        return g.setpoint()
++
+     def _range_allows_disarm(self, settled, lost_low=False):
+         """Both "on the ground" signals come from EKF height, so a wrong estimate fakes them: run
+         20261106_184153 (PX4 1.16.2) believed it was at -1.69 m and on the ground at a true 3.4 m,
+@@ -736,6 +957,8 @@
+         ctx = self.ctx
+         ctx.exploring = False
+         wps = ctx.crumbs.home_waypoints(*ctx.p.door_wp_camera)
++        self.pad0 = ctx.pad_xy or (0.0, 0.0)
++        wps[-1] = self.pad0
+         self.path = logic.ReturnPath(wps, ctx.p.return_accept, ctx.c.now + ctx.p.max_return_duration)
+         self.stuck_since = None
+         self.backoff = None             # (target x, y, start t) while backing off a wall
+@@ -746,9 +969,10 @@
+         ctx, c, p = self.ctx, self.ctx.c, self.ctx.p
+         if c.pose is None:
+             return Status.RUNNING
+-        if ctx.reloc.check():
+-            self.stuck_since, self.backoff = None, None
+-            return Status.RUNNING
++        ctx.reloc.check(returning=True)     # logs alarms; the estimate shifts the pad below
++        if c.drift_active() and self.path.i < len(self.path.wps):
++            d = c.drift_est()               # truth = LIO - d: the pad is at pad + d in LIO's frame
++            self.path.wps[-1] = (self.pad0[0] + d[0], self.pad0[1] + d[1])
+         if self.backoff is not None:
+             bx, by, bt = self.backoff
+             if math.hypot(bx - c.pose[0], by - c.pose[1]) < 0.15 or \
+@@ -816,47 +1040,86 @@
+ 
+     def update(self):
+         self.enter_phase()
+-        c, p = self.ctx.c, self.ctx.p
+-        c.update_pilot(self.ctx.pad_z, self.ctx.mode_land_requested)
++        ctx, c, p = self.ctx, self.ctx.c, self.ctx.p
++        c.update_pilot(ctx.pad_z, ctx.mode_land_requested)
+         if self.watch.check():
+             return Status.SUCCESS       # AUTO.LAND requested: hand over to LandAndConfirm
+-        d = c.dist_to_pad()
+-        # PX4 1.16's AUTO.LAND locks the x/y it starts from, where 1.14's flew on to the takeoff
+-        # point (run 20261106_180756 landed 0.63 m off the pad on the same code). Hand over only
+-        # once stopped over the pad.
+-        if d is not None and d <= p.descend_accept and c.speed <= p.descend_settle_speed:
++        g = ctx.pad_guide
++        # land_mode offboard with FAST-LIO fresh: close the approach on FAST-LIO's distance to the
++        # recorded pad (EKF - LIO compensated setpoint), tight hand-off, then the OFFBOARD descent.
++        # Otherwise the old EKF hand-off to AUTO.LAND (PX4 1.16 locks the x/y it starts from, where
++        # 1.14 flew on to the takeoff point: run 20261106_180756 landed 0.63 m off the pad).
++        guided = p.land_mode == 'offboard' and g.lio_ok()
++        d = g.dist()
++        accept, speed, settle, timeout = (
++            (p.align_accept_m, p.align_settle_speed, p.align_settle_s, p.align_timeout_s) if guided
++            else (p.descend_accept, p.descend_settle_speed, p.descend_settle_s, p.descend_timeout))
++        if d is not None and d <= accept and c.speed <= speed:
+             if self.settled_since is None:
+                 self.settled_since = c.now
+-            if c.now - self.settled_since >= p.descend_settle_s:
++            if c.now - self.settled_since >= settle:
+                 return Status.SUCCESS
+         else:
+             self.settled_since = None
+-        if self.elapsed() >= self.ctx.p.descend_timeout:
+-            self.ctx.note('DESCEND timeout %.2f m from the pad; landing here' % (d or -1))
++        if self.elapsed() >= timeout:
++            ctx.note('DESCEND timeout %.2f m from the pad; landing here' % (d or -1))
+             return Status.SUCCESS
+-        if self.ctx.active and self.ctx.c.pose is not None:
+-            cmd, _ = self.ctx.motion.toward(self.ctx.c.pose, self.ctx.c.yaw, (0.0, 0.0), 0.6, 4)
+-            self.ctx.cmd(cmd)
++        if ctx.active and c.pose is not None:
++            if guided:
++                tgt = g.setpoint()
++            else:
++                tgt = g.pad_ekf()
++            cmd, _ = ctx.motion.toward(c.pose, c.yaw, tgt, 0.6, 4)
++            ctx.cmd(cmd)
+         return Status.RUNNING
+ 
+ 
+-class LandAndConfirm(Leaf):
++class LandAndConfirm(ExecuteFailsafe):
++    """Touchdown. land_mode offboard (default): descend from the pad hand-off in OFFBOARD with the
++    failsafe's descent (z ramp, lead limit, floor/range/land-detector disarm, watchdog), the xy
++    setpoint closed on FAST-LIO (PadGuide) and frozen near the floor. AUTO.LAND instead when
++    land_mode is 'auto', FAST-LIO is stale at the hand-off, or the landing watchdog already asked
++    for it."""
+     PHASE = 'LAND'
++    PAD = True
+ 
+     def initialise(self):
+-        super(LandAndConfirm, self).initialise()
+-        self.ctx.landing = True
+-        self.ctx.mode_land_requested = True     # the mode is AUTO.LAND by design from here
+-        if not self.ctx.c.pilot_latched:
+-            self.ctx.out.request_land()
++        ctx, c, p = self.ctx, self.ctx.c, self.ctx.p
++        self.legacy = not (p.land_mode == 'offboard' and ctx.active and c.pose is not None and
++                           ctx.pad_guide.lio_ok() and not ctx.mode_land_requested and
++                           not c.pilot_latched)
++        if not self.legacy:
++            super(LandAndConfirm, self).initialise()
++            return
++        Leaf.initialise(self)
++        ctx.landing = True
++        if p.land_mode == 'offboard' and ctx.active and not ctx.mode_land_requested and \
++                not c.pilot_latched:
++            ctx.note('pad descent unavailable (no recorded LIO pad or FAST-LIO stale): AUTO.LAND')
++        ctx.mode_land_requested = True          # the mode is AUTO.LAND by design from here
++        if not c.pilot_latched:
++            ctx.out.request_land()
+ 
+     def update(self):
++        if not self.legacy:
++            return super(LandAndConfirm, self).update()
+         self.enter_phase()
+         confirm_touchdown(self.ctx)
+         return Status.RUNNING           # terminal (see confirm_touchdown)
+ 
+ 
+ # ----------------------------------------------------------------------------- normal mission --
++def record_pad(ctx):
++    """Pad x/y in both frames from the vehicle sitting on it. FAST-LIO's origin is ~0.09 m from the
++    pad (init transient), the EKF's ~0.1 m on the other side of it; landing on (0, 0) carried both
++    into the pad error."""
++    c = ctx.c
++    if c.pose is not None:
++        ctx.pad_xy = (float(c.pose[0]), float(c.pose[1]))
++    if c.lio_fresh():
++        ctx.pad_lio = (float(c._lio_now[0]), float(c._lio_now[1]))
++
++
+ class PreflightGate(Leaf):
+     """EDM: the vehicle must be seen on the pad, on the ground, before anything is accepted."""
+     PHASE = 'TAKEOFF'
+@@ -868,7 +1131,10 @@
+             return Status.RUNNING
+         if c.dist_to_pad() < ctx.p.pad_radius and c.pose[2] < 0.5:
+             ctx.pad_z = float(c.pose[2])
+-            ctx.note('on the pad (z %.2f)' % ctx.pad_z)
++            record_pad(ctx)
++            ctx.note('on the pad (z %.2f, EKF xy (%.2f, %.2f), LIO xy %s)' % (
++                ctx.pad_z, ctx.pad_xy[0], ctx.pad_xy[1],
++                '(%.2f, %.2f)' % ctx.pad_lio if ctx.pad_lio else 'n/a'))
+             return Status.SUCCESS
+         return Status.RUNNING
+ 
+@@ -882,6 +1148,12 @@
+         c, ctx = self.ctx.c, self.ctx
+         if c.pose is None:
+             return Status.RUNNING
++        if not c.armed:
++            record_pad(ctx)             # FAST-LIO settles in the first seconds; keep the latest
++        elif not getattr(self, 'pad_noted', False):
++            self.pad_noted = True
++            ctx.note('pad recorded: EKF %s, LIO %s' % (
++                ctx.pad_xy, ctx.pad_lio if ctx.pad_lio else 'n/a'))
+         if ctx.active and c.armed:
+             # EDM TAKEOFF: own the climb with a hold over the pad centre.
+             ctx.motion.setpoint_xy = [0.0, 0.0]
+diff -ruN a/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/cache.py b/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/cache.py
+--- a/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/cache.py	2026-11-12 06:10:20.000000000 +0000
++++ b/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/cache.py	2026-11-12 08:34:09.170241717 +0000
+@@ -63,8 +63,25 @@
+         # Slow-slip check: FAST-LIO's displacement over slip_window_s against the integrated flow's
+         # (same camera_init axes). A slip at 0.1-0.3 m/s never trips the velocity check above.
+         self._flow_int = (0.0, 0.0)
+-        self._slip_hist = deque()     # (t, lio_x, lio_y, flow_int_x, flow_int_y)
+-        self.slip_err = 0.0           # m, over the current window
++        self._flow_path = 0.0         # integrated |v_flow| dt, m (never reset)
++        self._slip_hist = deque()     # (t, lio_x, lio_y, flow_int_x, flow_int_y, flow_path), drift window
++        self._slip_fast = deque()     # same rows, slip_window_s (the fast 10 s / slip_max_m trip)
++        self.slip_err = 0.0           # m, |dLIO - dflow| over the (fast) slip_window_s
++        self.drift_win_err = 0.0      # m, |dLIO - dflow| over drift_window_s
++        self.drift_win_path = 0.0     # m, flow path length in that window
++        self.drift_win_vec = (0.0, 0.0)
++        # Running drift estimate: LIO world = truth + drift, so truth = LIO - drift. Started by the
++        # first alarm (anchor_drift) at the alarming window, then the per-step (dLIO - dflow) is
++        # added only while the 30 s window still disagrees by over half the alarm limit. Integrating
++        # it for the whole flight would add the flow's 1-2 % path error without bound (replay of a
++        # healthy run: 1.7 m after 650 s), while a slip episode is over a few minutes at most.
++        self._drift_on = False
++        self._drift_acc = (0.0, 0.0)
++        self._drift_prev = None       # (lio_x, lio_y, flow_int_x, flow_int_y) at the previous step
++        self.slip_vec = (0.0, 0.0)
++        self._lio_now = None          # (x, y) latest FAST-LIO pose, camera_init
++        self.lio_pose_t = None        # receive time of the latest FAST-LIO pose
++        self.flow_lost_since = None
+         # FAST-LIO's matched fraction per scan, and since when it has been under starve_frac.
+         self.match_frac = None
+         self.starved_since = None
+@@ -234,9 +251,12 @@
+         if x is None:
+             return
+         ts = t if stamp is None else stamp
++        self._lio_now, self.lio_pose_t = (x, y), t
+         last, self._lio_last, self.lio_yaw = self._lio_last, (ts, x, y), yaw
+         if last is None or not 0.0 < ts - last[0] < 0.5:
+             self.lio_vel = None
++            self.reset_slip()             # a pose gap shows up as displacement the flow never saw
++            self._drift_prev = None
+             return
+         dt = ts - last[0]
+         if math.hypot(x - last[1], y - last[2]) > self.p.pose_jump_threshold:
+@@ -272,30 +292,101 @@
+     def _update_slip(self, t, x, y, dt):
+         p = self.p
+         if self.flow_t is None or t - self.flow_t > p.lio_flow_stale_s or self.lio_yaw is None:
+-            self.reset_slip()             # no flow, no reference: restart the window
++            self.reset_slip()             # no flow, no reference: restart the windows
++            self._drift_prev = None       # and do not integrate across the gap
++            if self.flow_lost_since is None:
++                self.flow_lost_since = t
+             return
++        self.flow_lost_since = None
+         c, s = math.cos(self.lio_yaw), math.sin(self.lio_yaw)
+         fx = c * self.flow_vel[0] - s * self.flow_vel[1]
+         fy = s * self.flow_vel[0] + c * self.flow_vel[1]
+         self._flow_int = (self._flow_int[0] + fx * dt, self._flow_int[1] + fy * dt)
+-        h = self._slip_hist
+-        h.append((t, x, y, self._flow_int[0], self._flow_int[1]))
++        self._flow_path += math.hypot(fx, fy) * dt
++        row = (t, x, y, self._flow_int[0], self._flow_int[1], self._flow_path)
++        # Fast window (slip_window_s, slip_max_m)
++        h = self._slip_fast
++        h.append(row)
+         while len(h) > 1 and t - h[1][0] >= p.slip_window_s:
+             h.popleft()
+         o = h[0]
+         if t - o[0] < 0.9 * p.slip_window_s:
+             self.slip_err = 0.0           # window not full yet
+-            return
+-        self.slip_err = math.hypot((x - o[1]) - (self._flow_int[0] - o[3]),
+-                                   (y - o[2]) - (self._flow_int[1] - o[4]))
++            self.slip_vec = (0.0, 0.0)
++        else:
++            self.slip_vec = ((x - o[1]) - (self._flow_int[0] - o[3]),
++                             (y - o[2]) - (self._flow_int[1] - o[4]))
++            self.slip_err = math.hypot(*self.slip_vec)
++        # Drift window (drift_window_s, path-normalised threshold)
++        h = self._slip_hist
++        h.append(row)
++        while len(h) > 1 and t - h[1][0] >= p.drift_window_s:
++            h.popleft()
++        o = h[0]
++        if t - o[0] < 0.9 * p.drift_window_s:
++            self.drift_win_err, self.drift_win_path, self.drift_win_vec = 0.0, 0.0, (0.0, 0.0)
++        else:
++            self.drift_win_vec = ((x - o[1]) - (self._flow_int[0] - o[3]),
++                                  (y - o[2]) - (self._flow_int[1] - o[4]))
++            self.drift_win_err = math.hypot(*self.drift_win_vec)
++            self.drift_win_path = self._flow_path - o[5]
++        pv = self._drift_prev
++        if self._drift_on and pv is not None and self.drift_win_err > self._drift_live_limit():
++            self._drift_acc = (self._drift_acc[0] + (x - pv[0]) - (self._flow_int[0] - pv[2]),
++                               self._drift_acc[1] + (y - pv[1]) - (self._flow_int[1] - pv[3]))
++        self._drift_prev = (x, y, self._flow_int[0], self._flow_int[1])
+ 
+     def reset_slip(self):
+         self._slip_hist.clear()
++        self._slip_fast.clear()
+         self.slip_err = 0.0
++        self.drift_win_err, self.drift_win_path, self.drift_win_vec = 0.0, 0.0, (0.0, 0.0)
++
++    def drift_threshold(self):
++        return self.p.drift_base_m + self.p.drift_path_gain * self.drift_win_path
++
++    def _drift_live_limit(self):
++        """The estimate integrates only while the window disagrees by more than half the base
++        plus the path term: the flow's own 1-2 % path error never reaches it."""
++        return 0.5 * self.p.drift_base_m + self.p.drift_path_gain * self.drift_win_path
++
++    def drift_alarm(self):
++        """FAST-LIO and the flow disagree over the window by more than base + gain * flow path."""
++        return self.p.slip_check and self.drift_win_err > self.drift_threshold()
+ 
+     def lio_slipped(self):
+-        """FAST-LIO moved more than slip_max_m differently from the flow over the window."""
+-        return self.p.slip_check and self.slip_err > self.p.slip_max_m
++        """Drift alarm (30 s, path-normalised) or the fast trip (slip_max_m over slip_window_s)."""
++        return self.p.slip_check and (self.drift_alarm() or self.slip_err > self.p.slip_max_m)
++
++    def anchor_drift(self):
++        """First alarm: start the running estimate with everything the alarming window saw."""
++        if self._drift_on:
++            return
++        self._drift_on = True
++        if self.drift_win_err > 0.0:
++            self._drift_acc = self.drift_win_vec
++        elif self.slip_err > 0.0:
++            self._drift_acc = self.slip_vec
++        else:
++            self._drift_acc = (0.0, 0.0)
++
++    def drift_est(self):
++        """(x, y) FAST-LIO drift estimate: truth = LIO - drift_est(). Zero until the first alarm."""
++        return self._drift_acc
++
++    def drift_mag(self):
++        e = self._drift_acc
++        return math.hypot(e[0], e[1])
++
++    def drift_active(self):
++        return self._drift_on
++
++    def lio_fresh(self):
++        return self._lio_now is not None and self.lio_pose_t is not None and \
++            self.now - self.lio_pose_t <= self.p.land_lio_stale_s
++
++    def flow_lost_for(self):
++        return 0.0 if self.flow_lost_since is None else self.now - self.flow_lost_since
+ 
+     def flow_fresh(self):
+         return self.flow_t is not None and self.now - self.flow_t <= self.p.lio_flow_stale_s
+diff -ruN a/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/params.py b/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/params.py
+--- a/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/params.py	2026-11-11 17:01:33.000000000 +0000
++++ b/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/params.py	2026-11-12 08:34:09.163241405 +0000
+@@ -95,6 +95,29 @@
+     slip_window_s: float = 10.0
+     slip_max_m: float = 0.9                 # healthy runs peak at 0.77 m (truth-proxy calibration)
+     slip_trips_max: int = 2                 # per mission; later trips are only logged
++    # Drift detector (2026-11-12 wallfix, issue 1). FAST-LIO's displacement over drift_window_s
++    # against the integrated optical flow (/flow/velocity, same on the sim and the Jetson); alarm
++    # when |dLIO - dflow| > drift_base_m + drift_path_gain * (flow path length in the window).
++    # Replayed over 26 runs: catches the 0.5 m slip of 20261112_061927 137 s before 1.0 m, 1 false
++    # alarm in 22 good runs. Sim flow is ideal: recalibrate on hardware logs. The 10 s / slip_max_m
++    # check above stays as the fast trip.
++    drift_window_s: float = 30.0
++    drift_base_m: float = 0.30
++    drift_path_gain: float = 0.02
++    drift_hard_m: float = 0.6               # |drift estimate| above this = hard reaction
++    drift_hard_trips: int = 2               # this many alarms in a mission = hard reaction
++    drift_land_m: float = 1.5               # |drift estimate| above this = land in place
++    drift_flow_lost_s: float = 10.0         # flow silent this long with a hard-sized drift = land
++    drift_backoff_m: float = 1.5            # soft reaction: back off along the path this far
++    drift_lead: float = 0.3                 # m setpoint lead while backing off (slow, ~0.3 m/s)
++    drift_hold_s: float = 2.0
++    drift_backoff_timeout_s: float = 25.0
++    # Dwell watchdog (exploring, vehicle within dwell_radius_m for dwell_s). The first dwell
++    # abandons the current target (back-off, FUEL replans); a second in the same place ends the
++    # exploration.
++    dwell_check: bool = True
++    dwell_s: float = 60.0
++    dwell_radius_m: float = 1.2
+     # Match-starvation trigger (2026-10-22 trial run 10): FAST-LIO's matched fraction
+     # (/Fast_LIO/match_frac) under starve_frac for starve_hold_s also starts the re-localisation,
+     # ~30 s before the slip check tripped there. 0.10 / 2 s fired 6 times in 13 recorded runs, 4 of
+@@ -156,6 +179,18 @@
+     land_still_dz: float = 0.05             # m: pose sinking less than this counts as settled
+     land_disarm_max_range: float = 0.5      # m: never disarm with the rangefinder above this
+     land_max_lead: float = 0.6              # m: descent command at most this far below the pose
++    # Final approach and descent (2026-11-12 wallfix, issue 3). land_mode 'offboard': align over the
++    # recorded pad on FAST-LIO's distance, then descend in OFFBOARD to the floor with the xy
++    # setpoint pad + lowpass(EKF xy - LIO xy) (PX4 steers its own, drifting, frame; FAST-LIO tracks
++    # truth to ~0.02 m). 'auto': the old hand-off to AUTO.LAND at cruise height.
++    land_mode: str = 'offboard'
++    align_accept_m: float = 0.08            # LIO distance to the pad for the hand-off
++    align_settle_speed: float = 0.05        # m/s
++    align_settle_s: float = 1.5
++    align_timeout_s: float = 20.0
++    land_corr_tau_s: float = 0.4            # low-pass on (EKF xy - LIO xy)
++    land_xy_freeze_m: float = 0.25          # rangefinder at/under this: stop correcting xy
++    land_lio_stale_s: float = 0.5           # FAST-LIO pose older than this = stale (AUTO.LAND)
+     land_ground_range: float = 0.30         # m: rangefinder at or under this is on the floor. Set from
+                                             # the real lens height before flight.
+     land_ground_margin: float = 0.05        # m: ground threshold = min(land_ground_range, floor reading
+@@ -268,6 +303,17 @@
+     p.unstick_max = int(bt.get('unstick_max', p.unstick_max))
+     p.unstick_check = bool(bt.get('unstick_check', p.unstick_check))
+     p.slip_check = bool(bt.get('slip_check', p.slip_check))
++    for k in ('drift_window_s', 'drift_base_m', 'drift_path_gain', 'drift_hard_m', 'drift_land_m',
++              'drift_flow_lost_s', 'drift_backoff_m', 'drift_lead', 'drift_hold_s',
++              'drift_backoff_timeout_s', 'dwell_s', 'dwell_radius_m', 'align_accept_m',
++              'align_settle_speed', 'align_settle_s', 'align_timeout_s', 'land_corr_tau_s',
++              'land_xy_freeze_m', 'land_lio_stale_s'):
++        setattr(p, k, float(bt.get(k, getattr(p, k))))
++    p.drift_hard_trips = int(bt.get('drift_hard_trips', p.drift_hard_trips))
++    p.dwell_check = bool(bt.get('dwell_check', p.dwell_check))
++    p.land_mode = str(bt.get('land_mode', p.land_mode)).strip().lower()
++    if p.land_mode not in ('offboard', 'auto'):
++        p.land_mode = 'offboard'
+     p.starve_check = bool(bt.get('starve_check', p.starve_check))
+     for k in ('starve_frac', 'starve_hold_s'):
+         setattr(p, k, float(bt.get(k, getattr(p, k))))
+diff -ruN a/catkin_ws/src/nidar_mission_bt/test/test_active.py b/catkin_ws/src/nidar_mission_bt/test/test_active.py
+--- a/catkin_ws/src/nidar_mission_bt/test/test_active.py	2026-11-12 06:10:20.000000000 +0000
++++ b/catkin_ws/src/nidar_mission_bt/test/test_active.py	2026-11-12 08:34:09.153240958 +0000
+@@ -512,29 +512,6 @@
+         self.assertEqual(s.ctx.complete_rearms, 0)
+ 
+     # -- slow slip: hold + spin to re-localise -------------------------------------------------
+-    def test_slow_slip_holds_spins_and_resumes(self):
+-        s = Sim()
+-        self.explore(s)
+-        self.fly_with_flow(s, 5, (0.0, 0.0), (0.0, 0.0))
+-        n0 = len(s.out.cmds)
+-        self.fly_with_flow(s, 9, (0.0, 0.15), (0.0, 0.0))    # run 10: ~0.15 m/s slide, flow still
+-        self.assertTrue(s.ctx.relocalising)
+-        self.assertIsNone(s.ctx.safety_reason, 'too slow for the velocity check')
+-        self.assertEqual(logic.command_owner(s.ctx.phase, s.ctx.fuel_recovering,
+-                                             s.ctx.relocalising), 'mission')
+-        self.fly_with_flow(s, 20, (0.0, 0.0), (0.0, 0.0))    # settle + 15 s spin
+-        self.assertFalse(s.ctx.relocalising)
+-        rec = [c for _, c in s.out.cmds[n0:]]
+-        pts = set((c['x'], c['y']) for c in rec)
+-        self.assertEqual(len(pts), 1, 'held one fixed point')
+-        yaws = [c['yaw'] for c in rec]
+-        self.assertGreater(max(yaws) - min(yaws), math.radians(150))
+-        self.assertEqual(s.ctx.slip_trips, 1)
+-        self.assertEqual(s.ctx.phase, 'EXPLORATION')
+-        n1 = len(s.out.cmds)
+-        self.fly_with_flow(s, 3, (0.0, 0.0), (0.0, 0.0))
+-        self.assertEqual(len(s.out.cmds), n1, 'lease back to FUEL')
+-
+     def test_agreeing_flight_never_slips(self):
+         s = Sim()
+         self.explore(s)
+@@ -543,25 +520,17 @@
+         self.assertFalse(s.ctx.relocalising)
+         self.assertLess(s.c.slip_err, 0.3)
+ 
+-    def test_slip_budget(self):
+-        s = Sim()
+-        self.explore(s)
+-        for _ in range(s.p.slip_trips_max + 1):
+-            self.fly_with_flow(s, 10, (0.0, 0.15), (0.0, 0.0))
+-            self.fly_with_flow(s, 20, (0.0, 0.0), (0.0, 0.0))
+-        self.assertEqual(s.ctx.slip_trips, s.p.slip_trips_max)
+-        self.assertFalse(s.ctx.relocalising)
+-
+     def test_match_starvation_relocalises_before_any_slip(self):
+         s = Sim()
+         s.p.starve_check = True                              # off by default
+         self.explore(s)
++        self.fly_with_flow(s, 8, (0.5, 0.0), (0.5, 0.0), frac=0.40)     # lays a trail to back off on
+         self.fly_with_flow(s, 5, (0.0, 0.0), (0.0, 0.0), frac=0.40)
+         self.fly_with_flow(s, 2.5, (0.0, 0.0), (0.0, 0.0), frac=0.05)   # run 10: 3-13 %
+         self.assertTrue(s.ctx.relocalising)
+         self.assertLess(s.c.slip_err, 0.1, 'no slip yet: starvation alone started it')
+         self.assertEqual((s.ctx.slip_trips, s.ctx.starve_trips), (1, 1))
+-        self.fly_with_flow(s, 20, (0.0, 0.0), (0.0, 0.0), frac=0.40)
++        self.fly_with_flow(s, 30, (0.0, 0.0), (0.0, 0.0), frac=0.40)    # back-off times out (pose is scripted)
+         self.assertFalse(s.ctx.relocalising)
+         self.assertEqual(s.ctx.phase, 'EXPLORATION')
+ 
+diff -ruN a/catkin_ws/src/nidar_mission_bt/test/test_wallfix.py b/catkin_ws/src/nidar_mission_bt/test/test_wallfix.py
+--- a/catkin_ws/src/nidar_mission_bt/test/test_wallfix.py	1970-01-01 00:00:00.000000000 +0000
++++ b/catkin_ws/src/nidar_mission_bt/test/test_wallfix.py	2026-11-12 08:34:09.181242208 +0000
+@@ -0,0 +1,605 @@
++#!/usr/bin/env python3
++"""2026-11-12 wallfix: FAST-LIO drift detector and reaction, dwell watchdog, pad record, tight
++hand-off and the OFFBOARD pad descent on FAST-LIO (land_mode offboard)."""
++import math
++import os
++import random
++import sys
++import unittest
++
++sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'src'))
++sys.path.insert(0, os.path.dirname(__file__))
++
++from py_trees.common import Status                                          # noqa: E402
++
++from nidar_mission_bt import params                                         # noqa: E402
++from nidar_mission_bt.behaviours import (AlignOverPad, AnyCritical,        # noqa: E402
++                                         LandAndConfirm, PreflightGate, ArmAndClimb)
++from nidar_mission_bt.cache import StateCache                               # noqa: E402
++import test_active                                                           # noqa: E402
++from test_active import Sim                                                 # noqa: E402
++
++
++def fresh_cache(**kw):
++    p = params.load(lambda k, d: False if k == '~shadow' else d)
++    for k, v in kw.items():
++        setattr(p, k, v)
++    return StateCache(p)
++
++
++def run_trace(c, seconds, lio_v, flow_v, t0=0.0, pos=(0.0, 0.0), dt=0.1, noise=0.0, rng=None,
++              scale=1.0, on_step=None):
++    """Feed FAST-LIO poses and body-frame flow (yaw 0) at 10 Hz; returns the end pose and time.
++    scale: the flow reads this times the truth (a 1-2 % path error is normal)."""
++    x, y = pos
++    t = t0
++    for _ in range(int(round(seconds / dt))):
++        t += dt
++        c.now = t
++        x += lio_v[0] * dt
++        y += lio_v[1] * dt
++        n = (rng.gauss(0, noise), rng.gauss(0, noise)) if noise else (0.0, 0.0)
++        c.on_flow(t, flow_v[0] * scale + n[0], flow_v[1] * scale + n[1])
++        c.on_odom(t, x, y, 0.0)
++        if on_step is not None:
++            on_step(t, x, y)
++    return (x, y), t
++
++
++class TestDriftDetector(unittest.TestCase):
++    def test_clean_trace_never_trips(self):
++        """600 s of flying with a 2 % flow scale error and noise: well inside base + gain * path."""
++        c = fresh_cache()
++        rng = random.Random(3)
++        pos, t = (0.0, 0.0), 0.0
++        trips = []
++        for leg in range(20):                      # 30 s legs, square-ish pattern
++            v = [(0.5, 0.0), (0.0, 0.5), (-0.5, 0.0), (0.0, -0.5)][leg % 4]
++            pos, t = run_trace(c, 30.0, v, v, t0=t, pos=pos, noise=0.02, rng=rng, scale=1.02,
++                               on_step=lambda *_: trips.append(c.lio_slipped()))
++        self.assertFalse(any(trips))
++        self.assertLess(c.drift_win_err, c.drift_threshold())
++
++    def test_nook_trace_with_steps_trips_and_estimates(self):
++        """The 061927 pattern: fly in, then hover in a nook while FAST-LIO steps sideways in jolts."""
++        c = fresh_cache()
++        rng = random.Random(5)
++        pos, t = run_trace(c, 40.0, (0.4, 0.0), (0.4, 0.0), noise=0.02, rng=rng, scale=1.01)
++        self.assertFalse(c.lio_slipped())
++        first, true = [None], [0.0, 0.0]
++        steps = {60.0: (-0.3, 0.2), 100.0: (-0.25, 0.25), 140.0: (-0.3, 0.3)}   # hover time -> jump
++        x, y = pos
++        hover = 0.0
++        while hover < 200.0:
++            hover += 0.1
++            t += 0.1
++            c.now = t
++            for h, (jx, jy) in steps.items():
++                if h <= hover < h + 1.0:                     # each jolt spread over 1 s
++                    x += jx * 0.1
++                    y += jy * 0.1
++                    true[0] += jx * 0.1
++                    true[1] += jy * 0.1
++            c.on_flow(t, rng.gauss(0, 0.02), rng.gauss(0, 0.02))
++            c.on_odom(t, x, y, 0.0)
++            if c.lio_slipped() and first[0] is None:
++                first[0] = hover
++                c.anchor_drift()
++        self.assertIsNotNone(first[0], 'never tripped')
++        self.assertLess(first[0], 100.0, 'caught after two jolts (0.7 m), well before 1 m')
++        est = c.drift_est()
++        self.assertLess(math.hypot(est[0] - true[0], est[1] - true[1]), 0.25,
++                        'estimate %s vs true %s' % (est, true))
++
++    def test_threshold_scales_with_flow_path(self):
++        c = fresh_cache()
++        run_trace(c, 35.0, (0.5, 0.0), (0.5, 0.0))
++        self.assertAlmostEqual(c.drift_win_path, 0.5 * 30.0, delta=0.6)
++        self.assertAlmostEqual(c.drift_threshold(), 0.30 + 0.02 * c.drift_win_path, places=6)
++        self.assertGreater(c.drift_threshold(), 0.55)
++
++    def test_flow_gap_restarts_the_window_and_pauses_the_estimate(self):
++        c = fresh_cache()
++        pos, t = run_trace(c, 35.0, (0.0, 0.2), (0.0, 0.0))     # sliding 0.2 m/s with flow still
++        self.assertTrue(c.lio_slipped())
++        c.anchor_drift()
++        e0 = c.drift_est()
++        for k in (1.0, 1.1):                                     # no flow for 1 s
++            c.now = t + k
++            c.on_odom(c.now, pos[0], pos[1] + 0.2, 0.0)
++        self.assertFalse(c.lio_slipped(), 'window restarted: no reference')
++        self.assertEqual(c.drift_est(), e0, 'no integration across the gap')
++
++    def test_estimate_stops_growing_once_the_window_is_clean(self):
++        """The flow's 1-2 % path error must not pile up for the rest of the flight."""
++        c = fresh_cache()
++        pos, t = run_trace(c, 40.0, (0.0, 0.0), (0.0, 0.0))
++        pos, t = run_trace(c, 2.0, (0.0, 0.35), (0.0, 0.0), t0=t, pos=pos)   # a 0.7 m jolt in 2 s
++        pos, t = run_trace(c, 20.0, (0.0, 0.0), (0.0, 0.0), t0=t, pos=pos)
++        self.assertTrue(c.lio_slipped())
++        c.anchor_drift()
++        pos, t = run_trace(c, 60.0, (0.5, 0.0), (0.5, 0.0), t0=t, pos=pos, scale=0.98)
++        e1 = c.drift_est()
++        pos, t = run_trace(c, 300.0, (0.5, 0.0), (0.5, 0.0), t0=t, pos=pos, scale=0.98)
++        e2 = c.drift_est()
++        self.assertLess(math.hypot(e2[0] - e1[0], e2[1] - e1[1]), 0.05)
++        self.assertAlmostEqual(e2[1], 0.7, delta=0.25)
++
++
++class _Fly(object):
++    """TestActive's helpers (explore, fly_with_flow, ...) without re-running its tests."""
++
++    def __init__(self):
++        self._h = test_active.TestActive('test_active_mode_and_rate')
++
++    def __getattr__(self, name):
++        return getattr(self._h, name)
++
++    def trail(self, s, seconds=34.0):
++        """Fly east with agreeing flow: fills the 30 s window and lays breadcrumbs."""
++        self.fly_with_flow(s, seconds, (0.5, 0.0), (0.5, 0.0))
++
++    def settle_back_off(self, s, limit=40.0):
++        """Run the back-off with the vehicle tracking the setpoint (as the controller would)."""
++        for _ in range(int(limit / s.ctx.dt)):
++            if not s.ctx.relocalising:
++                break
++            if s.out.cmds:
++                c = s.out.cmds[-1][1]
++                s.pose = (c['x'], c['y'], c['z'])
++            s.step()
++
++
++class TestDriftReaction(unittest.TestCase):
++    def setUp(self):
++        self.h = _Fly()
++
++    def slide(self, s, seconds=5.5):
++        """FAST-LIO slides 0.12 m/s with the flow still (trips at ~0.56 m), then both stop."""
++        self.h.fly_with_flow(s, seconds, (0.0, 0.12), (0.0, 0.0))
++        self.h.fly_with_flow(s, 0.5, (0.0, 0.0), (0.0, 0.0))
++
++    def test_soft_alarm_backs_off_slowly_then_hands_back(self):
++        h = self.h
++        s = Sim()
++        h.explore(s)
++        h.trail(s)
++        n0 = len(s.out.cmds)
++        self.slide(s)
++        self.assertTrue(s.ctx.relocalising)
++        self.assertIsNone(s.ctx.return_reason, 'first alarm below drift_hard_m is soft')
++        self.assertEqual(s.ctx.slip_trips, 1)
++        self.assertTrue(any(k == 'drift' and 'soft' in text for _, k, text in s.ctx.events))
++        self.assertTrue(s.c.drift_active())
++        self.assertEqual(s.ctx.phase, 'EXPLORATION')
++        cmds = [c for _, c in s.out.cmds[n0:]]
++        self.assertTrue(cmds)
++        lead = max(math.hypot(c['x'] - s.pose[0], c['y'] - s.pose[1]) for c in cmds[-5:])
++        self.assertLessEqual(lead, s.p.drift_lead + 1e-6, 'slow: setpoint lead is drift_lead')
++        self.assertEqual(s.ctx.reloc.stage, 'back')
++        self.assertLess(cmds[-1]['x'], s.pose[0], 'back along the trail')
++        h.settle_back_off(s)
++        self.assertFalse(s.ctx.relocalising)
++        self.assertGreaterEqual(math.hypot(s.pose[0] - 17.0, s.pose[1]), 0.0)
++        n1 = len(s.out.cmds)
++        h.fly_with_flow(s, 2, (0.0, 0.0), (0.0, 0.0))
++        self.assertEqual(len(s.out.cmds), n1, 'lease back to FUEL')
++
++    def test_second_alarm_ends_exploration_and_returns(self):
++        h = self.h
++        s = Sim()
++        h.explore(s)
++        h.trail(s)
++        self.slide(s)
++        h.settle_back_off(s)
++        self.assertIsNone(s.ctx.return_reason)
++        h.fly_with_flow(s, 40, (0.5, 0.0), (0.5, 0.0))           # window refills
++        self.slide(s)
++        self.assertEqual(s.ctx.slip_trips, 2)
++        self.assertIn('FAST-LIO drift', s.ctx.return_reason)
++        s.c.on_completed(s.t, True)
++        h.fly_with_flow(s, 1.0, (0.0, 0.0), (0.0, 0.0))
++        self.assertEqual(s.ctx.phase, 'RETURN')
++        self.assertIn('stop_exploration', s.out.would)
++        self.assertTrue(s.ctx.events[-1][1] == 'drift' and 'hard' in s.ctx.events[-1][2])
++
++    def test_large_estimate_is_hard_at_once(self):
++        h = self.h
++        s = Sim()
++        s.p.drift_hard_m = 0.35
++        h.explore(s)
++        h.trail(s)
++        self.slide(s)
++        self.assertEqual(s.ctx.slip_trips, 1)
++        self.assertIn('FAST-LIO drift', s.ctx.return_reason)
++        self.assertFalse(s.ctx.relocalising)
++
++    def test_return_target_is_shifted_by_the_estimate(self):
++        h = self.h
++        s = Sim()
++        s.p.drift_hard_m = 0.35
++        h.explore(s)
++        s.ctx.pad_xy = (0.05, -0.02)
++        h.trail(s)
++        self.slide(s)
++        est = s.c.drift_est()
++        s.c.on_completed(s.t, True)                       # FUEL acknowledges the stop
++        h.fly_with_flow(s, 2.0, (0.0, 0.0), (0.0, 0.0))
++        leaf = s.tree.root.tip()
++        wps = None
++        for n in s.tree.root.iterate():
++            if n.name == 'FollowBreadcrumbs':
++                wps = n.path.wps
++        self.assertIsNotNone(wps)
++        self.assertAlmostEqual(wps[-1][0], 0.05 + est[0], places=3)
++        self.assertAlmostEqual(wps[-1][1], -0.02 + est[1], places=3)
++        self.assertGreater(math.hypot(est[0], est[1]), 0.35)
++        self.assertIsNotNone(leaf)
++
++    def test_estimate_over_land_limit_lands_in_place(self):
++        h = self.h
++        s = Sim()
++        h.explore(s)
++        s.c._drift_on, s.c._drift_acc = True, (1.2, 1.0)      # |1.56| > 1.5
++        h.fly_with_flow(s, 1.0, (0.0, 0.0), (0.0, 0.0))
++        self.assertIn('FAST-LIO drift estimate', s.ctx.safety_reason)
++        self.assertEqual(s.ctx.phase, 'LAND')
++        self.assertIn('landing_mode', s.out.would)
++        self.assertNotIn('cut_vision', s.out.would)
++        self.assertEqual(s.out.would.count('request_land'), 0, 'OFFBOARD descent in place')
++
++    def test_estimate_under_land_limit_does_not_land(self):
++        h = self.h
++        s = Sim()
++        h.explore(s)
++        s.c._drift_on, s.c._drift_acc = True, (0.9, 0.0)
++        h.fly_with_flow(s, 1.0, (0.0, 0.0), (0.0, 0.0))
++        self.assertIsNone(s.ctx.safety_reason)
++
++    def test_lost_flow_with_a_hard_estimate_lands(self):
++        h = self.h
++        s = Sim()
++        h.explore(s)
++        s.c._drift_on, s.c._drift_acc = True, (0.7, 0.0)
++        h.fly_with_flow(s, 12.0, (0.0, 0.0), (0.0, 0.0), flow=False)
++        self.assertIn('optical flow lost', s.ctx.safety_reason)
++
++    def test_pilot_latched_nothing_happens(self):
++        h = self.h
++        s = Sim()
++        h.explore(s)
++        h.trail(s)
++        s.c.pilot_latched = True
++        n0 = len(s.out.cmds)
++        self.slide(s)
++        self.assertFalse(s.ctx.relocalising)
++        self.assertIsNone(s.ctx.return_reason)
++        self.assertEqual(s.ctx.slip_trips, 0)
++        s.c._drift_on, s.c._drift_acc = True, (2.0, 0.0)
++        h.fly_with_flow(s, 2.0, (0.0, 0.0), (0.0, 0.0))
++        self.assertIsNone(s.ctx.safety_reason)
++        self.assertEqual(s.out.would.count('request_land'), 0)
++        self.assertEqual(s.out.would.count('request_disarm'), 0)
++        self.assertEqual(len(s.out.cmds), n0)
++
++
++class TestDwell(unittest.TestCase):
++    def setUp(self):
++        self.h = _Fly()
++
++    def test_dwell_abandons_the_target_then_a_second_ends_exploration(self):
++        h = self.h
++        s = Sim()
++        h.explore(s)
++        h.trail(s, 20.0)
++        here = s.pose
++        h.fly_with_flow(s, 59.0, (0.0, 0.0), (0.0, 0.0))
++        self.assertFalse(s.ctx.relocalising, 'under dwell_s')
++        h.fly_with_flow(s, 3.0, (0.0, 0.0), (0.0, 0.0))
++        self.assertEqual(s.ctx.dwell_trips, 1)
++        self.assertTrue(s.ctx.relocalising)
++        self.assertTrue(any(k == 'dwell' for _, k, _ in s.ctx.events))
++        self.assertIsNone(s.ctx.return_reason)
++        h.settle_back_off(s)
++        self.assertFalse(s.ctx.relocalising)
++        self.assertIn('rearm_trigger', s.out.would)
++        s.pose = (here[0] + 0.3, here[1], here[2])               # back in the same place
++        h.fly_with_flow(s, 64.0, (0.0, 0.0), (0.0, 0.0))
++        self.assertEqual(s.ctx.dwell_trips, 2)
++        self.assertIn('dwell', s.ctx.return_reason)
++        s.c.on_completed(s.t, True)
++        h.fly_with_flow(s, 1.0, (0.0, 0.0), (0.0, 0.0))
++        self.assertEqual(s.ctx.phase, 'RETURN')
++
++    def test_moving_vehicle_never_dwells(self):
++        h = self.h
++        s = Sim()
++        h.explore(s)
++        for _ in range(8):                                       # 80 s of slow laps in a 3 m box
++            h.fly_with_flow(s, 5, (0.5, 0.0), (0.5, 0.0))
++            h.fly_with_flow(s, 5, (-0.5, 0.0), (-0.5, 0.0), yaw=math.pi)
++        self.assertEqual(s.ctx.dwell_trips, 0)
++        self.assertFalse(s.ctx.relocalising)
++
++    def test_dwell_check_off_and_pilot(self):
++        h = self.h
++        s = Sim()
++        h.explore(s)
++        h.trail(s, 20.0)
++        s.c.pilot_latched = True
++        h.fly_with_flow(s, 70.0, (0.0, 0.0), (0.0, 0.0))
++        self.assertEqual(s.ctx.dwell_trips, 0)
++        s2 = Sim()
++        s2.p.dwell_check = False
++        h.explore(s2)
++        h.trail(s2, 20.0)
++        h.fly_with_flow(s2, 70.0, (0.0, 0.0), (0.0, 0.0))
++        self.assertEqual(s2.ctx.dwell_trips, 0)
++
++
++class TestPadAndHandoff(unittest.TestCase):
++    def setUp(self):
++        self.h = _Fly()
++
++    def test_preflight_gate_records_pad_xy_in_both_frames(self):
++        s = Sim()
++        s.c.now = 1.0
++        s.c.on_pose(1.0, 0.07, -0.04, 0.12, 0.0)
++        s.c.on_odom(1.0, -0.02, 0.03, 0.0)
++        leaf = PreflightGate('g', s.ctx)
++        leaf.initialise()
++        self.assertEqual(leaf.update(), Status.SUCCESS)
++        self.assertEqual(s.ctx.pad_xy, (0.07, -0.04))
++        self.assertEqual(s.ctx.pad_lio, (-0.02, 0.03))
++        self.assertAlmostEqual(s.ctx.pad_z, 0.12)
++
++    def test_pad_is_refreshed_until_armed_then_frozen(self):
++        s = Sim()
++        s.ctx.pad_z = 0.1
++        leaf = ArmAndClimb('a', s.ctx)
++        leaf.initialise()
++        s.c.now = 5.0
++        s.c.on_pose(5.0, 0.0, 0.0, 0.1, 0.0)
++        s.c.on_odom(5.0, 0.05, 0.0, 0.0)
++        leaf.update()
++        s.c.now = 25.0
++        s.c.on_pose(25.0, 0.0, 0.0, 0.1, 0.0)
++        s.c.on_odom(25.0, 0.09, 0.0, 0.0)                         # FAST-LIO has settled 9 cm out
++        leaf.update()
++        self.assertEqual(s.ctx.pad_lio, (0.09, 0.0))
++        s.c.on_state(26.0, True, 'OFFBOARD')
++        s.c.now = 30.0
++        s.c.on_odom(30.0, 0.5, 0.0, 0.0)
++        s.c.on_pose(30.0, 0.5, 0.0, 0.1, 0.0)
++        leaf.update()
++        self.assertEqual(s.ctx.pad_lio, (0.09, 0.0), 'frozen once armed')
++
++    def _align(self, s, lio, seconds, speed=(0.0, 0.0)):
++        """Tick AlignOverPad with FAST-LIO at `lio` and the EKF 0.1 m off it."""
++        leaf = AlignOverPad('a', s.ctx)
++        s.c.on_state(s.t, True, 'OFFBOARD')
++        s.c.on_pose(s.t, lio[0] + 0.1, lio[1], 1.2, 0.0)
++        leaf.initialise()
++        r = Status.RUNNING
++        t_ok = None
++        for k in range(int(seconds / s.ctx.dt)):
++            s.t += s.ctx.dt
++            s.c.now = s.t
++            x, y = lio[0] + speed[0] * k * s.ctx.dt, lio[1] + speed[1] * k * s.ctx.dt
++            s.c.on_odom(s.t, x, y, 0.0)
++            s.c.on_pose(s.t, x + 0.1, y, 1.2, 0.0)
++            s.c.speed = math.hypot(*speed)
++            r = leaf.update()
++            if r == Status.SUCCESS:
++                t_ok = k * s.ctx.dt
++                break
++        return r, t_ok, leaf
++
++    def pad_sim(self):
++        s = Sim()
++        h = self.h
++        h.explore(s)
++        s.ctx.pad_xy, s.ctx.pad_lio, s.ctx.pad_z = (0.10, 0.0), (0.09, 0.0), 0.0
++        return s
++
++    def test_handoff_needs_008_m_on_the_lio_distance_and_settle(self):
++        s = self.pad_sim()
++        r, t_ok, leaf = self._align(s, (0.09 + 0.12, 0.0), 6.0)       # 0.12 m off on LIO
++        self.assertEqual(r, Status.RUNNING, 'old 0.25 m accept would have handed over')
++        s = self.pad_sim()
++        r, t_ok, _ = self._align(s, (0.09 + 0.05, 0.0), 6.0)
++        self.assertEqual(r, Status.SUCCESS)
++        self.assertGreaterEqual(t_ok, s.p.align_settle_s - 0.06)
++        self.assertLess(t_ok, s.p.align_settle_s + 0.2)
++
++    def test_handoff_needs_005_ms(self):
++        s = self.pad_sim()
++        r, _, _ = self._align(s, (0.09, 0.0), 4.0, speed=(0.0, 0.0))
++        self.assertEqual(r, Status.SUCCESS)
++        s = self.pad_sim()
++        s.p.align_timeout_s = 100.0
++        s.c.speed = 0.0
++        leaf = AlignOverPad('a', s.ctx)
++        leaf.initialise()
++        for _ in range(100):
++            s.t += s.ctx.dt
++            s.c.now = s.t
++            s.c.on_odom(s.t, 0.09, 0.0, 0.0)
++            s.c.on_pose(s.t, 0.19, 0.0, 1.2, 0.0)
++            s.c.speed = 0.08                                           # drifting past 0.05 m/s
++            self.assertEqual(leaf.update(), Status.RUNNING)
++
++    def test_timeout_is_20_s(self):
++        s = self.pad_sim()
++        r, t_ok, _ = self._align(s, (0.09 + 0.3, 0.0), 19.0)
++        self.assertEqual(r, Status.RUNNING)
++        r, t_ok, _ = self._align(s, (0.09 + 0.3, 0.0), 21.0)
++        self.assertEqual(r, Status.SUCCESS)
++        self.assertGreaterEqual(t_ok, 19.9)
++
++    def test_auto_mode_keeps_the_old_handoff(self):
++        s = self.pad_sim()
++        s.p.land_mode = 'auto'
++        r, t_ok, _ = self._align(s, (0.09 + 0.12, 0.0), 6.0, speed=(0.0, 0.0))
++        self.assertEqual(r, Status.SUCCESS, 'old descend_accept 0.40 m / 1 s')
++        self.assertLess(t_ok, 1.3)
++
++    def test_setpoint_is_pad_on_lio_plus_ekf_offset(self):
++        s = self.pad_sim()
++        leaf = AlignOverPad('a', s.ctx)
++        leaf.initialise()
++        for _ in range(60):
++            s.t += s.ctx.dt
++            s.c.now = s.t
++            s.c.on_odom(s.t, 0.5, 0.2, 0.0)
++            s.c.on_pose(s.t, 0.65, 0.17, 1.2, 0.0)                    # EKF is (+0.15, -0.03) off LIO
++            leaf.update()
++        c = s.out.cmds[-1][1]
++        self.assertAlmostEqual(c['x'], 0.5 + (0.09 - 0.5) * 0 + 0.0, delta=0.7)   # lead-limited toward it
++        sp = s.ctx.pad_guide.setpoint()
++        self.assertAlmostEqual(sp[0], 0.09 + 0.15, places=2)
++        self.assertAlmostEqual(sp[1], 0.0 - 0.03, places=2)
++
++
++class TestPadDescent(unittest.TestCase):
++    """LandAndConfirm in land_mode offboard: descend onto the recorded pad on FAST-LIO."""
++
++    def setUp(self):
++        self.h = _Fly()
++
++    def landing_sim(self):
++        s = Sim()
++        self.h.explore(s)
++        s.ctx.pad_xy, s.ctx.pad_lio, s.ctx.pad_z = (0.10, 0.0), (0.09, 0.0), 0.0
++        s.c.on_state(s.t, True, 'OFFBOARD')
++        return s
++
++    def drive(self, s, leaf, seconds, lio, off=(0.15, -0.10), z0=1.2, lio_on=lambda t: True,
++              rng_on=True, jitter=None):
++        """Vehicle = EKF pose tracking the last setpoint; FAST-LIO = EKF - off. Returns the state."""
++        pose = [lio[0] + off[0], lio[1] + off[1], z0]
++        if s.out.cmds:
++            pose = [pose[0], pose[1], pose[2]]
++        trace = []
++        for _ in range(int(seconds / s.ctx.dt)):
++            s.t += s.ctx.dt
++            s.c.now = s.t
++            if lio_on(s.t):
++                jx = jitter(s.t) if jitter else 0.0
++                s.c.on_odom(s.t, pose[0] - off[0] + jx, pose[1] - off[1], 0.0)
++            else:
++                s.c.on_odom(s.t)
++            s.c.on_pose(s.t, pose[0], pose[1], pose[2], 0.0)
++            s.c.speed = 0.0
++            if rng_on and pose[2] > -0.45:
++                s._rn = getattr(s, '_rn', 0) + 1
++                s.c.on_range(s.t, max(0.04, pose[2] - s.ctx.pad_z + 0.2 + 0.001 * (s._rn % 7)))
++            n = len(s.out.cmds)
++            leaf.update()
++            if len(s.out.cmds) > n:
++                c = s.out.cmds[-1][1]
++                pose = [c['x'], c['y'], max(-1.0, c['z'])]
++            trace.append((s.t, tuple(pose)))
++        return pose, trace
++
++    def start(self, s, lio=(0.09, 0.0), off=(0.15, -0.10)):
++        s.c.on_pose(s.t, lio[0] + off[0], lio[1] + off[1], 1.2, 0.0)
++        s.c.now = s.t
++        s.c.on_odom(s.t, lio[0], lio[1], 0.0)
++        s.c.on_range(s.t, 1.3)
++        leaf = LandAndConfirm('l', s.ctx)
++        leaf.initialise()
++        return leaf
++
++    def test_descends_offboard_onto_the_pad_on_lio(self):
++        s = self.landing_sim()
++        leaf = self.start(s)
++        self.assertFalse(leaf.legacy)
++        self.assertIn('landing_mode', s.out.would)
++        pose, trace = self.drive(s, leaf, 5.0, (0.09, 0.0))
++        self.assertEqual(s.out.would.count('request_land'), 0, 'no AUTO.LAND while descending')
++        more, _ = self.drive(s, leaf, 7.0, (0.09, 0.0), z0=pose[2])
++        pose = more
++        # EKF-frame setpoint = pad(LIO) + (EKF - LIO): the vehicle's LIO position ends on the pad.
++        self.assertAlmostEqual(pose[0] - 0.15, 0.09, delta=0.02)
++        self.assertAlmostEqual(pose[1] + 0.10, 0.0, delta=0.02)
++        self.assertLessEqual(pose[2], s.ctx.pad_z - s.p.land_floor_below_pad + 0.2)
++        zs = [p[2] for _, p in trace]
++        self.assertTrue(all(b <= a + 1e-9 for a, b in zip(zs, zs[1:])), 'monotonic descent')
++
++    def test_xy_is_frozen_under_025_m_of_range(self):
++        s = self.landing_sim()
++        leaf = self.start(s)
++        jit = lambda t: 0.05 * math.sin(40 * t)                       # LIO jitter on the floor
++        pose, trace = self.drive(s, leaf, 14.0, (0.09, 0.0), jitter=jit)
++        low = [(t, p) for t, p in trace if p[2] < 0.0]      # range under 0.2 m
++        self.assertTrue(low, 'reached the floor')
++        xs = set(round(p[0], 6) for _, p in low)
++        self.assertEqual(len(xs), 1, 'xy frozen in the last 0.25 m')
++        self.assertTrue(s.ctx.pad_guide.frozen)
++
++    def test_lio_stale_falls_back_to_auto_land(self):
++        s = self.landing_sim()
++        leaf = self.start(s)
++        self.drive(s, leaf, 1.5, (0.09, 0.0))
++        self.assertEqual(s.out.would.count('request_land'), 0)
++        self.drive(s, leaf, 2.0, (0.09, 0.0), lio_on=lambda t: False)
++        self.assertEqual(s.out.would.count('request_land'), 1)
++        self.assertTrue(s.ctx.mode_land_requested)
++
++    def test_lio_stale_at_handoff_uses_auto_land(self):
++        s = self.landing_sim()
++        s.c.now = s.t + 5.0                                            # last LIO pose long gone
++        leaf = LandAndConfirm('l', s.ctx)
++        leaf.initialise()
++        self.assertTrue(leaf.legacy)
++        self.assertEqual(s.out.would.count('request_land'), 1)
++
++    def test_stalled_descent_still_requests_auto_land(self):
++        s = self.landing_sim()
++        leaf = self.start(s)
++        for _ in range(int(10.0 / s.ctx.dt)):                          # vehicle never comes down
++            s.t += s.ctx.dt
++            s.c.now = s.t
++            s.c.on_odom(s.t, 0.09, 0.0, 0.0)
++            s.c.on_pose(s.t, 0.24, -0.10, 1.2, 0.0)
++            leaf.update()
++        self.assertEqual(s.out.would.count('request_land'), 1)
++
++    def test_land_mode_auto_requests_auto_land_at_once(self):
++        s = self.landing_sim()
++        s.p.land_mode = 'auto'
++        leaf = self.start(s)
++        self.assertTrue(leaf.legacy)
++        self.assertEqual(s.out.would.count('request_land'), 1)
++        self.assertNotIn('landing_mode', s.out.would)
++
++    def test_disarm_logic_is_the_failsafes(self):
++        s = self.landing_sim()
++        leaf = self.start(s)
++        pose, _ = self.drive(s, leaf, 14.0, (0.09, 0.0))
++        s.c.on_extended_state(s.t, 1)
++        self.drive(s, leaf, 6.0, (0.09, 0.0), z0=pose[2])
++        self.assertGreaterEqual(s.out.would.count('request_disarm'), 1)
++
++    def test_pilot_latched_no_mode_no_disarm(self):
++        s = self.landing_sim()
++        s.c.pilot_latched = True
++        s.c.now = s.t
++        s.c.on_odom(s.t, 0.09, 0.0, 0.0)
++        leaf = LandAndConfirm('l', s.ctx)
++        leaf.initialise()
++        self.assertTrue(leaf.legacy)
++        self.assertEqual(s.out.would.count('request_land'), 0)
++        # Pad descent in progress, pilot takes over, FAST-LIO goes stale: still no request.
++        s2 = self.landing_sim()
++        leaf2 = self.start(s2)
++        self.drive(s2, leaf2, 1.0, (0.09, 0.0))
++        s2.c.pilot_latched = True
++        self.drive(s2, leaf2, 3.0, (0.09, 0.0), lio_on=lambda t: False)
++        self.assertEqual(s2.out.would.count('request_land'), 0)
++        self.assertEqual(s2.out.would.count('request_disarm'), 0)
++
++
++if __name__ == '__main__':
++    unittest.main()

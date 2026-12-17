@@ -1,0 +1,1592 @@
+# =============================================================================
+# NIDAR AirMouse - central mission configuration
+# =============================================================================
+# This file is the SINGLE SOURCE OF TRUTH for mission tunables.
+#
+# HOW IT REACHES EACH CONSUMER
+# ----------------------------
+# Four subsystems read four different formats, so one file alone cannot drive
+# all of them directly:
+#
+#   consumer                     reads                        mechanism
+#   ---------------------------  ---------------------------  ----------------------
+#   mission nodes (EDM, guard,   ROS parameter server         rosparam load (direct)
+#   mission_manager, detector)
+#   FUEL exploration             roslaunch <param> in          generator rewrites
+#                                algorithm.xml                 the <param> values
+#   FAST-LIO                     its own config/velodyne.yaml  generator rewrites it
+#   Gazebo                       static world/SDF XML          generator rewrites it
+#
+# So: edit THIS file, then run
+#       rosrun nidar_config apply_mission_config.py
+# which renders the three derived files and prints exactly what it changed.
+# Values consumed straight off the ROS param server need no regeneration.
+#
+# ADDING A NEW ARENA
+# ------------------
+#   1. drop the .stl into catkin_ws/src/nidar_sim/models/<name>/meshes/
+#   2. copy the arina_nidar model.sdf/model.config and set the scale/pose
+#   3. add an entry under arenas: below and point `arena.active` at it
+#   4. re-run the generator
+# =============================================================================
+
+nidar:
+
+  # ---------------------------------------------------------------------------
+  # ARENA
+  # ---------------------------------------------------------------------------
+  arena:
+    active: maze15       # which entry under `arenas` is in play
+
+  arenas:
+    arina_nidar:
+      model_name: arina_nidar    # Gazebo model:// name
+      mesh_units: mm             # source mesh authored in millimetres
+      mesh_scale: 0.001          # -> metres
+      # The model SDF already re-centres the mesh on its own origin, so this is simply
+      # where the arena CENTRE sits in the world. Leave at 0,0,0 unless deliberately
+      # offsetting the whole arena.
+      model_pose: {x: 0.0, y: 0.0, z: 0.0, roll: 0.0, pitch: 0.0, yaw: 0.0}
+      # resulting axis-aligned footprint in world coordinates
+      bounds: {x_min: -7.5, x_max: 7.5, y_min: -7.5, y_max: 7.5}
+      wall_height: 2.54
+      # measured from the mesh at the 1.4 m cruise slice
+      measured:
+        free_area_m2: 158.0
+        median_clearance_m: 0.48
+        max_clearance_m: 1.36
+        wall_segments: 606
+      # the single entrance, measured from the mesh
+      entry:
+        wall: south              # the wall the opening is in
+        line: -7.5               # y coordinate of that wall
+        center: {x: 0.0, y: -7.5}
+        width: 1.90
+        approach_heading_deg: 90.0   # world heading to fly to pass through (+Y = north)
+
+    # Tough test arena, user-supplied 29 Oct 2026 (arina.version3_tough.stl). Same footprint
+    # and door as arina_nidar, but tighter: median clearance 0.36 m vs 0.48 m, walls 2.0 m.
+    arina_v3_tough:
+      model_name: arina_v3_tough
+      mesh_units: m
+      mesh_scale: 1.0
+      # the model SDF re-centres the off-centre mesh and puts the slab top at z = 0.10
+      model_pose: {x: 0.0, y: 0.0, z: 0.0, roll: 0.0, pitch: 0.0, yaw: 0.0}
+      bounds: {x_min: -7.5, x_max: 7.5, y_min: -7.5, y_max: 7.5}
+      wall_height: 2.10
+      # measured from the mesh: free area = 225 m2 minus the 32.1 m2 wall footprint; clearances
+      # at the 1.4 m cruise slice on a 0.25 m grid
+      measured:
+        free_area_m2: 192.9
+        median_clearance_m: 0.36
+        max_clearance_m: 1.21
+        wall_segments: 180        # top-face triangles, not the slice count used above
+      entry:
+        wall: south
+        line: -7.5
+        center: {x: 0.0, y: -7.5}
+        width: 1.90
+        approach_heading_deg: 90.0
+      # This mesh's rooms are not on the 2 m grid centres, so the global placements would put
+      # survivors in walls. Six rooms, one per region, each the clearance peak of its room
+      # (0.85-1.21 m to the nearest wall), facing the arena centre.
+      survivor_placements:
+        - {id: 1, name: survivor_1, x: -2.25, y: -5.00, yaw:  1.1526}   # SW room   (1.16 m)
+        - {id: 2, name: survivor_2, x:  2.25, y: -4.75, yaw:  2.0130}   # SE room   (1.21 m)
+        - {id: 3, name: survivor_3, x:  6.00, y: -1.50, yaw:  2.8966}   # E room    (1.12 m)
+        - {id: 4, name: survivor_4, x: -6.25, y:  3.00, yaw: -0.4475}   # W room    (1.00 m)
+        - {id: 5, name: survivor_5, x:  2.50, y:  2.75, yaw: -2.3086}   # NE room   (0.95 m)
+        - {id: 6, name: survivor_6, x: -4.25, y:  5.00, yaw: -0.8662}   # NW room   (0.85 m)
+
+    # arina_v3_tough with its walls stretched to 8.0 m (29 Oct 2026: the real arena will be 8 m
+    # tall). Same mesh x/y and slab; only vertices above the slab top were scaled (x4), so the
+    # footprint, door, clearances and survivor rooms are identical to arina_v3_tough.
+    arina_v3_tough_8m:
+      model_name: arina_v3_tough_8m
+      mesh_units: m
+      mesh_scale: 1.0
+      model_pose: {x: 0.0, y: 0.0, z: 0.0, roll: 0.0, pitch: 0.0, yaw: 0.0}
+      bounds: {x_min: -7.5, x_max: 7.5, y_min: -7.5, y_max: 7.5}
+      wall_height: 8.10
+      measured:
+        free_area_m2: 192.9
+        median_clearance_m: 0.36
+        max_clearance_m: 1.21
+        wall_segments: 180
+      entry:
+        wall: south
+        line: -7.5
+        center: {x: 0.0, y: -7.5}
+        width: 1.90
+        approach_heading_deg: 90.0
+      survivor_placements:
+        - {id: 1, name: survivor_1, x: -2.25, y: -5.00, yaw:  1.1526}
+        - {id: 2, name: survivor_2, x:  2.25, y: -4.75, yaw:  2.0130}
+        - {id: 3, name: survivor_3, x:  6.00, y: -1.50, yaw:  2.8966}
+        - {id: 4, name: survivor_4, x: -6.25, y:  3.00, yaw: -0.4475}
+        - {id: 5, name: survivor_5, x:  2.50, y:  2.75, yaw: -2.3086}
+        - {id: 6, name: survivor_6, x: -4.25, y:  5.00, yaw: -0.8662}
+
+    # Previous arena, kept so it can be switched back to for regression runs.
+    nidar_arena:
+      model_name: nidar_arena
+      mesh_units: m
+      mesh_scale: 1.0
+      model_pose: {x: 0.0, y: 0.0, z: 0.0, roll: 0.0, pitch: 0.0, yaw: 0.0}
+      bounds: {x_min: -7.5, x_max: 7.5, y_min: -7.5, y_max: 7.5}
+      wall_height: 2.44
+      measured:
+        free_area_m2: 143.0
+        median_clearance_m: 0.42
+        max_clearance_m: 1.26
+        wall_segments: 584
+      entry:
+        wall: south
+        line: -7.5
+        center: {x: 0.0, y: -7.5}
+        width: 15.0              # this arena's whole south face is open
+        approach_heading_deg: 90.0
+
+    # 15 x 15 m maze, user file "Arena 15x15m New.STL" (26 Nov 2026; mm, Y up -> converted to
+    # metres / Z up in nidar_sim/models/maze15). 1 m grid, 50 mm walls, a 0.20 m slab whose top
+    # the model puts at z = 0.10 (as arina_nidar). Measured from the mesh (README in
+    # PLANNING_DOCS/patches/2026-11-26_maze15/):
+    #   clear corridor widths 0.90 / 0.95 / 1.00 m (walls sit on either side of the grid lines);
+    #   the narrowest, 0.90 m, is BELOW the rules' 1.0 m, and walls stand 2.338 m above the
+    #   slab top, BELOW the rules' 2.438 m (8 ft): verify_competition_specs.py FAILs both.
+    #   The single opening is at the WEST END of the south wall (a corner), 0.95 m clear
+    #   (x -7.45 .. -6.50), not at x = 0 like the other arenas.
+    # This key keeps the footprint on the world origin (+/-7.5, the same as every other arena), so
+    # the guard / FUEL boxes (guard.explore, guard.mission: x +/-7.25) still cover the whole maze;
+    # the door is then 6.975 m WEST of the launch pad (0, -9.5). The entry/return code takes the
+    # door from entry.center below, but that pad-to-door offset is UNTESTED in sim.
+    # Planner fit (AirMouse, inflation 0.40 on 0.05 m cells): 1 free cell across a 0.90 m lane,
+    # 2 across the 0.95 m door; 0 if LiDAR hits land one cell in front of a wall face.
+    # 27 Nov 2026: rebuilt rule-compliant 14x14 maze (nidar_analysis/arena_fix/rebuild.py): corridors 1.014-1.039 m,
+    # walls 2.50 m above the slab; source 'Arena 15x15m New - fixed 14x14.STL'.
+    maze15:
+      model_name: maze15
+      mesh_units: m              # meshes/maze15.stl is already metres, Z up
+      mesh_scale: 1.0
+      # the model SDF re-centres the mesh and puts the slab top at z = 0.10
+      model_pose: {x: 0.0, y: 0.0, z: 0.0, roll: 0.0, pitch: 0.0, yaw: 0.0}
+      bounds: {x_min: -7.5, x_max: 7.5, y_min: -7.5, y_max: 7.5}
+      # 2026-11-27 strike fix F2: inner faces of the outer walls at flight height (measured on
+      # meshes/maze15.stl at z 1.2 and 1.5: walls 0.05 m thick). apply_mission_config.py writes
+      # them as the guard's world_x/y bounds (guard_world_bounds), except the entry (south) side,
+      # which keeps guard.mission.y_min so the pad and door approach stay inside the envelope.
+      inner_bounds: {x_min: -7.45, x_max: 7.45, y_min: -7.45, y_max: 7.45}
+      wall_height: 2.60          # wall tops above the world ground; 2.50 m above the slab top (fixed 27 Nov)
+      # free area = 225 m2 minus the 11.16 m2 wall footprint; clearances at cruise height on a
+      # 0.25 m grid; wall_segments = wall-top triangles
+      measured:
+        free_area_m2: 211.9
+        median_clearance_m: 0.33
+        max_clearance_m: 0.91
+        wall_segments: 224
+      entry:
+        wall: south
+        line: -7.5
+        center: {x: -6.930, y: -7.5}
+        width: 1.039
+        approach_heading_deg: 90.0
+      # survivors placed per the user's layout picture (27 Nov), each snapped to the nearest
+      # corridor point with >= 0.49 m wall clearance at 1.2 m height.
+      # 28 Nov (survivor_rca): S1, S3, S4 moved >= 0.25 m off the scoring grid lines (same cell,
+      # same corridor / pocket): S1 x -4.808 -> -4.740 and S4 x -4.808 -> -4.740 (were 0.192 m
+      # from x = -5); S3 y -4.985 -> -4.740 (was 0.015 m from y = -5; 0.245 m deeper into its
+      # dead-end pocket, still 0.48 m from the pocket's end wall). Checked by
+      # apply_mission_config.py (survivors.placement_check).
+      survivor_placements:
+        - {id: 1, name: survivor_1, x: -4.740, y: -4.269, yaw: 0.0000}
+        - {id: 2, name: survivor_2, x: 0.600, y: -5.969, yaw: 0.0000}
+        - {id: 3, name: survivor_3, x: 3.727, y: -4.740, yaw: 0.0000}
+        - {id: 4, name: survivor_4, x: -4.740, y: 2.008, yaw: 0.0000}
+        - {id: 5, name: survivor_5, x: -0.408, y: 0.508, yaw: 0.0000}
+        - {id: 6, name: survivor_6, x: 5.842, y: 2.100, yaw: 0.0000}
+  launch_pad:
+    enabled: true
+    model_name: launch_pad
+    # maze15 (27 Nov, user picture): 1.0 m due south of the maze door (x -6.930).
+    # nidar_arena used {x: 0.0, y: -9.5} (2.0 m south of its door) -- restore it when switching back.
+    center: {x: -6.930, y: -8.5}
+    size: 1.5                    # square edge, metres
+    thickness: 0.03              # keep small: FAST-LIO pins Z off the TFmini
+    spawn_yaw: 1.5707963         # +Y (north), facing the door
+
+  # ---------------------------------------------------------------------------
+  # VEHICLE
+  # ---------------------------------------------------------------------------
+  vehicle:
+    # PX4 airframe/model spawned by test_takeoff.sh: x500_vlp16 (VLP-16 + flight-controller IMU)
+    # or x500_mid360 (Livox Mid-360 + its built-in IMU, the real drone's LiDAR), or the alternates
+    # x500_airy96 / x500_jt128 (RoboSense Airy 96 / Hesai JT128 upside down under the belly, their
+    # built-in IMUs; lidar_airy96 / lidar_jt128 below). After changing it run
+    # apply_mission_config.py: FAST-LIO, FUEL, the world->map TF and the guard all depend on which
+    # IMU is the odometry body.
+    model: x500_mid360
+    # Physical collision radius, X500 AS SHRUNK ON 2026-09-06: rotor hubs at
+    # (+/-0.120, +/-0.120) = 0.1697 m from centre, each rotor collision is a 0.100 m-radius
+    # cylinder disc -> 0.2697 m, span 0.539 m.
+    #
+    # WHY IT SHRANK. At the previous 0.386 (span 0.771 m) the vehicle did not fit arina_nidar:
+    # the arena's median corridor at cruise height is 0.80 m, so the disc filled it edge to
+    # edge. Measured over one 460 s flight: median wall clearance 0.342 m -- BELOW the prop
+    # radius -- and 50.8% of the flight with the propeller disc inside a wall. The vehicle
+    # jammed in a 2 m strip for 226 s while coverage sat frozen at 38.3% for 406 s.
+    # The margin against planner.obstacles_inflation (0.40) was 14 mm, against a measured
+    # localisation error of 101-160 mm median. 0.2697 makes that margin 130 mm.
+    # See PLANNING_DOCS/airframe_arena_fit_root_cause_and_plan_2026-09-06.md.
+    #
+    # NOTHING may plan with a smaller inflation than this. See planner.obstacles_inflation.
+    collision_radius: 0.2697
+    cruise_altitude_world: 1.5   # metres AGL
+    # Height of base_link above the surface it is parked on, i.e. how far the spawn must be
+    # lifted so nothing bolted underneath starts the run inside the pad.
+    # Must exceed the LOWEST hanging component measured in the vehicle SDF:
+    #     X500 centre plate         bottom at -0.018
+    #     TFmini (belly-mounted)    bottom at -0.0698
+    #     A8 mini camera            bottom at -0.0935
+    #     skid rails                bottom at -0.2195   <- governs
+    # Was a bare 0.07 hardcoded in two places, sized for the airframe alone; once the camera and
+    # rangefinder were mounted under the belly that spawned both inside the launch pad.
+    # 0.23 is MEASURED, not nominal: dropped from 0.30 the X500 settles with base_link 0.2272 m
+    # above the pad surface, i.e. the rails compress ~8 mm into contact. Spawning at exactly the
+    # nominal 0.2195 would start the vehicle already interpenetrating the pad.
+    belly_clearance: 0.23
+
+  # ---------------------------------------------------------------------------
+  # VEHICLE PROFILES (2026-11-20)
+  # ---------------------------------------------------------------------------
+  # Overrides for a second simulated airframe, DEEP-MERGED over this whole file when that vehicle
+  # is selected (VEHICLE=f450_mid360 ./scripts/test_takeoff.sh, see the notes). The default vehicle
+  # (vehicle.model above) never reads this block, so no value above changes. apply_mission_config.py
+  # renders each profile into its OWN files (f450_mid360.sdf, airframe 1029, nidar_sim_f450_mid360.yaml,
+  # f450_mid360.urdf, flight_envelope_guard_f450_mid360.yaml, nidar_fuel_upstream_f450_mid360.launch);
+  # the x500 files are not touched. Measured values, derivations and how to revert:
+  # PLANNING_DOCS/patches/2026-11-20_f450/f450_notes.md.
+  vehicle_profiles:
+    f450_mid360:
+      vehicle:
+        # Prop reach measured from where the guard and FUEL put the vehicle: the odometry body
+        # (Mid-360 IMU) at (0.02825, 0.02329) in base_link, not base_link. Farthest tip: hub
+        # (-0.15556, -0.15556) is 0.2565 m from the body, + 0.0889 prop = 0.345 m (user decision
+        # 2026-11-20; 0.309 from base_link).
+        collision_radius: 0.345
+        belly_clearance: 0.155       # base_link (estimated CoM) 0.152 m above the gear feet, +3 mm settle
+        # The x500 rule wants obstacles_inflation >= collision_radius + 0.10. Inflation stays 0.40
+        # (same map connectivity as the x500; 0.45 is where arina_nidar disconnects), which leaves
+        # 0.40 - 0.345 = 0.055 m over the reach: stated here, accepted by the user (2026-11-20).
+        min_inflation_margin: 0.055
+        # Prop geometry the generator checks the Mid-360's lowest rays against (exact ray/disc test).
+        prop_hub_xy: 0.15556         # hubs at (+-, +-) this, i.e. 0.220 m at +-45 deg
+        prop_radius: 0.0889          # 7 in
+        prop_top_z: 0.0425           # prop plane 0.0384 (top of the motor bells) + blade thickness
+        plate_top: 0.080             # upper deck top, where the LiDAR standoff (visual) starts
+      lidar_mid360:                  # measured from the CAD (optical origin, 47 mm above the bottom face)
+        mount_height: 0.186
+        mount_x: 0.033
+        mount_y: 0.0
+        mount_pitch_deg: 20.0
+      rangefinder:                   # MTF-01P ToF channel, lens face under the battery plate
+        mount_offset: 0.0586
+        mount_x: 0.083
+        mount_y: 0.006
+        range_min: 0.03              # parked the face is 0.094 m up (TFmini's 0.10 would read nothing)
+        range_max: 8.0
+      flow_sensor:
+        mount: {x: 0.083, y: -0.006, z: -0.0586}   # MTF-01P flow lens, beside the range aperture
+      planner:
+        obstacles_inflation: 0.40
+        # FUEL A* escape clearances (algorithm.xml astar/escape_min/max_clearance, 0.32 / 0.35 for the
+        # x500): raised to the inflation for this vehicle, since 0.32-0.35 is inside its 0.345 reach.
+        # Written only into the f450 FUEL launch as overrides.
+        astar_escape_min_clearance: 0.40
+        astar_escape_max_clearance: 0.40
+      # guard: no override. hard_m is the default 0.40 (= reach 0.345 + 0.055). The clearance
+      # z_min_m / z_max_m are DERIVED by the generator (the x500's band kept at the same height
+      # around base_link, in this vehicle's LiDAR body frame); the rear keys are LiDAR-relative
+      # (same sensor, same 20 deg pitch) and stay as above.
+    # AirMouse (2026-11-25): the user's new CAD (AirMouse.STL, 403 x 219 x 406 mm, ducted X-quad
+    # with four round prop guards). Same pipeline as f450_mid360; every number measured from the
+    # STL, masses and motors ASSUMED from the F450 profile. Nose = STL -Z (the Mid-360 and the
+    # MTF-01P both sit on that side and the LiDAR leans that way). Select: VEHICLE=airmouse_mid360.
+    # Derivations, assumptions, how to revert: PLANNING_DOCS/patches/2026-11-25_airmouse/airmouse_notes.md.
+    airmouse_mid360:
+      vehicle:
+        # Reach measured from the odometry body (Mid-360 IMU at (0.0801, 0.0233) in base_link), as
+        # for the F450: farthest guard rim = rear-right hub (-0.1048, -0.1048) 0.2250 m away
+        # + guard outer radius 0.097 = 0.322 m (0.245 m from base_link = the measured guard radius).
+        collision_radius: 0.322
+        belly_clearance: 0.101       # base_link (estimated CoM) 0.0982 m above the gear feet, +3 mm settle
+        # Margins NOT changed (user rule): inflation 0.40, guard hard_m 0.40 / slow_m 0.85 as for
+        # every vehicle. The x500 rule wants inflation >= collision_radius + 0.10; the real margin
+        # here is 0.40 - 0.322 = 0.078 m, stated as for the F450 (0.055) -- USER TO CONFIRM.
+        min_inflation_margin: 0.078
+        # For this vehicle the ray test runs against the PROP GUARDS (they enclose the props and
+        # stand higher), so the generator's prop keys describe the guard: hub offset, guard outer
+        # radius (0.097: 0.1482 + 0.097 = 0.245 m, the STL's max horizontal radius) and guard top.
+        prop_hub_xy: 0.1048          # hubs at (+-, +-) this, i.e. 0.1482 m at +-45 deg (STL spacing 209.5 mm)
+        prop_radius: 0.097           # guard outer radius (ring vertices 0.0986, polygon flat 0.0969)
+        prop_top_z: 0.0208           # guard posts top (STL y 120.1); rings STL y 76-80 / 109-113
+        prop_guard_radius: 0.097     # informational (verify_competition_specs.py): sim has guard collisions
+        prop_blade_radius: 0.0899    # measured blade tip (7 in tri-blade), prop plane z -0.0093
+        plate_top: 0.050             # top deck (STL y 150), where the LiDAR standoff (visual) starts
+      lidar_mid360:                  # measured from the CAD (optical origin, 47 mm above the bottom face)
+        mount_height: 0.1062
+        mount_x: 0.0803
+        mount_y: 0.0
+        mount_pitch_deg: 14.2        # housing axis leans 14.2 deg forward (flat bracket faces, dome axis)
+      rangefinder:                   # MTF-01P ToF channel, lens face under the frame plate
+        mount_offset: 0.0016         # lens face STL y 97.7, base_link at STL y 99.3
+        mount_x: 0.0456
+        mount_y: 0.0048              # +y aperture = range (ASSUMED, as on the F450)
+        range_min: 0.03
+        range_max: 8.0
+      flow_sensor:
+        mount: {x: 0.0456, y: -0.0047, z: -0.0016}   # MTF-01P flow lens, the -y aperture
+      planner:
+        obstacles_inflation: 0.40
+        # FUEL A* escape clearances raised to the inflation as for the F450 (0.32-0.35 is inside
+        # this vehicle's 0.322 reach). Written only into the airmouse FUEL launch.
+        astar_escape_min_clearance: 0.40
+        astar_escape_max_clearance: 0.40
+      # guard: hard_m 0.40 / slow_m 0.85 are the defaults (hard_m = reach 0.322 + 0.078), no margin
+      # override. z_min_m / z_max_m are derived by the generator as for the F450.
+      # 2026-11-25 centre: the Mid-360 is 0.08 m ahead of base_link, so measured from the LiDAR the
+      # rear gap at hard_m was only 0.40 - 0.08 - 0.245 = 0.075 m (front 0.235). center_on_base
+      # measures the clearance from base_link: 0.155 m all round (README in
+      # /home/developer/nidar_analysis/airmouse_center/).
+      guard:
+        clearance:
+          center_on_base: true
+
+  # ---------------------------------------------------------------------------
+  # LIDAR  (VLP-16)
+  # ---------------------------------------------------------------------------
+  # NOTE: blind/scan_line/extrinsic are rendered into
+  # catkin_ws/src/FAST_LIO/config/velodyne.yaml by the generator.
+  lidar:
+    topic: /velodyne_points
+    # Height of velodyne_link above base_link. THIS ONE NUMBER drives, via the generator:
+    #   * the velodyne_link <pose> in x500_vlp16.sdf
+    #   * the length and position of the standoff mast that holds it up
+    #   * FAST-LIO's mapping/extrinsic_T, which must equal the mount pose exactly
+    # so raising or lowering the lidar is a single edit here followed by
+    #     rosrun nidar_config apply_mission_config.py
+    # rather than three hand edits that drift apart (they did: the SDF said 0.20, the
+    # generator wrote 0.28 into a file nothing loads, and the live config still said 0.12).
+    #
+    # THE FLOOR IS SET BY THE PROPELLERS, and the generator refuses anything below it.
+    # The lowest ring leaves at -15 deg, so at radius r it has dropped r*tan(15) = 0.26795*r.
+    # Measured off the real x500 geometry:
+    #     prop COLLISION boxes  0.27923 long, hubs at r = 0.24607  -> tips at r = 0.3857,
+    #                           top of the box z = 0.0604   -> needs mount > 0.1637
+    #     prop VISUAL meshes    span r = 0.1780 .. 0.3637, z = 0.0440 .. 0.0694
+    #                                                      -> needs mount > 0.1668  <- governs
+    # At 0.20 the lowest ring passes 36 mm over the collision tip and 33 mm over the visual
+    # tip, so no scan line is chopped anywhere in the blade annulus.
+    # A hand-set 0.0889 (placement rig, 2026-09-06) crossed the prop plane at r = 0.108, the
+    # inner edge of the sweep, and cut the lower rings across nearly the whole annulus.
+    mount_height: 0.20
+    # Half of the vertical FOV, radians. The Gazebo sensor scans -0.261799..+0.261799
+    # (+/-15 deg). FUEL's perception_utils/top_angle MUST match this or the planner
+    # credits viewpoints with seeing cells the sensor cannot return.
+    vertical_half_fov_rad: 0.261799
+    beams: 16
+    horizontal_samples: 1800
+    # Sensor range window, written into both the <ray> block and the plugin in x500_vlp16.sdf.
+    # min_range is the Gazebo sensor's own floor: nothing closer is EVER returned, whatever
+    # `blind` says, so the two have to move together for a small blind radius to mean anything.
+    min_range: 0.05
+    # 130 m was the real VLP-16's spec sheet, not this arena. The arena is 15 x 15 m with 2.5 m
+    # walls, so the longest possible return is its 21 m diagonal; every ray cast beyond that is
+    # pure CPU. 30 m keeps comfortable headroom over the diagonal.
+    max_range: 30.0
+    # Returns closer than this are discarded before FAST-LIO sees them AND before they enter
+    # the ikd-tree map. Must be >= min_range to be meaningful.
+    # History: at 2.0 the vehicle went blind against walls - in a 15 m arena with interior
+    # rooms it is routinely within 2 m of several walls at once, so whole scans were thrown
+    # away, FAST-LIO logged "No Effective Points!", dead-reckoned on IMU and ran away 8 m.
+    # It was then 0.35 to reject propeller self-returns. It no longer has to: with the mount at
+    # 0.20 the lowest ring clears the outermost blade by 33 mm, and nothing else on the
+    # airframe is in the beam either (the plate rim at r = 0.177 sits 0.12 m below the lowest
+    # ray there). The only object inside 0.35 m is the standoff mast at r = 0.008, which is
+    # inside min_range and never returns. So this can now sit at the sensor floor.
+    blind: 0.05
+    # FAST-LIO IMU->LiDAR extrinsic is DERIVED from mount_height by the generator, as
+    # [0, 0, mount_height]; there is deliberately no second copy of it here to drift.
+    # Measured from base_link, not from the SDF's /imu_link at z = 0.02, because imu_topic is
+    # /mavros/imu/data and PX4 has no IMU lever arm configured (EKF2_IMU_POS_* unset) - so
+    # EKF2, and relay_odometry.py feeding FAST-LIO's output back as vision_pose, all treat the
+    # IMU as being AT base_link. extrinsic_R is identity: velodyne_link carries rpy 0 0 0 and
+    # mavros publishes IMU in the same FLU body frame.
+    # Persisting every scan for the whole flight exhausted RAM and got runs OOM-killed
+    # before the file was ever written. Keep false for anything longer than a minute.
+    pcd_save_en: false
+
+  # ---------------------------------------------------------------------------
+  # RANGEFINDER  (TFmini Plus, belly-mounted, downward)
+  # ---------------------------------------------------------------------------
+  lidar_mid360:
+    topic: /livox/lidar
+    imu_topic: /livox/imu
+    # Height of the LiDAR optical origin above base_link. The lowest ray toward the props must clear
+    # the prop tips; the generator refuses heights that do not. Upright that ray is -7 deg (0.122
+    # was enough); pitched 20 deg nose-down it is ~-26 deg, so 0.21 (needs > 0.19).
+    # PLACEHOLDER until the real mount is measured.
+    mount_height: 0.21
+    # Optical origin above the sensor's bottom face (draws the standoff). ~47 mm: the factory
+    # extrinsic puts the IMU 44.1 mm below the origin, just above the base.
+    origin_above_bottom: 0.047
+    # IMU position in the LiDAR frame = -(FAST-LIO's factory extrinsic_T [-0.011,-0.02329,0.04412]).
+    imu_offset: [0.011, 0.02329, -0.04412]
+    # The sensor's own vertical FOV (datasheet -7..+52 deg), in its housing frame.
+    el_min_deg: -7.0
+    el_max_deg: 52.0
+    # Housing pitch on the mount, degrees, + = nose down: 0 = upright (axis vertical, "90 deg");
+    # 20 = axis 70 deg from horizontal. Upright, in the open-top arena the -7 deg ray meets the
+    # floor ~13 m out (beyond the walls), so FAST-LIO gets no floor at all; pitched 20 deg ~9% of
+    # rays land on the floor ahead (ray-cast estimate 2026-10-14). The cost: behind the drone the
+    # view starts above the horizon. The generator derives the IMU lever arm, FAST-LIO's
+    # extrinsic + IMU rotation, the URDF, PX4 EKF2_EV_POS and FUEL's view model from this.
+    mount_pitch_deg: 20.0
+    # Mid-360S data under 0.2 m is reference-only (plan section 2).
+    blind: 0.2
+    # FAST-LIO det_range: datasheet 40 m @10% reflectivity.
+    det_range: 40
+
+  # ALTERNATE LIDARS (2026-10-23), vehicles x500_airy96 and x500_jt128
+  # (PLANNING_DOCS/lidar_switching_airy96_jt128_plan_2026-10-23.md). Both see the hemisphere ABOVE
+  # their base, so upright on the mast they would see no floor in the open-top arena: they hang
+  # UPSIDE DOWN under the belly. Keys as lidar_mid360, plus:
+  #   mount_x, mount_y      optical origin in base_link, metres (the Mid-360 is at x = y = 0)
+  #   mount_height          optical origin above base_link: NEGATIVE, it is under the belly
+  #   mount_roll_deg        180 = upside down. Mount rotation = Ry(pitch) * Rx(roll), so with roll
+  #                         180 a NEGATIVE pitch raises the forward edge of the view above the
+  #                         horizon (and lowers the rear one)
+  #   origin_above_base     optical origin above the mounting face, sensor upright
+  #   body_height, body_diameter   housing size: draws it and checks the ground clearance
+  #   lidar_to_imu_R        the built-in IMU's axes against the LiDAR's, row-major, v_imu = M v_lidar
+  #   gyro_scale            FAST-LIO mapping/imu_gyr_scale: 1 = rad/s, 0.0174533 = deg/s
+  # The mount (x, height, tilt) puts every belly part (A8 mini, TFmini, flow) above the sensor's
+  # view, so only the legs and skids are seen, inside blind. ALL PLACEHOLDERS until the real
+  # sensors are measured (plan sections 7-8); the IMU axes/units are the user-reported ones.
+  lidar_airy96:
+    topic: /rslidar_points
+    imu_topic: /rslidar_imu_data
+    mount_x: -0.10
+    mount_y: 0.0
+    mount_height: -0.14
+    mount_roll_deg: 180.0
+    # Upside down the Airy sees nothing above its base plane (0 deg), so it would never see the
+    # top of FUEL's slab: tilted so the forward view reaches 15 deg above the horizon.
+    mount_pitch_deg: -15.0
+    origin_above_base: 0.048
+    body_height: 0.063
+    body_diameter: 0.060
+    imu_offset: [0.0, 0.0, -0.025]
+    # rslidar_sdk issues #197/#203: the IMU is rotated against the points and reports g.
+    lidar_to_imu_R: [0, -1, 0, -1, 0, 0, 0, 0, -1]
+    gyro_scale: 1.0
+    # Datasheet 360 x 90 deg "hemispherical": 0..+90 deg upright (VERIFY).
+    el_min_deg: 0.0
+    el_max_deg: 90.0
+    rings: 96
+    # Legs and skids are 0.10-0.27 m from the sensor.
+    blind: 0.3
+    # Datasheet 30 m @10%.
+    det_range: 30
+  lidar_jt128:
+    topic: /lidar_points
+    imu_topic: /lidar_imu
+    mount_x: -0.10
+    mount_y: 0.0
+    mount_height: -0.12
+    mount_roll_deg: 180.0
+    # The JT128 reaches ~4.5 deg past its base plane, so upside down it already sees a little
+    # above the horizon all round: untilted to start with.
+    mount_pitch_deg: 0.0
+    origin_above_base: 0.061
+    body_height: 0.073
+    body_diameter: 0.0625
+    imu_offset: [0.0, 0.0, -0.035]
+    lidar_to_imu_R: [1, 0, 0, 0, 1, 0, 0, 0, 1]
+    # HesaiLidar_ROS_2.0 passes the SDK's IMU values through unconverted; deg/s assumed (VERIFY).
+    gyro_scale: 0.0174533
+    # Product page 189 deg vertical through the zenith: -4.5..+90.5 deg upright (VERIFY).
+    el_min_deg: -4.5
+    el_max_deg: 90.5
+    rings: 128
+    blind: 0.3
+    # Product page 40 m @10% (brochure: 30 m).
+    det_range: 40
+
+
+  # This sensor defines the ALTITUDE DATUM for the entire stack. EKF2_HGT_REF=2 makes it PX4's
+  # only height source, and FAST-LIO pins its published Z to it, so everything that flies to an
+  # altitude - the guard, FUEL's map box, FUEL's viewpoints, the EDM's cruise setpoint - is
+  # ultimately measured from here.
+  rangefinder:
+    topic: /tfmini/range
+    # Distance from base_link DOWN to the beam origin, metres. MUST equal three other things:
+    #   * the tfmini_lidar <include> pose z in x500_vlp16.sdf   (-0.0573)
+    #   * PX4's EKF2_RNG_POS_Z in the airframe file             (+0.0573)
+    #   * FAST-LIO's mapping/tfmini_mount_offset                (generated from here)
+    # The generator writes the FAST-LIO one and checks the PX4 one.
+    mount_offset: 0.0573
+    # The sensor's own usable band. Deliberately NOT taken from the Range message: Gazebo fills
+    # msg->max_range from the <ray> element, and the ray sensor reports exactly that value when
+    # the beam hits nothing, so a bounds test against it accepts the no-return sentinel. On
+    # 2026-09-04 that pinned the published altitude to 34.95 m after touchdown.
+    range_min: 0.10
+    range_max: 12.0
+
+  # ---------------------------------------------------------------------------
+  # SIMULATION SPEED  (SITL only)
+  # ---------------------------------------------------------------------------
+  # Target sim-time / wall-time ratio for Gazebo (world <physics>, GENERATED). 1.0 = real time.
+  # Above 1 shortens trials, but every node still computes in wall time: FAST-LIO, FUEL and the
+  # detector get proportionally less wall time per simulated second, and the GPU renders the
+  # cameras that much faster. Check FAST-LIO keeps up (no scan backlog) before trusting results.
+  simulation:
+    # 2.0 aborts gzserver right after the vehicle spawns (3/3 tries on 2026-10-14, also with the
+    # GPU idle; no message, no core file). Keep 1.0 until that is debugged.
+    speed: 1.0
+
+  # ---------------------------------------------------------------------------
+  # OPTICAL FLOW  (downward, on the flight controller)
+  # ---------------------------------------------------------------------------
+  # The real drone carries one (confirmed 2026-10-08). Out of the arena, with one flat wall in
+  # view, FAST-LIO cannot fix position ALONG the wall and slid up to 0.85 m from a pad 7 m out
+  # (0.03 m from 3 m), which lost the gate. Flow measures horizontal velocity over the floor
+  # regardless of walls, and FAST-LIO fuses it every scan (nidar_slam flow_velocity.py ->
+  # laserMapping.cpp flow aid). In SITL the x500_mid360 carries PX4's px4flow simulation
+  # (nidar_sim/models/nidar_flow) and the path is the real one: PX4 -> OPTICAL_FLOW_RAD -> mavros.
+  # Consumers (generated): the nidar_flow include pose in x500_mid360.sdf, flow/enable in
+  # nidar_sim_mid360.yaml. Read at runtime: flow_velocity.py.
+  flow_sensor:
+    enabled: true                # fuse it in FAST-LIO (false: FAST-LIO runs LiDAR-only as before)
+    raw_topic: /mavros/px4flow/raw/optical_flow_rad
+    velocity_topic: /flow/velocity
+    # Lens position in base_link (FLU), metres: on the belly, clear of the A8 mini's gimbal ball. On
+    # the real drone the MTF-01P carries the flow and the range: hardware.yaml rangefinder.mount x/y
+    # must match. PLACEHOLDER until the real mount is measured.
+    mount: {x: 0.0, y: 0.045, z: -0.03}
+    quality_min: 50              # of 255; below this a sample is dropped
+    range_min: 0.10              # floor distance band the sensor is trusted in, metres
+    range_max: 4.0
+    max_speed: 3.0               # m/s; faster is a bad sample
+    # m/s 1-sigma at full quality, x sqrt(255 / quality) below it. Measured in SITL against Gazebo
+    # truth: ~0.01-0.02 m/s in the air, 0 at rest. 0.10 with a 1/quality scale (0.14-0.34 m/s in
+    # practice) was too weak to hold FAST-LIO against its own along-wall pull (0.75 m slide); 0.05
+    # still let it creep ~0.02 m/s. RE-MEASURE on the real sensor and floor before trusting this.
+    sigma_v: 0.03
+    # Added to sigma per m/s of climb/sink: near the floor the image expansion of a climb reads as
+    # sideways flow (0.06 m/s false drift at liftoff, measured). 0.3 makes a 0.5 m/s climb +0.15.
+    climb_sigma_gain: 0.3
+
+
+  # ---------------------------------------------------------------------------
+  # CAMERA  (SIYI A8 mini)
+  # ---------------------------------------------------------------------------
+  camera:
+    enabled: true
+    topic: /camera/image_raw
+    width: 640                   # sim only; the real A8 mini does 1080p/4K
+    height: 480
+    fps: 15                      # sim only; real is 30
+    horizontal_fov_rad: 1.4137   # 81 deg horizontal (93 deg diagonal on the real unit)
+    mount:                       # relative to iris::base_link
+      x: 0.05
+      y: 0.0
+      z: -0.02
+      pitch_deg: -25.0           # fixed downward tilt (A8 mini mount set to 25 deg, user 2026-11-28; was -15)
+    mesh:
+      path: model://iris_vlp16_cam/meshes/siyi_a8_mini.stl
+      scale: 1.0                 # the STL is already in metres (52 x 61 x 84 mm)
+    gstreamer:
+      enabled: false             # UDP 5600 feed to GCS; off until GCS work starts
+      udp_port: 5600
+
+  # ---------------------------------------------------------------------------
+  # RETURN TO LAUNCH
+  # ---------------------------------------------------------------------------
+  # Runs after FUEL publishes /exploration_completed. The EDM retraces the breadcrumb trail it
+  # recorded during exploration, then flies the entry corridor in reverse to the pad and hands
+  # the descent to PX4 AUTO.LAND. Nothing here plans a new route: every waypoint except the
+  # last three is a point the vehicle physically occupied, so the path home is collision-free
+  # without consulting the map at all.
+  return:
+    # Hard cap on the return leg. On expiry DESCEND takes over (not LAND directly). See the
+    # mission_manager.py MissionState.DESCEND docstring for why.
+    # 240 s covers the ~21 m arena diagonal at max_vel 0.6 with a wide margin for the
+    # waypoint-by-waypoint stepping.
+    max_duration: 240.0
+    # 2026-11-27: route home planned on FUEL's live map instead of retracing the whole trail
+    # (maze run: 123 crumbs, 51.9 m in 300 s, timed out; the known-free route was ~22 m).
+    # The mission tree asks exploration_node's /planning/plan_home (A* on known-free cells,
+    # line-of-sight shortcuts only with min_clear_m raw clearance, centred away from the
+    # walls) for a route from the vehicle to goal_inside_m inside the door, then flies the
+    # usual door tail. No route -> the shortest route over every crumb laid (all flown) ->
+    # the reversed trail as before. enabled: false = exactly the old trail-only return.
+    planner:
+      enabled: true
+      service: /planning/plan_home
+      min_clear_m: 0.45       # also read by the service (shortcut segments)
+      resample_m: 0.3         # planned path resampled to this spacing (corners kept)
+      interior_accept_m: 0.15 # planned points accepted this close (no corner cutting);
+                              # the door tail keeps descend/return accept 0.35
+      goal_inside_m: 0.6      # planning goal: door centre moved this far into the arena
+      goal_tol_m: 0.15        # a plan ending farther than this from that goal is not used
+      max_replans: 3          # replan after replan_backoffs stuck back-offs on the route
+      replan_backoffs: 2
+      call_timeout_s: 3.0     # the tree holds position at most this long for an answer
+                              # (2026-11-27: 2.0 -> 3.0; plan_home may now spend up to its
+                              # total_budget_s 2.6 s wall on segment repair + a fine search)
+      service_wait_s: 1.0     # wait_for_service inside the request thread
+      crumb_link_m: 0.5       # crumb graph: same-drift-tag crumbs closer than this are joined
+      # A map route is only used while no FAST-LIO drift shift is applied (the map is in the
+      # drifted frame); a shift appearing mid-route switches to the crumb graph / trail.
+      # 2026-11-27: while a crumb-graph / trail route is flown, ask for a map route every
+      # replan_period_s in the background (never holds; 0 = off) and switch to it when it is
+      # shorter than what is left by >= replan_min_gain_m (only with no drift shift applied).
+      replan_period_s: 10.0
+      replan_min_gain_m: 2.0
+    # 2026-11-27 RETURN speed fix 2: on the listed route sources the tree flies a moving
+    # reference along the route with velocity feed-forward (RouteFollower) instead of the
+    # position-only setpoint (PX4 pure P 0.6 x the guard's 0.5 m step = 0.30 m/s top speed, the
+    # measured 0.13-0.17 m/s average with the guard trimming the target near walls). Speed drops
+    # to corner_speed_mps at planned corners and to 0 at the pad; the reference leads the
+    # vehicle by at most max_lead_m and the feed-forward fades out when the vehicle is held
+    # back. Back-offs, stuck recovery and other sources keep the old setpoint. No guard margin
+    # changes. enabled: false = exactly the old commands. speed_mps <= 0.5 (FUEL max_vel).
+    speed_ff:
+      enabled: true
+      speed_mps: 0.30
+      accel_mps2: 0.30
+      corner_speed_mps: 0.10
+      max_lead_m: 0.35
+      sources: [map]
+
+  # ---------------------------------------------------------------------------
+  # DESCEND (final approach to launch pad before AUTO.LAND)
+  # ---------------------------------------------------------------------------
+  # Runs after RETURN. Steers the vehicle to the pad centre before handing to PX4 AUTO.LAND.
+  # Exists because a RETURN that overshoots or times out used to jump straight to AUTO.LAND,
+  # so PX4 descended vertically from mid-arena rather than from over the pad. See
+  # mission_manager.py run_descend() for the state machine.
+  descend:
+    # Radius around the pad centre at which we hand off to AUTO.LAND, once stopped. PX4 1.16 lands
+    # where the hand-off happens, so this sets landing accuracy (0.40 m on PX4 1.14).
+    accept_radius: 0.25
+    # Ceiling on how long DESCEND may spend trying to reach the pad centre. On expiry it
+    # AUTO.LANDs at the current pose -- worse than the pad, but better than orbiting.
+    timeout: 15.0
+
+  # ---------------------------------------------------------------------------
+  # EXPLORATION COMPLETION (coverage plateau)
+  # ---------------------------------------------------------------------------
+  # A SECOND completion condition, consumed by mission_manager.py. FUEL's own
+  # /exploration_completed remains the primary path and is untouched; this only matters when
+  # FUEL has not yet declared finish.
+  #
+  # Why it exists: measured across the three ground-truth-verified successful runs, 25-37 % of
+  # each flight is spent after coverage has effectively stopped growing --
+  #   20260908_141709  reached 97.7 % at t=436 s, touched down at 582 s   (146 s)
+  #   20260908_143514  reached 98.1 % at t=310 s, touched down at 495 s   (185 s)
+  #   20260909_040942  reached 98.6 % at t=467 s, touched down at 612 s   (145 s)
+  # The return leg itself is only 25-30 s of that. The rest is the planner chasing the last
+  # ~1 % of coverage.
+  #
+  # Calibrated 2026-09-09 by replaying the recorded coverage streams of those three runs
+  # through the real callback in mission_manager.py. See
+  # PLANNING_DOCS/archive/phase1_coverage_plateau_completion_implementation_2026-09-09.md
+  #
+  # NOT the same thing as mission.coverage_plateau_window_s / coverage_plateau_threshold
+  # further down this file. Those two have no consumer anywhere in the tree (checked
+  # 2026-09-09) and are unused; these are the live ones.
+  exploration_completion:
+    # 45 s, not 60. Measured 2026-09-09 by replaying the recorded coverage streams of the
+    # three successful runs through the real callback: at 60 s the condition never became true
+    # on 20260908_141709 at all (its 60 s growth stayed above the threshold until the stream
+    # ended), so that run got no benefit. 45 s fires on all three -- at 98.09 / 98.48 / 99.19 %
+    # coverage, saving 70 / 117 / 74 s. 30 s saves another ~15 s but gives up more coverage.
+    # 30 s, tightened from 45 on 2026-09-09. Replaying run 20260909_090542's recorded coverage
+    # stream through the real callback: 45 s fires at t=476.0 s and 99.43 % coverage, 30 s fires
+    # at t=428.0 s and 98.88 %, 20 s at t=418.0 s and the same 98.88 %. So 30 buys 48 s for
+    # 0.55 % of coverage, and 20 buys only 10 s more for nothing extra -- 30 is the knee.
+    plateau_window_s: 30.0     # judge growth over this long a window; needs a FULL window
+    plateau_growth_m2: 0.5     # below this much new free area over the window == plateau
+    # SAFETY GATE, not decoration. Run 20260908_160711 published exploration_completed = True
+    # at 95.3 % after the retirement machinery emptied the frontier list; a floor of 97 was
+    # originally set to stop this trigger from doing the same thing sooner.
+    #
+    # LOWERED 97 -> 95 on 2026-09-11 because the arina_nidar arena's interior geometry
+    # regularly asymptotes at 96-97% observable coverage.
+    #
+    # LOWERED 95 -> 85 on 2026-09-11 (later): run 20260911_151851 plateaued at 91.1% and
+    # never fired RETURN, so PX4 blind-landed mid-arena at t=438. The competition's primary
+    # scored requirement (§4) is "autonomous exit via designated exit point" -- a mission
+    # that never returns scores near zero on that entire section regardless of how much
+    # coverage it earned. Trading 4-10 percentage points of coverage for a controlled
+    # return-and-land at the pad is unambiguously better than trading the return for a few
+    # more percent of coverage.
+    #
+    # The frontier-retirement guard that 97 was really protecting against
+    # (run 20260908_160711) still needs `frontier count > 0` at trigger time, so lowering
+    # the floor to 85 does not re-open that hazard -- it just permits the plateau detector
+    # to fire earlier on runs where LiDAR degeneracy or planner deadlock has pinned
+    # coverage below 95%.
+    min_coverage_pct: 85.0
+    # Observe-only. The trigger is evaluated and logged every cycle but does not act until this
+    # is true. Arm it only after >= 3 runs confirm 'would_trigger' first goes true above 98 %
+    # coverage and 50-150 s before the run actually ended.
+    force_enabled: true
+
+  # ---------------------------------------------------------------------------
+  # FLIGHT LIMITS
+  # ---------------------------------------------------------------------------
+  flight:
+    max_vel: 0.5   # 2026-11-23 Step 4: 0.6 -> 0.5
+    max_acc: 0.4   # 2026-11-23 Step 4: 0.3 -> 0.4
+    # Yaw rate. These two MUST agree: max_yaw_rate is rad/s (consumed by
+    # flight_envelope_guard.py), yaw_rate_deg_s is the same number in degrees. They did not
+    # agree before -- 1.5 rad/s is 86 deg/s, not 60 -- so the guard slewed 43% faster than the
+    # stack thought, and PX4's own MC_YAWRATE_MAX (200 deg/s default) bounded nothing useful.
+    #
+    # The limit exists because of FAST-LIO, not the airframe. Within one 100 ms VLP-16 scan the
+    # vehicle sweeps (rate x 0.1) of yaw; at the 158 deg/s measured on 2026-09-05 that is ~16
+    # deg of rotation inside a single scan, which left too few valid correspondences after the
+    # blind-radius cut. FAST-LIO logged "No Effective Points!", stopped correcting, dead-reckoned
+    # on IMU and ran away to 952 m; the vehicle fell out of the sky at t+127.
+    # 60 deg/s keeps intra-scan rotation to ~6 deg, which de-skewing handles.
+    max_yaw_rate: 1.047        # rad/s == 60 deg/s
+    yaw_rate_deg_s: 60.0
+    yaw_acc_deg_s2: 90.0
+
+  # ---------------------------------------------------------------------------
+  # PLANNER  (FUEL)
+  # ---------------------------------------------------------------------------
+  planner:
+    # 2026-10-29: 0.1 -> 0.05. Every doorway of arina_v3_tough (and the real arena's 1 m
+    # corridors) is 0.95-1.15 m wide; on 0.1 m cells the band below left 0-2 cells of corridor
+    # depending on grid alignment, and FUEL failed 21,102 plans in one run (arena3_fixed run 3,
+    # 46% coverage). On 0.05 m cells with the 0.40 band all six rooms connect (74.2 m2 from the
+    # door, cube inflation as SDFMap does it). Costs 8x the voxels: the sim map is cut to the
+    # Jetson's 36 x 16 x 4 m in nidar_fuel_upstream.launch to keep it near 0.9 GB.
+    map_resolution: 0.05
+    # FUEL treats the vehicle as a POINT; this inflation is its ONLY notion of size.
+    # MUST be >= vehicle.collision_radius (0.384) or it routes the airframe through
+    # gaps it cannot fit, and the props wedge on walls.
+    # Measured connected navigable area in arina_nidar: 0.384->104.6 m2, 0.42->85.5 m2,
+    # 0.45->81.5 m2, 0.50->17.3 m2 (collapses). Do not exceed 0.45.
+    # Must be >= the vehicle's true collision radius (0.384 m), because FUEL models the
+    # vehicle as a POINT and this is its only notion of size. 0.42 = 0.384 + margin.
+    #
+    # This was briefly lowered to 0.30 on 2026-09-05 on the strength of a flood-fill that
+    # reported the arena "entry blocked" at >=0.384. That measurement was wrong: it was seeded
+    # at world (0, -6.6), which is itself a too-tight cell (0.35 m clearance). Re-seeded from a
+    # genuinely free point just inside the door (0, -7.05), the arena is 100% connected at
+    # EVERY inflation tested:
+    #     0.30 -> 126.3 m2   0.35 -> 113.6   0.384 -> 101.2   0.42 -> 89.5   0.45 -> 78.4
+    # The 5618 "plan fail" that prompted the change were not caused by inflation at all: the
+    # entry module had parked the vehicle inside a cell that 0.42 correctly marks occupied, and
+    # A* cannot plan from an occupied start. The real fix was to stop the approach somewhere the
+    # vehicle actually fits - see entry/entry_confirm_depth.
+    #
+    # 2026-09-05, measured again with the live map at the moment of the deadlock: the analysis
+    # above is about CONNECTIVITY of the free space, and it stands. What it missed is that FUEL
+    # never inflates by the number written here. SDFMap does
+    #     inf_step = ceil(obstacles_inflation / resolution)      (sdf_map.cpp:434)
+    # so with resolution 0.10, 0.42 becomes 5 cells = 0.50 m of ACTUAL inflation (+19%).
+    # Flood-filling the recorded map from the vehicle's own cell:
+    #     0.42 -> 310 cells reachable (0.4%), max range 1.71 m   <- sealed into a 2.2x0.8 m pocket
+    #     0.40 -> 76475 cells reachable (100%), max range 16.35 m
+    # A cliff, not a gradient: the escape channel is one 10 cm cell wide and the extra ring of
+    # inflation shuts it. 0.40 is the LARGEST value that still quantises to 4 cells, and it stays
+    # above the Iris collision radius of 0.384 m (hubs 0.2556 m + prop 0.128 m).
+    # apply_mission_config.py now refuses any value that is not a multiple of map_resolution.
+    # See PLANNING_DOCS/exploration_deadlock_and_x500_migration_2026-09-05.md.
+    # 2026-09-07: raised 0.40 -> 0.45 after a wall strike ended run 20260907_162205.
+    # The planner keeps the vehicle CENTRE this far from mapped obstacles, so the margin that
+    # actually absorbs localisation error is (obstacles_inflation - vehicle.collision_radius)
+    # = 0.45 - 0.2697 = 0.180 m, up from 0.130 m.
+    #
+    # Why it matters, measured on that run: localisation held 0.056-0.089 m median for 240 s,
+    # then rose to 0.421 m median / 0.994 m max over the final 10 s while the vehicle hugged
+    # the x=-7.5 wall. That is LiDAR degeneracy: closing on a flat wall lets one plane dominate
+    # the scan and scan matching goes ill-conditioned along its normal. Prop-tip clearance went
+    # +0.020 m -> -0.263 m, body rates hit 134 deg/s on all three axes, and it fell from 1.78 m.
+    # More standoff both widens the margin and keeps that wall plane from dominating the scan.
+    #
+    # INFLATION CANNOT BE RAISED. It must be a multiple of map_resolution, because
+    # SDFMap::clearAndInflateLocalMap uses inf_step = ceil(inflation / resolution) cells, so
+    # the only settings available at resolution 0.10 are 0.40 (4 cells) and 0.50 (5 cells).
+    # Measured from the arena mesh over the planning box, 2026-09-07:
+    #     0.40 -> 91.7 m2 reachable, fully connected from the door
+    #     0.45 -> 84.8 m2 reachable, fully connected   (NOT SELECTABLE: rounds up to 0.50)
+    #     0.48 -> 0.8 m2, the arena severs into disconnected pockets
+    #     0.50 -> 0.7 m2, severed
+    # The usable margin therefore stays 0.40 - 0.2697 = 0.130 m. Wall standoff has to come
+    # from frontier.min_candidate_clearance instead, which is continuous and only governs
+    # where viewpoints may be SAMPLED, not whether the arena stays traversable.
+    #
+    # 2026-10-29: kept at 0.40, now 8 cells at 0.05 m. Reachable from the door on the
+    # arina_v3_tough mesh with the extended guard box: 0.40 -> 74.2 m2, 0.35 -> 86.7 m2, all six
+    # survivor rooms either way. 0.35 was flown once (20261029_115410): no planner stalls, but
+    # the centre came 0.23 m from a wall (radius 0.2697), a prop strike and a 1.2 m drop.
+    # 2026-11-11: 0.45 tried (batch e): still a wall strike at (-3.5,4.2), 0.21 m, plus a 414 s
+    # frontier stall on corners it could no longer reach. Root cause is tracking overshoot, not
+    # the band width; reverted to 0.40.
+    obstacles_inflation: 0.40
+    # Soft ESDF repulsion radius. Must stay below the arena's typical clearance
+    # (median 0.48 m here) or every trajectory point sits in the penalty band.
+    dist0: 0.5
+    # ---- VERTICAL GEOMETRY, all of it derived; do not write camera_init numbers here ----
+    # EVERY altitude FUEL uses is in the camera_init frame, whose origin is wherever base_link
+    # was when FAST-LIO initialised, i.e. the spawn height. So
+    #     camera_init z = world z - (launch_pad.thickness + vehicle.belly_clearance)
+    # and the generator now computes traj_server/z_cruise, optimization/z_cruise,
+    # sdf_map/box_min_z, sdf_map/box_max_z and frontier/min|max_candidate_z from
+    # vehicle.cruise_altitude_world with that offset, the same way box_min_x/box_max_y are
+    # already derived from the arena bounds.
+    #
+    # WHY THIS IS NOT COSMETIC. Those five values were hand-set as literals for the IRIS, whose
+    # spawn height was 0.10 (pad 0.03 + belly 0.07) - traj_server.cpp still carries the comment
+    # "world = z_cruise_ + 0.1" from that era. The X500 spawns at 0.26, so after the airframe
+    # migration every one of them meant 0.16 m higher in world terms than it read:
+    #     z_cruise 1.4  -> world 1.66, while flight_envelope_guard clamps at 1.55, so the
+    #                      traj_server Z pin and the guard fought on every single command and
+    #                      the vehicle sat permanently saturated at the top of the band
+    #     candidate_z 1.35..1.45 -> world 1.61..1.71, viewpoint altitudes the guard would never
+    #                      let the vehicle reach, so every viewpoint was approached from ~0.15 m
+    #                      below the height its visible-cell count was computed at
+    # Change cruise_altitude_world (or the spawn height) and re-run the generator; nothing here
+    # needs a camera_init number typed by hand ever again.
+    #
+    # Half-thickness of the map/frontier slab. Kept thin because a +/-15 deg sensor needs
+    # 0.25/tan(15) = 0.93 m of standoff to see a 0.25 m vertical offset, which is what
+    # candidate_rmin guarantees.
+    #
+    # THE SLAB IS CENTRED ON THE MIDPOINT BETWEEN THE VEHICLE AND ITS LIDAR, not on the
+    # vehicle. Two different things have to live inside this box and they are lidar.mount_height
+    # apart:
+    #   * base_link, because A* plans from the vehicle's own cell and cannot expand from a
+    #     start outside the box (that is the 99.2%-plan-failure bug of 2026-09-06)
+    #   * the LIDAR, because it is what actually fills the map. If the sensor sits above the
+    #     ceiling, every upward ring misses the slab entirely and the near-horizontal rings --
+    #     the ones that map at long range -- only clip a distant annulus.
+    # Centring on the vehicle put the lidar exactly ON the ceiling (cruise + 0.20 = box_max_z).
+    # Measured live from /cloud_registered at that setting: only 28.0% of returns landed inside
+    # the slab, so 72% of every scan was discarded before the map saw it. Coverage stalled at
+    # ~60% with 13 frontiers that would not die and 189 repeat viewpoint commitments, because
+    # the vehicle had to get within ~2 m of anything to clear it.
+    #
+    # Measured capture fraction against the same live scan:
+    #     centre 1.240 (vehicle),  halfspan 0.20 -> 28.0%   lidar margin +0.000  NO reach
+    #     centre 1.340 (midpoint), halfspan 0.20 -> 35.3%   margins +0.10 both
+    #     centre 1.340 (midpoint), halfspan 0.25 -> 42.2%   margins +0.15 both   <- chosen
+    #     centre 1.340 (midpoint), halfspan 0.30 -> 49.6%   margins +0.20 both
+    #     centre 1.440 (lidar),    halfspan 0.20 -> 41.2%   VEHICLE margin +0.000 (reopens the bug)
+    # 0.25 buys 1.5x the sensor data for one extra z layer (0.4 -> 0.5 m, +25% map cells) and
+    # leaves 0.15 m of margin at BOTH ends, so neither the vehicle nor the lidar can fall out of
+    # the box under normal altitude jitter. 0.30 captures more but costs another layer, and CPU
+    # is already the binding constraint here.
+    box_z_halfspan: 0.25
+    # Half-band the frontier viewpoint sampler may place a viewpoint in, about cruise. Narrow
+    # on purpose: viewpoints otherwise inherit their frontier cluster's mean Z and drag the
+    # cruise altitude around to chase whatever height a frontier happens to sit at.
+    viewpoint_z_halfband: 0.05
+    # Target hysteresis: seconds of ViewNode::computeCost a challenger must beat the
+    # committed target by. 0.0 restores upstream's stateless (oscillating) behaviour.
+    #
+    # RAISED 1.0 -> 3.0 on 2026-09-06 after measuring the cost of the churn it was failing to
+    # prevent. Live 70 s probe of run 16_05_50 while the vehicle looked like it was "hovering
+    # and moving on a single path":
+    #     path 25.83 m, net displacement 6.44 m       -> churn ratio 4.0
+    #     effective progress 0.091 m/s vs 0.60 cruise -> 15% efficient
+    #     66% of the time rotating faster than 15 deg/s, yaw rate p90 pinned at the 60 limit
+    #     target changed 0.37 times/s, median jump 2.47 m, max 12.08 m, spread over the
+    #     WHOLE arena (x 2.6..12.4, y -6.3..6.8)
+    # It was not hovering. It was turning, and never finishing a turn before the goal moved.
+    #
+    # The margin has to exceed the turn the switch itself provokes, or switching is a net loss
+    # the cost function cannot see: computeCost charges the yaw difference to the CANDIDATE,
+    # but the seconds actually burned turning are paid afterwards and never attributed to the
+    # decision that caused them. At max_yawdot 60 deg/s a switch can demand a 180 deg turn =
+    # 3.0 s. So 3.0 s is the break-even margin, not a tuning preference:
+    #     60 deg -> 1.0 s     90 deg -> 1.5 s     120 deg -> 2.0 s     180 deg -> 3.0 s
+    # At the old 1.0 the planner would switch for a 1.1 s gain and then spend up to 3.0 s
+    # turning. Lower this only if max_yawdot rises with it.
+    target_switch_margin: 3.0
+    target_reached_dist: 0.4
+    # RAISED 2.0 -> 3.5 at the same time. This is the radius within which some active viewpoint
+    # must still sit for the committed target to count as "still there"; if nothing is within
+    # it the hold is dropped entirely and the challenger wins unconditionally.
+    # ed_->points_ holds the TOP viewpoint per frontier, and getTopViewpointsInfo() picks that
+    # representative RELATIVE TO THE CURRENT POSITION, so the representative for an unchanged
+    # frontier slides as the vehicle moves. At 2.0 the hold was being dropped because the
+    # representative had moved, not because the frontier was cleared -- and the measured median
+    # target jump was 2.47 m, just past the old threshold.
+    target_match_dist: 3.5
+
+  # ---------------------------------------------------------------------------
+  # ENTRY DETECTION  (EDM)
+  # ---------------------------------------------------------------------------
+    # FINISH-state recovery for FUEL's exploration FSM. Upstream treats FINISH as terminal,
+    # so a single NO_FRONTIER ends the mission forever; the mission triggers exploration the
+    # moment the vehicle crosses the threshold, when the arena is still unmapped, so the first
+    # plan reliably returns NO_FRONTIER. interval x max bounds how long planning is retried
+    # (2.0 x 15 = 30 s) before exploration is accepted as genuinely complete.
+    finish_recheck_interval: 2.0
+    finish_recheck_max: 15
+
+  entry:
+    enabled: true
+    # Sized for this arena's measured 1.90 m door. Do NOT set door_max_width to 8.0
+    # as an older plan suggested - that figure was for the previous arena whose entire
+    # south face was open, and here it would match ordinary interior wall gaps.
+    door_min_width: 0.80
+    door_max_width: 3.00
+    target_door_width: 1.90
+    search_forward_speed: 0.40
+    # 30.0 was too short and, worse, the old EDM started this clock at node init rather than
+    # at the start of the approach, so on 2026-09-05 it "timed out" while the vehicle was
+    # still climbing. The clock now starts when ENTRY_SEARCH begins; 90 s covers the 2 m
+    # transit plus a full lateral realignment at max_lateral_speed.
+    max_search_duration: 90.0
+    confidence_threshold: 0.70
+    stability_required_cycles: 10
+    min_clearance: 0.40          # keep equal to planner.obstacles_inflation
+    target_clearance: 0.60
+    # Distance past the door line at which entry is declared complete, and how far beyond that
+    # the forward setpoint may reach.
+    #
+    # 1.0 m aimed the vehicle at world y = -6.5 -- which is a WALL. There is structure spanning
+    # the corridor about 0.9 m inside the door; measured clearance along the centreline:
+    #     y=-7.05: 0.81   -6.95: 0.72   -6.85: 0.63   -6.75: 0.54   -6.65: 0.46
+    #     y=-6.55: 0.39   -6.45: 0.34   -6.35: 0.30      (vehicle radius is 0.384)
+    # Both hard crashes wedged on that line: run 1 at (-1.15, -6.51) with 0.16 m clearance,
+    # run 10 at (0.48, -6.65) with 0.30 m. Only two gaps through it fit the airframe, at
+    # x ~ -0.25 (0.56 m) and x ~ +1.50 (0.74 m), so the straight-through path never could.
+    #
+    # The entry module's job is to get INSIDE, not to solve the interior. It now stops at
+    # y = -7.0 (0.81 m clearance, comfortably clear) and hands over; routing around the
+    # obstacle is FUEL's job, and it has the inflation to do it safely.
+    entry_confirm_depth: 0.5
+    # Hard cap on how far past the confirm line the forward setpoint may reach, so the vehicle
+    # cannot coast into the tight zone while the crossing test is still latching.
+    approach_stop_margin: 0.25
+
+    # --- Approach corridor -----------------------------------------------------------
+    # These exist because the 2026-09-05 entry attempt flew into the door jamb. The
+    # vehicle reached the opening 1.04 m off centre; the door spans +-0.95 m and the
+    # airframe has a 0.384 m collision radius, leaving only +-0.566 m of real clearance,
+    # so it clipped the west jamb, tumbled (pitch -39.5 deg) and ended up on the floor.
+    # The known door position is now the primary lateral reference and the vehicle will
+    # not advance while misaligned.
+    #
+    # Maximum lateral error tolerated before forward motion is allowed at all.
+    align_tolerance: 0.20
+    # How far ahead of the vehicle the forward setpoint may sit along the approach corridor.
+    # This IS the speed command: PX4's position controller turns the lead into a properly
+    # damped motion. There is deliberately NO lateral gain any more -- the door centreline is
+    # commanded as an absolute position, not servoed. The previous proportional lateral
+    # controller was an outer position loop wrapped around PX4's own, and the two fought:
+    # 2.01 m peak-to-peak lateral limit cycle at 0.17 Hz, in antiphase with its own setpoint,
+    # ending in a -22 deg pitch excursion and flight termination (2026-09-05 09:03).
+    approach_lead: 0.6
+    # Hysteresis on the advance gate: start advancing below align_tolerance, keep advancing
+    # until the error exceeds align_release. Without it the vehicle chatters across the
+    # threshold as it settles and creeps forward in stop-start bursts.
+    # 2026-09-05: 0.40 was unsafe by construction. Slicing ARINA_NIDAR.STL at the 1.40 m cruise
+    # height, the usable lane 0.9 m behind the door (>=0.384 m clearance) is x [-0.54, +0.09] --
+    # 0.63 m wide, and centred on x = -0.225, i.e. OFFSET from the doorway it belongs to. A 0.40 m
+    # permitted lateral error is larger than that lane's 0.315 m half-width, so the vehicle could
+    # sit "within tolerance" and still be in the wall. Measured: it parked at x = +0.27 with
+    # 0.340 m to the nearest wall, inside its own 0.384 m radius, and A* then refused to expand
+    # from the occupied start on 33320 consecutive replans.
+    # Keep this BELOW the narrowest lane's half-width for the active arena.
+    align_release: 0.25
+    # How far the LiDAR gap detector may shift the configured door centre. The detector
+    # REFINES the known geometry; it does not replace it. Letting it replace the prior
+    # deadlocked the approach on 2026-09-05 09:28: the vehicle sat 1 cm off the centreline
+    # while the detector insisted the gap was 0.25 m away -- outside align_tolerance -- so
+    # forward motion was held indefinitely and it stalled inside the doorway.
+    detector_refine_limit: 0.10
+    # Hard clamp on the commanded setpoint's offset from the door centreline. Must stay
+    # below half_door_width - vehicle.collision_radius (0.95 - 0.384 = 0.566).
+    corridor_half_width: 0.45
+    # Radius around the pad within which the vehicle counts as "still on the pad". The EDM
+    # refuses to command motion unless it has seen the vehicle here, on the ground, first.
+    pad_radius: 1.0
+    # How long to hold inside the arena waiting for FUEL's subscriber before giving up. The
+    # handover trigger is a one-shot publish; firing it before exploration_node has subscribed
+    # silently drops it and the vehicle hovers on a stale setpoint (seen 2026-09-05 08:31).
+    fuel_trigger_timeout: 60.0
+    # Estimator-reset handling. EKF2 snaps its horizontal position occasionally; a 1.87 m reset
+    # on 2026-09-05 was chased by the approach controller until the vehicle exceeded the 60 deg
+    # tilt limit and PX4's FailureDetector terminated the flight. A step larger than this in a
+    # single ~30 Hz pose sample is a reset, not motion (it would imply >9 m/s).
+    pose_jump_threshold: 0.30
+    # Quiet time required after a reset before the approach resumes, and before the vehicle is
+    # allowed to leave the pad at all (alignment resets cluster just after takeoff).
+    settle_time: 3.0
+
+  # ---------------------------------------------------------------------------
+  # FLIGHT ENVELOPE GUARD
+  # ---------------------------------------------------------------------------
+  guard:
+    # EXPLORE envelope: the arena interior. Active once inside.
+    # This block ALSO derives FUEL's sdf_map box (see apply_mission_config.py); the flight
+    # envelope the guard enforces comes from `mission:` below, so widening this does not
+    # widen what the vehicle is allowed to fly through.
+    explore:
+      # 2026-10-29: x +/-7.0 -> +/-7.25 and y_max 7.0 -> 7.25: the inner faces of the outer
+      # walls, measured on both arena meshes at flight height. The old +/-7.0 put FUEL's box
+      # edge at world +/-6.8, cutting arina_v3_tough's three east-wall openings (x 6.25-7.3)
+      # roughly in half. The planner's wall band keeps the vehicle centre >= 0.35 m off the
+      # walls anyway, so the box edge (now +/-7.05) is no longer what limits it.
+      x_min: -7.25
+      x_max: 7.25
+      # 2026-09-05: was -7.0, which put the box's southern edge at world y = -6.8 -- 0.7 m
+      # INSIDE the arena, past the door. FUEL therefore could not plan anywhere near the
+      # doorway, and the EDM had to hand over deep in the 0.63 m entry corridor where the
+      # vehicle does not reliably fit. Extending to the arena's own south wall lets the
+      # handover happen at the door mouth, where measured clearance is 0.999 m.
+      y_min: -7.5
+      y_max: 7.25
+    # MISSION envelope: must also contain the pad and the transit corridor, otherwise
+    # every setpoint outside the arena is rejected and the vehicle can never leave the
+    # pad. Extends south to cover the pad at y = -9.5.
+    # 2026-10-29: widened with explore (inner wall faces), so the guard does not reject
+    # setpoints the extended FUEL box now plans.
+    # 2026-11-27 strike fix F2: these are hand values for arenas WITHOUT arenas.<name>.inner_bounds.
+    # With inner_bounds (maze15) the generator takes x_min/x_max/y_max from the arena and keeps
+    # y_min (entry side) from here; see guard_world_bounds in apply_mission_config.py.
+    mission:
+      x_min: -7.25
+      x_max: 7.25
+      y_min: -10.5
+      y_max: 7.25
+    boundary_margin: 0.2
+    # 2026-11-28: arenas with inner_bounds get their faces pulled in by this before boundary_margin,
+    # so the fence (face - inset - margin) keeps the props (r 0.2435) >= 0.2 m off the wall.
+    # maze15: fence x +-7.00, y_max 7.00 (F2 on 27 Nov had the fence at 7.25: run 7 outer-wall strike).
+    inner_bounds_inset_m: 0.25
+    boundary_margin_z: 0.03
+    z_min: 1.45
+    z_max: 1.55
+    publish_rate: 20.0
+    vision_timeout: 1.0
+    range_timeout: 1.0
+    # Mission-node watchdog (fault test M, 2026-11-12): the tree publishes /mission/bt_heartbeat at
+    # 5 Hz (active mode). After the first beat, this many seconds of silence while airborne in
+    # OFFBOARD latches MISSION_LOST in the guard: planner commands dropped, pose held, stream
+    # stopped so PX4 lands. Never un-latches until disarm. <= 0 disables.
+    mission_heartbeat_timeout_s: 1.0
+    # Body-frame clearance guard (2026-11-12, wall-strike fix P2;
+    # PLANNING_DOCS/wall_strike_fix_proposal_2026-11-12.md). Uses the current FAST-LIO body-frame
+    # scan, so it needs neither FUEL's map nor localisation, and covers FUEL and mission commands
+    # alike: every accepted setpoint stays >= hard_m from any return (pushed out if already
+    # inside), and the velocity toward a wall is capped at gain * (d - hard_m) below slow_m.
+    # hard_m = collision radius 0.27 + 0.05. Narrower than 2 * hard_m (0.64 m) cannot be passed.
+    # A scan older than stale_s disables the check. Written to flight_envelope_guard.yaml by
+    # apply_mission_config.py.
+    clearance:
+      enable: true
+      hard_m: 0.40   # 2026-11-12: 0.32 -> 0.36 -> 0.40 (past-run analysis: 14/22 strikes had setpoint < 0.40 m)
+      slow_m: 0.85   # was 0.60, 0.65, 0.70; 0.85 so braking starts before the true 0.68 m (batch i contact analysis)
+      gain: 1.2
+      cloud_topic: /cloud_registered_body
+      stale_s: 0.3
+      body_half_m: 0.12     # own-body box cropped from the scan (was 0.30: blind at 0.16-0.25 m)
+      r_min_m: 0.20         # FAST-LIO blind radius
+      z_min_m: -0.30        # crop band in LiDAR body z: rotors sit ~0.20 m below the sensor
+      z_max_m: 0.15
+      low_alt_m: 0.60       # below this height above the pad z_min is raised to -(h - 0.10): no floor
+      max_accel_ff_xy: 1.0  # m/s^2 cap on the horizontal acceleration feed-forward norm
+      max_accel_ff_z: 0.5   # m/s^2 cap on |vertical acceleration feed-forward|
+      # Wall-contact fixes (2026-11-12, issue 2 analysis, batch i):
+      brake_acc_max: 2.0        # m/s^2 cap on the braking accel (measured speed toward a wall); separate from max_accel_ff_xy
+      lookahead_s: 0.3          # toward-wall speed cap is evaluated at d - v_toward * lookahead_s
+      memory_s: 1.0             # keep body-frame obstacle points of the last N s (rear sensing hole); 0 disables
+      release_m: 0.05           # push/clamp releases only above hard_m + release_m (hysteresis)
+      yaw_rate_max: 0.5         # rad/s commanded yaw rate cap while d_min < yaw_cap_m
+      yaw_cap_m: 0.55           # the yaw-rate cap acts only when the nearest return is closer than this
+      # 2026-11-17 smooth B (PLANNING_DOCS/jerky_motion_diagnosis_2026-11-17.md causes 2-3; notes and
+      # rollback: PLANNING_DOCS/patches/2026-11-17_smooth/B_notes.md). hard_m / slow_m / push unchanged.
+      # Each "off" value restores the 12 Nov behaviour of that item.
+      brake_v_dead: 0.15        # m/s dead band on the measured speed toward a wall (was 0.05) ...
+      brake_dead_s_m: 0.15      # ... shrinking to 0 over the last 0.15 m before hard_m, where the brake = exact stopping decel
+      brake_a_on: 0.6           # m/s^2 stopping decel v^2/2(d-hard-v*t_lag) at which the brake ramps in
+      brake_a_full: 1.2         # m/s^2 from here the brake equals the stopping decel; 0 = old v^2/2(d-hard) law
+      brake_t_lag_s: 0.10       # s latency allowance (filter + PX4) in the stopping distance
+      brake_tau_s: 0.08         # s low-pass on the brake; 0 = off
+      brake_jerk_on: 5.0        # m/s^3 brake onset rate; 0 = off
+      brake_jerk_off: 3.0       # m/s^3 brake release rate; 0 = off
+      brake_urgent_ttc_s: 0.35  # s: hard_m reached sooner than this (or inside it) = no filtering
+      brake_ahead_cos0: 0.17    # wall direction weight: 0 at >= 80 deg from the motion ...
+      brake_ahead_cos1: 0.5     # ... 1 at <= 60 deg (cos1 <= cos0 = off); never below urgent_ttc_s
+      accel_ramp: true          # toward-wall accel FF fades (d-hard)/(slow-hard) instead of a cut at slow_m
+      cap_rise_mps: 0.5         # velocity cap: filtered wall distance rises at most this fast; 0 = no filter
+      cap_alpha_up: 0.3         # fraction of a distance increase taken per scan (a decrease: at once)
+      cap_hyst_m: 0.05          # an engaged wall stays in the cap until slow_m + this
+      pos_lead_s: 0.1           # toward-wall position offset while the cap binds = capped speed * this
+      pos_blend_tau_s: 0.25     # s blend of the sent position (no PUSH/CLAMP jumps); 0 = off
+      ff_vel_rate: 1.5          # m/s^2 max change of the velocity FF, except toward safety; 0 = off
+      ff_jerk: 3.0              # m/s^3 max change of the accel FF, except toward safety; 0 = off
+      # 2026-11-18 rear: rear blind spot. The Mid-360 is pitched 20 deg nose-down, so behind the
+      # vehicle its lowest ray is ~+13 deg and a wall 0.45-0.85 m behind leaves NO point in the
+      # z band above (run 20261117_184516: strike flying backwards, guard read 0.72-0.79 m).
+      # Rollback notes: PLANNING_DOCS/patches/2026-11-18_rear/rear_notes.md. Neutral values
+      # (17 Nov behaviour): rear_z_max_m 0.15, rear_mem_s 0, rear_cap_mps 0.
+      rear_cone_deg: 110.0      # |bearing| from the nose at which "rear" starts (band top + memory)
+      rear_z_max_m: 0.30        # band top in the rear cone (vertical walls: upper part => wall below)
+      rear_mem_s: 20.0          # s world-frame (LIO) memory of in-band points, used only in rear bins
+      rear_mem_voxel_m: 0.05    # m memory cell (one measured point kept per cell)
+      rear_mem_radius_m: 2.0    # m memory kept around the vehicle
+      rear_mem_max: 4000        # cells kept at most (newest)
+      rear_mem_clear_m: 0.10    # m a live return must lie beyond a cell to clear it (seen through)
+      rear_cap_mps: 0.25        # m/s backward speed cap into a sector with no in-band data; 0 = off
+      rear_cap_deg: 110.0       # command direction this far off the heading = backward
+      # 2026-11-20 WS-2: guard MECHANISM change (not margins; hard_m / slow_m unchanged).
+      # PLANNING_DOCS/autonomy_fix_plan_2026-11-20.md WS-2; notes and rollback:
+      # PLANNING_DOCS/patches/2026-11-20_autonomy/ws2_notes.md. ws2_enable: false = 18 Nov behaviour.
+      ws2_enable: true          # master flag for the items below
+      wall_fit_m: 0.25          # m: sector walls get line-fitted wall normals (no along-wall limit); 0 = off
+      cap_knee_m: 0.05          # m: speed cap starts quadratically at hard_m (C1); 0 = off
+      cap_blend_m: 0.20         # m: below slow_m the cap rises smoothly to no limit (no step at slow_m); 0 = old
+      cap_soft_mps: 0.05        # m/s: soft-min half-width of the cap (no corner on engaging); 0 = plain min
+      push_normal: true         # PUSH / CLAMP change only wall-normal components (keep FUEL's along-wall part)
+      pos_protect: true         # position smoothing never moves toward walls < slow_m or unseen bins (MAJOR-5)
+      pos_rate_mps: 1.0         # m/s: rate limit of the smoothed position offset (non-protective part); 0 = off
+      unseen_min_pts: 3         # in-band points per 30 deg bin below which the bin counts as unseen
+      brake_in_stop_s: 0.2      # s: inside hard_m the brake removes even a slow creep within ~this; 0 = off
+      fit_margin_m: 0.0         # m added to hard_m for the velocity cap on line-fitted walls only (not brake/clamp/push/jambs); 0 = off (s4: 0.12 gave no extra distance, more jerk)
+      # 2026-11-21 jerk fix: the brake's stopping distance is floored at v_n * brake_t_min_s, so a
+      # slow creep at the hard line is braked at most v_n / (2 t_min) (5 v_n at 0.1 s, the same
+      # scale as brake_in_stop_s) instead of up to brake_acc_max from the 5 mm singularity. A fast
+      # approach (v_n >= 0.4 m/s) still gets brake_acc_max. hard_m / slow_m / brake_acc_max unchanged.
+      # Notes: /home/developer/nidar_analysis/fix_2026-11-21/jerk/NOTES.md. 0 = off.
+      brake_t_min_s: 0.1
+      # 2026-11-22 stop fix (/home/developer/nidar_analysis/p1_2026-11-22/guardfix/). A FUEL
+      # hover point ahead with zero velocity was limited by the clamp alone (setpoint ON hard_m),
+      # and a PUSH was a position-only correction. (1) pos_stop: for every wall sector < slow_m
+      # the setpoint's toward-wall displacement <= d - hard_m - margin - (v lat + v^2 / 2 acc),
+      # v = measured / feed-forward speed toward it. (2) push_vel: on a PUSH the velocity FF gets
+      # >= min(push_vel_max, gain (r_push - d) + push_vel_damp v_toward) outward. Need ws2_enable.
+      # hard_m / slow_m unchanged, pos_stop_margin_m 0 (a margin needs the user's approval).
+      pos_stop: true            # false = rollback of (1)
+      pos_stop_acc: 0.5         # m/s^2 decel assumed for the stopping distance
+      pos_stop_lat_s: 0.3       # s latency term (EKF / PX4 / 10 Hz scan)
+      pos_stop_margin_m: 0.0    # m beyond hard_m; 0 = none
+      push_vel: true            # false = rollback of (2)
+      push_vel_damp: 0.5        # x measured inward speed added to the outward FF
+      push_vel_max: 0.3         # m/s cap of the outward FF on a PUSH
+      # 2026-11-25 centre (/home/developer/nidar_analysis/airmouse_center/README.md): measure every
+      # clearance distance (sectors, cap, push, clamp, brake, rear cap/memory, pos_stop) from
+      # base_link instead of the odometry body (Mid-360 IMU): the scan points are shifted by the
+      # horizontal body_offset_in_base before the clearance layers use them. Matters only where the
+      # LiDAR sits off-centre (AirMouse: 0.08 m forward). false = the behaviour before; the x500 and
+      # the F450 keep false, the airmouse_mid360 profile turns it on. hard_m / slow_m unchanged.
+      center_on_base: false
+      # 2026-11-28 strike fix F3 (run 20261128_191917, user-approved): the push and the brake
+      # used the EKF velocity only, which drifted up to 0.34 m/s AWAY from the wall (optical flow),
+      # so the push was absorbed and the vehicle closed into the wall. Per wall inside hard_m the
+      # inward speed is max(EKF, scanned closing rate) (least squares over scan_window_s), and
+      # while the scanned distance is < hard_m and not growing (dead band scan_close_mps) an
+      # outward escalation grows at scan_esc_rate on top of the push, push + escalation
+      # <= push_vel_max_scan; it decays at scan_esc_decay at d >= hard_m. Needs push_vel and
+      # ws2_enable. false = commands identical to before. hard_m / slow_m unchanged.
+      scan_closure: false       # false = rollback of F3
+      scan_window_s: 0.5        # s closing-rate window (~5 scans at 10 Hz)
+      scan_close_mps: 0.01      # m/s rate dead band
+      scan_esc_rate: 0.3        # m/s^2 escalation growth inside hard_m while d is not growing
+      scan_esc_decay: 0.6       # m/s^2 escalation decay at d >= hard_m
+      push_vel_max_scan: 0.6    # m/s cap of push + escalation (push_vel_max alone: 0.3)
+
+  # ---------------------------------------------------------------------------
+  # SURVIVOR DETECTION  (Phase 4)
+  # ---------------------------------------------------------------------------
+  # Consumers: nidar_perception/scripts/survivor_detector.py.
+  # The .pt is the Ultralytics YOLO26s weights from YOLO26S_DRONE_PERSON_V1
+  # (single class "person", 640x640, trained on drone-view imagery; val P 0.73 /
+  # R 0.52 / mAP50 0.58 on that harder set, so not comparable with the previous
+  # PERSON_DETECTION_MODEL_V3's P 0.961 / R 0.950). Shipped under
+  # nidar_perception/models/detection/ so a clone can load it without unzipping.
+  detection:
+    enabled: true
+    # Repo-relative model path. survivor_detector.py resolves it relative to
+    # the repo root so nothing here has to know an install prefix.
+    #
+    # NCNN, not .pt, is the deployed format. The .pt uses PyTorch/CUDA which
+    # would fight Gazebo (§7 of docs/nidar_phase_plan_to_mission_complete.md
+    # -- FAST-LIO starves at load average 12+). NCNN is CPU-only, benchmarked
+    # at 28 ms/frame on this laptop (35 FPS), well above the 5 Hz target, and
+    # is the same format we'll run on Jetson at competition time.
+    model: catkin_ws/src/nidar_perception/models/detection/YOLO26S_DRONE_PERSON_V1/best.pt
+    # The sim camera is mounted rolled 180 deg (raw image upside-down). YOLO26S_DRONE_PERSON_V1
+    # only finds upright people, so the detector runs it on the de-rotated frame and maps the
+    # boxes back to raw pixels. False for a camera mounted upright.
+    rotate_180: true
+    # Detector runs at DETECT_HZ, not camera rate: the doc's Phase 4 §4.2
+    # spec is "5 Hz, not camera rate", CPU headroom is worth more than
+    # 30 Hz on a stationary body.
+    detect_hz: 5.0
+    # >= this Ultralytics prediction confidence to consider a bbox at all.
+    # Model reports P 0.961 at its own threshold; 0.55 keeps us comfortably
+    # above the noise floor without demanding a full-body view.
+    confidence_threshold: 0.55
+    # best.pt + 'auto' -> CUDA when available (the dev container exposes the RTX GPU).
+    # NCNN (best_ncnn_model) would force 'cpu'.
+    device: auto
+    input_topic: /camera/image_raw
+    camera_info_topic: /camera/camera_info
+    # Latched publisher a late-joining GCS reads to catch the full set.
+    output_topic: /survivors
+    marker_topic: /survivor_markers
+    # Tracker: a bbox centroid raycast against /cloud_registered gives a
+    # candidate 3D point. New candidates within ASSOC_RADIUS of an existing
+    # track are merged into it. Under a 2 m grid, 0.75 m matches Phase 4 §4.3
+    # and cannot merge tags in adjacent rooms.
+    association_radius: 0.75
+    # A track must accumulate this many consistent detections BEFORE it is
+    # published as a confirmed survivor. Below the doc's 3-detection floor
+    # false positives leak through; well above it and short glimpses are
+    # missed. 3 is the doc's own recommended threshold.
+    confirmation_threshold: 3
+    # If a track goes this many seconds without being re-observed, its
+    # confirmation timer resets. Independent of the published tag: once a
+    # tag is published, it is latched and never retracted.
+    stale_timeout_s: 10.0
+    # Ray depth ceiling for the /cloud_registered raycast. Beyond this the
+    # projection is treated as unreliable and the detection is dropped
+    # rather than logged at the wrong grid cell.
+    max_range_m: 8.0
+    # 4.3 localisation (consumed by nidar_perception/launch/detector.launch, which sets them
+    # explicitly). target_height_m is the height of the survivor's body centre above the floor:
+    # the bbox CENTRE ray is intersected with this plane. 0.35 was fit against Gazebo ground
+    # truth (n=18 usable detections; best of 0.26-0.45 m) for the sim's sitting.dae T-pose
+    # mannequins -- a real dummy needs its own value, measured.
+    target_height_m: 0.65   # 28 Nov refit: batch-8 median 0.664 (n=530), 0.65 for 25 deg camera; sim mesh only
+    border_margin_px: 6          # drop boxes touching the image edge: truncated, centre biased
+    min_box_px: 20               # drop boxes thinner than this: texture specks on walls
+    arena_margin_m: 0.3          # drop positions outside the grid by more than this
+    merge_radius_m: 1.5          # a newly confirmed tag this close to a published one is the SAME
+                                 # person (assumes real survivors are > 1.5 m apart; the sim's
+                                 # closest pair is 2.8 m)
+    # For Phase 4's sim-only accuracy assertion: publish the ground-truth
+    # comparison to /survivors_ground_truth_check whenever
+    # /gazebo/model_states is available.
+    ground_truth_check: true
+    grid_size: 2.0               # competition grid cell, metres (also survivors.grid_size below)
+
+  # ---------------------------------------------------------------------------
+  # SURVIVORS  (Phase 4 ground truth)
+  # ---------------------------------------------------------------------------
+  # Rendered by apply_mission_config.py into nidar_competition.world as static
+  # <model> elements with the survivor_seated mesh (see mesh_uri below), and
+  # published by survivor_detector.py as the ground-truth reference for the
+  # doc's sim-only "tagged cell vs. Gazebo ground truth" assertion.
+  #
+  # Placement principle: each survivor sits at the CENTRE of a 2 m grid cell
+  # (so grid_cell = floor((pos - origin) / 2.0) is unambiguous), inside the
+  # frontier box, and along positions the drone actually reaches in a healthy
+  # run (verified against 20260911_062639's flight track).
+  survivors:
+    enabled: true
+    # Number that MUST be detected to meet Phase 4 exit criterion (>= 5 of 6).
+    required_detections: 5
+    # Grid origin and cell size are shared with detection.grid_size above; the
+    # detector emits grid_x, grid_y as (floor((x - grid_origin_x) / grid_size),
+    # floor((y - grid_origin_y) / grid_size)). See nidar_config/config/arena_grid.yaml.
+    grid_origin_x: -7.0
+    grid_origin_y: -7.0
+    grid_size: 2.0
+    # The generator emits static <model>...<visual><mesh> blocks rather than SDF <actor>
+    # elements: actor requires a skeleton-bearing <animation> block or it silently renders as
+    # invisible, which is the "only 1 human dummy visible" bug that ended run 20260911_094635
+    # with zero survivor detections. A model with a mesh visual is unconditional.
+    #
+    # MESH (28 Nov, survivor_rca fix 1): nidar_sim/models/survivor_seated -- Gazebo 11's own
+    # sitting.dae (/usr/share/gazebo-11/media/models, no download) BAKED at animation frame 20
+    # by linear-blend skinning into a static seated person on a box seat: feet at z = 0,
+    # footprint centred on the placement point, faces +x of the model (yaw). The old visual
+    # was sitting.dae's bind pose -- a T-pose with arms +-0.95 m along x, squashed to 0.6 in z
+    # -- whose arms pierced the 5 cm walls of the 1 m corridors (the detector confirmed
+    # survivors through walls). True size 0.70 x 0.56 x 1.25 m; at scale 0.9 it is
+    # 0.63 x 0.50 x 1.13 m (a seated adult; head 0.2 m under the planner's 1.35 m slab floor),
+    # max horizontal radius 0.345 m. Rebuild/measure: nidar_sim/models/survivor_seated/tools.
+    mesh_uri: model://survivor_seated/meshes/survivor_seated.dae
+    mesh_scale: [0.9, 0.9, 0.9]
+    # The baked mesh has its feet at z = 0 (the old sitting.dae needed 0.52 for its pelvis origin).
+    mesh_z_offset: 0.0
+    # Placement rules enforced by apply_mission_config.py for the active arena (and reported per
+    # arena by verify_competition_specs.py): every survivor >= min_grid_line_m from the scoring
+    # grid lines (S3 sat 1.5 cm from y = -5, so every geotag was a coin toss between two cells),
+    # and its footprint disc (footprint_radius_m, >= the mesh's max radius at mesh_scale) at
+    # least wall_margin_m from every wall. enforce: false only warns.
+    placement_check:
+      enforce: true
+      min_grid_line_m: 0.25
+      footprint_radius_m: 0.35
+      wall_margin_m: 0.05
+    # Half-extents of the box collision that stands in for the mannequin body.
+    #
+    # SHRUNK FROM (0.20, 1.75) on 2026-09-11 after run 20260911_135927
+    # blocked FUEL's planner for 342 s (t=198..540) at survivor_6 (4, 4) and
+    # survivor_3 (4, -4). At the old 0.20 m half-extent + 0.40 m planner
+    # inflation the no-fly ring around each survivor was 0.60 m, and SDFMap
+    # rounds inflation UP to the nearest cell (0.50 m at 0.10 m resolution)
+    # so the effective ring was 0.70 m -- almost the entire 1.0 m room
+    # clearance. The planner could reach the room but could not sample a
+    # viewpoint that saw the survivor without also being inside the ring.
+    # A 1.75 m collision height also meant the drone at 1.5 m cruise
+    # physically could not fly OVER the mannequin either.
+    #
+    # New numbers: 0.15 m half-extent x 0.50 m height. 0.15 keeps the
+    # planner's ring at 0.65 m (still inflated to 0.70 m by cell rounding),
+    # so this alone is NOT the fix -- the 0.50 m HEIGHT is, because that
+    # sits entirely below the 1.45 m guard floor and 1.5 m cruise altitude,
+    # and SDFMap's slab (planner.box_z_halfspan) does not include voxels
+    # below cruise-0.15 m. So the collision only exists in air the drone
+    # never flies in. Result: no runtime planner impact, but a physical
+    # collision remains for anyone doing sim-verification manually.
+    collision_half_extent: 0.15
+    collision_height: 0.50
+    # Positions: 2 m grid-cell CENTRES only (even integers on the 2m/-7 origin
+    # grid), placed INSIDE ROOMS (>=1.0 m free clearance around the survivor)
+    # rather than in corridors. Verified 2026-09-11 by slicing arina_nidar.stl
+    # at the 1.4 m cruise plane and computing the distance-transform to walls.
+    #
+    # Room map (center clearance in metres, R=room >=1.0m, o=corridor >=0.4m):
+    #   gy=6   o  R  .  .  o  X  o    y=[+5,+7]
+    #   gy=5   o  o  o  o  X  R  R    y=[+3,+5]
+    #   gy=4   o  o  X  o  o  o  .    y=[+1,+3]
+    #   gy=3   o  o  o  .  .  o  .    y=[-1,+1]
+    #   gy=2   R  .  o  X  X  R  R    y=[-3,-1]
+    #   gy=1   .  R  .  X  o  R  .    y=[-5,-3]
+    #   gy=0   X  o  .  X  X  R  X    y=[-7,-5]
+    #        x=-6 -4 -2  0 +2 +4 +6
+    #
+    # The previous placements at (2,-4), (0,-2), (-4,0), (-4,2), (-2,4), (2,4)
+    # had TWO survivors inside walls (0,-2) and (-2,4) at 0.10 m clearance
+    # each, and four in corridors -- none in rooms. The brief scores "inside
+    # rooms" and detection accuracy also suffers when the camera glimpses a
+    # target through a wall opening at extreme angle. The 6 rooms below were
+    # picked to span all four quadrants of the arena so exploration coverage
+    # order isn't correlated with detection order.
+    placements:
+      - {id: 1, name: survivor_1, x: -4.0, y: -4.0, yaw:  1.5708}   # SW room
+      - {id: 2, name: survivor_2, x: -6.0, y: -2.0, yaw:  0.0}      # W boundary room
+      - {id: 3, name: survivor_3, x:  4.0, y: -4.0, yaw:  3.1416}   # SE quadrant room
+      - {id: 4, name: survivor_4, x:  6.0, y: -2.0, yaw:  0.7854}   # E boundary room (best clearance 1.17m)
+      - {id: 5, name: survivor_5, x: -4.0, y:  6.0, yaw: -1.5708}   # NW-far room
+      - {id: 6, name: survivor_6, x:  4.0, y:  4.0, yaw:  2.3562}   # NE quadrant room
+
+  # ---------------------------------------------------------------------------
+  # MISSION SEQUENCING
+  # ---------------------------------------------------------------------------
+  # Behavior-tree mission manager (nidar_mission_bt; PLANNING_DOCS/NIDAR_AirMouse_BT_Mission_
+  # Manager_Implementation.md). Phase 2: shadow only -- it ticks beside the EDM and commands
+  # nothing; shadow:false is refused until Phase 3 exists.
+  mission_bt:
+    shadow: true
+    tick_hz: 10.0
+    status_hz: 2.0
+    odom_timeout_s: 0.5            # FAST-LIO odometry runs at 10 Hz
+    localisation_recover_s: 1.0    # stale this much longer (airborne) = localisation lost (was 3.0: about 3.5 m unaided at 1 m/s)
+    # battery_critical_v: 14.0     # open decision (doc §12). Leave unset to disable the battery
+    #                              # branch: the ROS param server cannot hold a YAML null.
+    # FUEL failure recovery (active mode). If FUEL dies while exploring, the tree holds the
+    # vehicle at one fixed point, restarts the planner, spins once in place, re-triggers FUEL;
+    # it returns home instead when a restart can't pay off. Record:
+    # PLANNING_DOCS/archive/fuel_failure_recovery_options_2026-10-16.md.
+    fuel_silence_s: 10.0           # /sdf_map/coverage every 2.0 s; worst healthy gap 5.4 s
+    fuel_restart_max: 1            # one restart per mission, then return home
+    fuel_restart_timeout_s: 30.0   # FUEL must publish coverage again within this
+    fuel_restart_min_clock_s: 600.0       # mission clock needed before the return reserve
+    fuel_restart_max_coverage_pct: 90.0   # at or above: return home, don't restart
+    recover_settle_speed: 0.15     # m/s; spin only once the vehicle has stopped
+    recover_settle_max_s: 8.0
+    recover_spin_rate_dps: 24.0    # 360 deg in 15 s, yaw only, at the hold point
+    recover_spin_deg: 360.0
+    map_frozen_return_s: 45.0      # /sdf_map/health update_age_s this long while exploring = return home (FUEL holds without a limit when frozen). 0 = off
+    # Localisation cross-check (needs flow_sensor.enabled): FAST-LIO's velocity against the
+    # optical flow's; a smoothed disagreement over max_err for hold_s while airborne lands the
+    # vehicle in place. The 2026-10-18 eval crashes (runs 5, 13) were FAST-LIO sliding at
+    # 1.2-2 m/s while it reported standing still; healthy runs peak at 0.33 m/s.
+    lio_flow_check: true
+    lio_flow_max_err: 0.40         # m/s
+    lio_flow_hold_s: 1.0
+    lio_flow_tau_s: 0.5
+    lio_flow_stale_s: 0.3          # flow older than this is not compared
+    # Slow-slip check: FAST-LIO's displacement over slip_window_s against the integrated flow.
+    # Over slip_max_m: hold, spin 360 deg in place (FAST-LIO re-matches older map), resume.
+    # 2026-10-18: FAST-LIO slid 0.45-1.1 m at 0.1-0.3 m/s (under the velocity check) and the
+    # return flew into a wall. Healthy runs peak at 0.77 m over 10 s (truth-proxy calibration).
+    slip_check: true
+    slip_window_s: 10.0
+    slip_max_m: 0.9
+    slip_trips_max: 2              # per mission; later trips are logged only
+    # FAST-LIO drift (2026-11-12 wallfix; run 20261112_061927 drifted 1.6 m in a wall nook). The
+    # detector compares FAST-LIO's displacement over drift_window_s with the integrated optical
+    # flow (/flow/velocity) and alarms above drift_base_m + drift_path_gain x flow path. Replayed on
+    # 26 sim runs: all three slip runs caught, 1 false alarm in 22 good runs (sim flow is ideal:
+    # recalibrate on hardware logs). Reaction: first alarm (estimate under drift_hard_m) = soft:
+    # back off along the trail drift_backoff_m at drift_lead m/s, hold, hand back. Hard (the
+    # drift_hard_trips-th alarm, not counting match starvation, or estimate over drift_hard_m):
+    # end the exploration and return with the door, trail and pad shifted by the estimate. The
+    # shift only applies after a hard trip or once the estimate exceeded drift_apply_m; a soft
+    # alarm whose windows agree again is forgotten. Estimate over drift_land_m, or over
+    # drift_hard_m with the flow silent drift_flow_lost_s: land in place.
+    drift_window_s: 30.0
+    drift_base_m: 0.30
+    drift_path_gain: 0.02          # of the flow path length in the window
+    drift_apply_m: 0.5
+    drift_hard_m: 0.6
+    drift_hard_trips: 2
+    drift_land_m: 1.5
+    drift_flow_lost_s: 10.0
+    drift_backoff_m: 1.5
+    drift_lead: 0.3                # m/s while backing off
+    drift_hold_s: 2.0
+    drift_backoff_timeout_s: 25.0
+    # drift_action: react | log. NOT SET HERE ON PURPOSE: unset, the simulation reacts and the
+    # real drone (hardware.yaml loaded, /hardware exists) only logs drift trips, the estimate and
+    # dwells until they are calibrated on hardware logs. Setting it here applies to both.
+    # drift_action: react
+    # Dwell watchdog while exploring: inside dwell_radius_m for dwell_s = abandon the current
+    # target (back off, FUEL replans); a second dwell in the same place ends the exploration.
+    dwell_check: true
+    dwell_s: 60.0
+    dwell_radius_m: 1.2
+    # 29 Nov (batch10 run 5, 20261128_233921: DWELL 2 at 876 s ended exploration with 22+ frontier
+    # retirements and the NE quadrant never entered): a SECOND dwell no longer ends the exploration
+    # while coverage is under dwell_revive_coverage_pct, FUEL reports retired clusters
+    # (/exploration/retired_count) and the mission clock is under (clock_limit_s -
+    # clock_return_margin_s - dwell_revive_margin_s): the retired clusters are revived
+    # (/mission/revive_retired) and the target abandoned instead. At most dwell_revive_max times;
+    # 0 = the old behaviour. The 25 min cap (clock reserve return at 1500 s) is untouched.
+    dwell_revive_max: 2
+    dwell_revive_coverage_pct: 85.0   # keep equal to complete_min_coverage_pct
+    dwell_revive_margin_s: 120.0
+    dwell_revive_info_s: 10.0
+    dwell_revive_lookback_s: 0.0      # <= 0: revive every retired cluster
+    # Final approach and landing. land_mode offboard: align over the recorded pad on FAST-LIO's
+    # distance, then descend in OFFBOARD onto it (xy = pad + low-passed EKF-minus-LIO, frozen
+    # under land_xy_freeze_m of range; AUTO.LAND if FAST-LIO goes stale). auto: the old EKF
+    # hand-off to AUTO.LAND. Also unset here on purpose: the simulation uses offboard, the real
+    # drone auto until the descent is flown on hardware. Setting it here applies to both.
+    # land_mode: offboard
+    # 2026-11-22 p2: the 0.08 m / 0.05 m/s / 1.5 s hand-off timed out in 24/24 sim runs (the
+    # vehicle circles its setpoint with ~0.13 m sd per axis). Judged now on the FAST-LIO position
+    # averaged over align_avg_s; inside align_near_m the (EKF - LIO) correction is filtered over
+    # align_corr_tau_near_s, the setpoint slew-limited and a clamped trim integrates out PX4's
+    # hold offset. Rollback: align_accept_m 0.08, align_settle_speed 0.05, align_settle_s 1.5,
+    # align_avg_s 0, align_far_extra_s 0, align_near_m 0 (all three near-pad parts off).
+    align_accept_m: 0.15           # averaged LIO distance to the pad for the hand-off
+    align_settle_speed: 0.15       # m/s
+    align_settle_s: 1.0
+    align_timeout_s: 20.0          # from first within align_near_m (cap +align_far_extra_s)
+    align_chase_max_m: 0.3         # timed out farther than this (averaged): descend in place
+    align_avg_s: 2.0               # s, 0 = the old instantaneous distance
+    align_far_extra_s: 20.0        # s, 0 = timeout from the start as before
+    align_near_m: 0.8              # m, 0 = no steady-target mode
+    align_corr_tau_near_s: 4.0
+    align_target_rate_mps: 0.10    # m/s, 0 = off
+    align_trim_gain: 0.15          # 1/s, 0 = off
+    align_trim_max_m: 0.25
+    # RETURN deadline (return.max_duration) hit farther than return_extend_min_m from the pad:
+    # once, return_extend_s more along the remaining waypoints instead of DESCEND flying straight
+    # at the pad (3 of the 22 Nov runs). 0 = hand over at the deadline as before.
+    return_extend_s: 60.0
+    return_extend_min_m: 1.0
+    land_corr_tau_s: 0.4
+    land_xy_freeze_m: 0.25
+    land_lio_stale_s: 0.5
+    # Stuck check (return leg): commanded onward but ground speed under stuck_speed for stuck_s
+    # = pressed on a wall. Back off stuck_backoff_m away from the /map_2d walls, nudge the
+    # waypoint the same way, continue. Both wall crashes sat stuck 13-65 s first.
+    stuck_check: true
+    stuck_speed: 0.08              # m/s
+    stuck_min_dist: 0.30           # m to the waypoint; closer is just arriving
+    stuck_s: 3.0
+    stuck_backoff_m: 0.5
+    stuck_backoff_s: 4.0
+    stuck_wall_radius: 1.2         # m
+    stuck_backoffs_max: 6          # per return
+    # Height band and sustained tilt: out for height_band_s while airborne lands in place.
+    # 2026-10-29, 21 runs: the 5 crashes all left the band 0.5-10 s before impact, healthy
+    # flight never did. Ceiling on the raw TFmini range (an object under the beam only makes it
+    # shorter); floor on PX4's height above the takeoff pose once cruise was reached; tilt over
+    # tilt_max_deg for tilt_hold_s is pressing on a wall (healthy: at most 0.8 s over 8 deg).
+    height_check: true
+    height_band_s: 0.5
+    # 1.95 for PX4 1.16.2 (7 Nov), was 1.8: same median cruise as 1.14.3 but wider wander (peak 1.90 vs
+    # 1.75 m true), so 1.8 m false-tripped in open space (Phase 6 attempt a, run 3). Held for ceiling_hold_s.
+    range_max_m: 1.95              # just under the wall tops of a 2 m arena
+    ceiling_hold_s: 1.0
+    range_stale_s: 0.5
+    height_min_rel: 0.45           # m above takeoff; healthy cruise min 0.69, p1 0.97
+    height_cruise_rel: 0.9         # the floor applies once this was reached
+    tilt_check: true
+    tilt_max_deg: 8.0
+    tilt_hold_s: 1.5
+    # FUEL "completed" below this coverage re-arms exploration (at most rearm_max times).
+    complete_min_coverage_pct: 85.0
+    complete_rearm_max: 2
+    complete_rearm_cooldown_s: 5.0 # a "completed" sooner than this after a re-arm is ignored
+
+  # ---------------------------------------------------------------------------
+  # CAMERA SWEEP (mission_bt, active mode)
+  # ---------------------------------------------------------------------------
+  # 2026-11-28. After the exploration ends ("FUEL completed" / "coverage plateau") and before
+  # the RETURN, the tree flies to the viewpoints the camera_coverage_tracker node publishes
+  # (/camera_coverage/goals, JSON String), turns to each goal yaw and dwells, while
+  # mission elapsed + the estimated return stays under max_mission_s. Each goal is planned with
+  # /planning/plan_home (return.planner.enabled must be true) and flown with the RouteFollower
+  # at return.speed_ff speeds, yaw held while translating. Ends on: budget, max_sweep_s, no goal
+  # left, framed_pct >= target_pct, nothing reachable unframed, max_plan_failures consecutive
+  # failed plans / legs, a FAST-LIO drift shift, a stale tracker (stale_s), an RC pilot.
+  # enabled: false = exactly the old RETURN hand-off (the topics are not even subscribed).
+  camera_search:
+    enabled: true    # 28 Nov: user approved sweep within 25 min
+    status_topic: /camera_coverage/status   # {t, frame, free_cells, framed_cells, framed_pct, reachable_unframed}
+    goals_topic: /camera_coverage/goals     # {t, frame, goals: [{x, y, yaw, gain, tx, ty}]}
+    frame: camera_init           # messages in another frame are ignored
+    stale_s: 3.0                 # tracker older than this: sweep skipped / ended
+    after: [FUEL completed, coverage plateau]   # return reasons that sweep first
+    max_mission_s: 1500.0        # elapsed + estimated return (+ turn/dwell) must stay under this
+    max_sweep_s: 600.0           # hard cap on the sweep itself
+    dwell_s: 2.0
+    min_gain: 1.0                # goals under this gain (tracker units) are not flown
+    target_pct: 95.0             # framed_pct at which the sweep ends
+    max_plan_failures: 3         # consecutive failed plans / legs end the sweep
+    plan_timeout_s: 4.0          # wait for a plan_home answer (service budget 2.6 s)
+    len_bias_m: 1.0              # goal score = gain / (straight distance + len_bias_m)
+    visited_radius_m: 0.5        # goals this close to a visited / failed one are skipped
+    goal_tol_m: 0.4              # plan_home tolerance (snaps to a clear cell; the service caps it at 0.6)
+    accept_m: 0.25               # leg end acceptance radius
+    yaw_rate: 0.5                # rad/s while turning in place
+    yaw_tol_deg: 10.0
+    turn_timeout_s: 10.0
+    return_speed_mps: 0.18       # return speed for the budget estimate (measured 0.13-0.17)
+    return_margin_s: 60.0
+    land_allow_s: 60.0           # descend + align + land allowance
+    leg_timeout_min_s: 20.0      # leg deadline = max(this, 3 x length / speed + 20)
+
+  mission:
+    phases: [IDLE, ARM, TAKEOFF, TRANSIT_IN, EXPLORE, TRANSIT_OUT, DESCEND, LAND, DISARM]
+    # ENFORCED since 2026-09-09 by mission_manager.py (BUG-3): before that this key
+    # had no consumer anywhere in the tree and nothing bounded the flight at all.
+    clock_limit_s: 1800.0        # 30 min hard limit per the rules
+    # Reserved out of the budget to fly home, so a timeout still ends on the pad. RETURN is
+    # forced at (clock_limit_s - this); LAND-in-place only at the hard limit.
+    clock_return_margin_s: 300.0
+    explore_no_frontier_hold_s: 10.0
+    coverage_plateau_window_s: 60.0
+    coverage_plateau_threshold: 0.01
+    breadcrumb_rate_hz: 1.0      # entry-path sampling for the reverse transit

@@ -1,0 +1,375 @@
+--- a/catkin_ws/src/nidar_config/config/mission_config.yaml
++++ b/catkin_ws/src/nidar_config/config/mission_config.yaml
+@@ -639,6 +639,16 @@
+       resample_m: 0.3         # planned path resampled to this spacing (corners kept)
+       interior_accept_m: 0.15 # planned points accepted this close (no corner cutting);
+                               # the door tail keeps descend/return accept 0.35
++      # 29 Nov (slow_return_rca): the guard holds the centre ~0.4 m off a wall while a planned corner
++      # sits ~0.2 m from the true wall (planner clearance 0.45 m on the map minus the 0.2-0.3 m LIO
++      # map offset), so interior_accept_m is never met. A corner the vehicle is held off by up to
++      # corner_hold_accept_m for corner_dwell_s (not closing in by corner_hold_closing_m) is accepted
++      # ONLY when the straight segment to the next waypoint keeps min_clear_m from the map (no map:
++      # next waypoint within 1.0 m along the route). Each acceptance is logged. 0 = off.
++      corner_dwell_s: 2.0
++      corner_hold_accept_m: 0.8
++      corner_hold_closing_m: 0.1
++      corner_hold_map_age_s: 5.0   # a /map_2d older than this is not trusted for the clearance check
+       goal_inside_m: 0.6      # planning goal: door centre moved this far into the arena
+       goal_tol_m: 0.15        # a plan ending farther than this from that goal is not used
+       max_replans: 3          # replan after replan_backoffs stuck back-offs on the route
+--- a/catkin_ws/src/nidar_config/scripts/apply_mission_config.py
++++ b/catkin_ws/src/nidar_config/scripts/apply_mission_config.py
+@@ -342,6 +342,14 @@
+                       'return.planner.max_goal_tolerance_m %.2f (the service would clamp it and '
+                       'the retry would repeat the failing request)' % (
+                           max(radii), float(cs.get('goal_snap_max_m', 1.5)), cap))
++    if not 0.0 <= float(rp.get('corner_hold_accept_m', 0.8)) <= 1.0:
++        errors.append('return.planner.corner_hold_accept_m %s must be 0..1.0 m' %
++                      rp.get('corner_hold_accept_m'))
++    if float(rp.get('corner_hold_accept_m', 0.8)) > 0.0 and float(rp.get('min_clear_m', 0.45)) < 0.45 - 1e-9:
++        errors.append('return.planner.min_clear_m %.2f < 0.45 with corner_hold_accept_m on: the '
++                      'held-corner check would accept closer segments' % float(rp['min_clear_m']))
++    if float(rp.get('corner_dwell_s', 2.0)) < 1.0:
++        errors.append('return.planner.corner_dwell_s %.1f < 1 s' % float(rp.get('corner_dwell_s', 2.0)))
+     if float(rp.get('min_clear_m', 0.45)) < 0.45 - 1e-9:
+         errors.append('return.planner.min_clear_m %.2f < 0.45: the camera sweep must not lower '
+                       'plan_home clearance' % float(rp['min_clear_m']))
+--- /dev/null
++++ b/catkin_ws/src/nidar_config/test/test_held_corner_validation.py
+@@ -0,0 +1,53 @@
++#!/usr/bin/env python3
++"""29 Nov fix 1: apply_mission_config.validate bounds return.planner.corner_hold_accept_m."""
++import copy
++import os
++import sys
++import unittest
++
++import yaml
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++sys.path.insert(0, os.path.join(HERE, '..', 'scripts'))
++import apply_mission_config as amc  # noqa: E402
++
++CFG = yaml.safe_load(open(os.path.join(HERE, '..', 'config', 'mission_config.yaml')))['nidar']
++
++
++def errs(cfg):
++    return [e for e in amc.validate(cfg)[0] if 'corner_hold' in e or 'corner_dwell' in e
++            or 'held-corner' in e]
++
++
++class HeldCornerValidation(unittest.TestCase):
++    def test_shipped_clean(self):
++        rp = CFG['return']['planner']
++        self.assertEqual(errs(CFG), [])
++        self.assertEqual(rp['corner_hold_accept_m'], 0.8)
++        self.assertEqual(rp['min_clear_m'], 0.45)
++
++    def test_radius_over_1m_rejected(self):
++        c = copy.deepcopy(CFG)
++        c['return']['planner']['corner_hold_accept_m'] = 1.5
++        self.assertTrue(errs(c))
++
++    def test_negative_rejected_zero_ok(self):
++        c = copy.deepcopy(CFG)
++        c['return']['planner']['corner_hold_accept_m'] = -0.1
++        self.assertTrue(errs(c))
++        c['return']['planner']['corner_hold_accept_m'] = 0.0
++        self.assertEqual(errs(c), [])
++
++    def test_lowered_min_clear_rejected(self):
++        c = copy.deepcopy(CFG)
++        c['return']['planner']['min_clear_m'] = 0.35
++        self.assertTrue(errs(c))
++
++    def test_short_dwell_rejected(self):
++        c = copy.deepcopy(CFG)
++        c['return']['planner']['corner_dwell_s'] = 0.2
++        self.assertTrue(errs(c))
++
++
++if __name__ == '__main__':
++    unittest.main()
+--- a/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/behaviours.py
++++ b/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/behaviours.py
+@@ -1489,7 +1489,8 @@
+         self.pending = None             # (request, sent t, initial?, goal) while it is answered
+         self.replans = 0
+         self.plan_backoffs = 0          # stuck back-offs since the current map route was planned
+-        self.corners, self.dwell = set(), None   # map route: corner indices, (index, since)
++        self.corners, self.dwell = set(), None   # map route: corner indices, (index, since, d, chk_t)
++        self.held_accepts, self.held_refused = 0, None   # held-corner acceptances (2026-11-29)
+         # 2026-11-27 speed fix 2 (return_speed_ff) and periodic replan (replan_period_s).
+         self.follower, self._ff = None, None      # RouteFollower, its polyline bookkeeping
+         self.bg, self.bg_t = None, ctx.c.now      # background plan_home (req, sent t, goal)
+@@ -1858,20 +1859,88 @@
+ 
+     def _corner_dwell(self):
+         """A corner the vehicle cannot get within interior_accept_m of (held off by the guard)
+-        is taken as reached after corner_dwell_s within return_accept, instead of hovering."""
++        is taken as reached after corner_dwell_s within return_accept, instead of hovering.
++        2026-11-29: also within corner_hold_accept_m (the guard keeps the centre ~0.4 m off a wall
++        while the planned corner sits ~0.2 m from the true wall, slow_return_rca) when the vehicle
++        is not closing in and the straight segment to the next waypoint keeps min_clear_m."""
+         c, p, i = self.ctx.c, self.ctx.p, self.path.i
++        rp = p.return_planner
+         if self.source != 'map' or i not in self.corners or i >= len(self.path.wps):
+             self.dwell = None
+             return
+         wp = self.path.wps[i]
+-        if math.hypot(wp[0] - c.pose[0], wp[1] - c.pose[1]) >= p.return_accept:
++        d = math.hypot(wp[0] - c.pose[0], wp[1] - c.pose[1])
++        held_r = max(float(rp.get('corner_hold_accept_m', 0.0)), p.return_accept)
++        if i >= len(self.path.wps) - 1:         # the pad itself is never "held-accepted"
++            held_r = p.return_accept
++        if d >= held_r:
+             self.dwell = None
+             return
+         if self.dwell is None or self.dwell[0] != i:
+-            self.dwell = (i, c.now)
+-        elif c.now - self.dwell[1] >= p.return_planner['corner_dwell_s']:
++            self.dwell = (i, c.now, d, 0.0)
++            return
++        _, t0, d0, chk_t = self.dwell
++        if d >= p.return_accept and d0 - d >= rp.get('corner_hold_closing_m', 0.1):
++            self.dwell = (i, c.now, d, 0.0)     # still closing in: not held
++            return
++        if c.now - t0 < rp['corner_dwell_s']:
++            return
++        if d < p.return_accept:
+             self.path.i += 1
+             self.dwell = None
++            return
++        if c.now - chk_t < 1.0 and chk_t > 0.0:     # the clearance scan is not free: 1 Hz
++            return
++        ok, why = self._held_corner_clear(i)
++        self.dwell = (i, t0, d0, c.now)
++        if ok:
++            self.held_accepts += 1
++            self.ctx.note('RETURN held-corner accept: corner %d/%d (%.2f, %.2f) held %.2f m off for '
++                          '%.0f s, advancing (%s)' % (i, len(self.path.wps), wp[0], wp[1], d,
++                                                      c.now - t0, why))
++            self.path.i += 1
++            self.dwell = None
++        elif not self.held_refused or self.held_refused != (i, why):
++            self.held_refused = (i, why)
++            self.ctx.note('RETURN held-corner NOT accepted: corner %d/%d held %.2f m off for %.0f s: '
++                          '%s' % (i, len(self.path.wps), d, c.now - t0, why))
++
++    def _held_corner_clear(self, i):
++        """(ok, why): the straight segment from the vehicle to waypoint i+1 keeps
++        return_planner.min_clear_m from every occupied /map_2d point. Without a map: only when
++        that waypoint lies within 1.0 m of the corner along the route."""
++        c, rp = self.ctx.c, self.ctx.p.return_planner
++        wps = self.path.wps
++        if i + 1 >= len(wps):
++            return False, 'no next waypoint'
++        ax, ay = c.pose[0], c.pose[1]
++        bx, by = wps[i + 1]
++        mc = float(rp['min_clear_m'])
++        c.wall_push(ax, ay, 1.0)                    # decodes the latest /map_2d into c.occ_pts
++        pts = c.occ_pts
++        if not pts:
++            gap = math.hypot(bx - wps[i][0], by - wps[i][1])
++            if gap <= 1.0:
++                return True, 'no map, next waypoint %.2f m along the route' % gap
++            return False, 'no map and the next waypoint is %.2f m (> 1.0 m) along the route' % gap
++        age = float(rp.get('corner_hold_map_age_s', 5.0))
++        if c.occ_t is not None and c.now - c.occ_t > age:
++            return False, 'map stale (/map_2d older than %.0f s)' % age
++        lo_x, hi_x = min(ax, bx) - mc, max(ax, bx) + mc
++        lo_y, hi_y = min(ay, by) - mc, max(ay, by) + mc
++        near = [q for q in pts if lo_x <= q[0] <= hi_x and lo_y <= q[1] <= hi_y]
++        L = math.hypot(bx - ax, by - ay)
++        n = max(1, int(math.ceil(L / 0.05)))
++        worst = None
++        for k in range(n + 1):
++            f = k / float(n)
++            dm = logic.nearest_obstacle(near, ax + f * (bx - ax), ay + f * (by - ay), mc)
++            if dm is not None and (worst is None or dm < worst):
++                worst = dm
++        if worst is not None:
++            return False, 'the segment to waypoint %d passes %.2f m from a mapped wall (< %.2f m)' \
++                % (i + 1, worst, mc)
++        return True, 'segment to waypoint %d keeps >= %.2f m from the map' % (i + 1, mc)
+ 
+     def _extend(self):
+         """RETURN deadline hit while still far from the pad: once, give return_extend_s more along
+--- a/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/params.py
++++ b/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/params.py
+@@ -54,6 +54,13 @@
+         'resample_m': 0.3,            # planned path resampled to this spacing (corners kept)
+         'interior_accept_m': 0.15,    # acceptance radius of planned corners (else return_accept)
+         'corner_dwell_s': 2.0,        # a corner held off within return_accept counts after this
++        # 2026-11-29 (slow_return_rca): a corner held off by the flight envelope guard at up to
++        # corner_hold_accept_m (not closing in by corner_hold_closing_m) for corner_dwell_s is
++        # accepted when the straight segment from the vehicle to the next waypoint keeps min_clear_m
++        # from every mapped wall. 0 = off (only return_accept counts, as before).
++        'corner_hold_accept_m': 0.8,
++        'corner_hold_closing_m': 0.1,
++        'corner_hold_map_age_s': 5.0,   # refuse the clearance check on a /map_2d older than this
+         'goal_inside_m': 0.6,         # goal: the door centre moved this far into the arena
+         'goal_tol_m': 0.15,           # a plan must end this close to the goal (also sent)
+         'max_replans': 3,
+--- /dev/null
++++ b/catkin_ws/src/nidar_mission_bt/test/test_held_corner.py
+@@ -0,0 +1,159 @@
++#!/usr/bin/env python3
++"""29 Nov fix 1 (slow_return_rca): a planned corner the flight envelope guard holds the vehicle
++0.4-0.8 m off (the corner sits ~0.2 m from the true wall, interior_accept_m 0.15 is never met) is
++accepted after corner_dwell_s when not closing in, ONLY if the straight segment to the next waypoint
++keeps min_clear_m from the map. Every acceptance is logged."""
++import math
++import os
++import sys
++import unittest
++
++sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'src'))
++sys.path.insert(0, os.path.dirname(__file__))
++
++from nidar_mission_bt import logic                                          # noqa: E402
++from test_planhome import (FakePlanner, Req, planner_sim, start_leaf, tick,  # noqa: E402
++                           notes, line)
++
++CORNER = (3.0, 0.0)             # planned corner: the route turns from -y to -x here
++HELD = (3.0, 0.58)              # run 2: the vehicle sat 0.58 m from the corner
++
++
++def corner_sim(corner=CORNER, far=3.0, wall_y=-0.46, map_on=True, **rp):
++    """Map route (3.0, far) -> corner -> goal_inside (2.6, 0); the true wall is 0.2 m below the
++    corner, the MAP wall (LIO offset 0.26 m further out) at wall_y."""
++    s = planner_sim(trail=line((2.5, 0.0), (8.0, 0.0)), enabled=True)
++    s.p.stuck_check = False
++    s.p.stuck_escape = False
++    s.p.return_planner['corner_hold_map_age_s'] = 1e9   # the 200 s holds below publish one map
++    s.p.return_planner.update(rp)
++    s.c.ground_speed = lambda: 0.0
++    pts = line((corner[0], corner[1] + far), corner, step=0.3) + [(2.6, 0.0)]
++    s.out.plan_home = FakePlanner(Req(pts))
++    if map_on:
++        s.c.on_map(s.t, [(0.5 + 0.05 * k, wall_y) for k in range(0, 100)])
++    leaf = start_leaf(s, (corner[0], corner[1] + far))
++    tick(s, leaf, (corner[0], corner[1] + far), 3)          # the plan is answered
++    leaf.path.i = corner_index(leaf, corner)                # flown up to the corner
++    return s, leaf
++
++
++def corner_index(leaf, corner=CORNER):
++    for k, w in enumerate(leaf.path.wps):
++        if k in leaf.corners and math.hypot(w[0] - corner[0], w[1] - corner[1]) < 1e-6:
++            return k
++    raise AssertionError('corner not in route %r' % (leaf.path.wps,))
++
++
++class TestHeldCorner(unittest.TestCase):
++    def test_route_has_the_corner(self):
++        s, leaf = corner_sim()
++        self.assertEqual(leaf.source, 'map')
++        k = leaf.path.i
++        self.assertEqual(leaf.path.accepts[k], s.p.return_planner['interior_accept_m'])
++
++    def test_held_0p58_m_for_200_s_advances(self):
++        """run 2: held 0.58 m off the corner. Before: never; now: after corner_dwell_s."""
++        s, leaf = corner_sim()
++        k = corner_index(leaf)
++        tick(s, leaf, HELD, int(200 / s.ctx.dt))
++        self.assertGreater(leaf.path.i, k, 'still stuck on the corner')
++        n = notes(s, 'held-corner accept')
++        self.assertEqual(len(n), 1)
++        self.assertIn('corner %d/' % k, n[0])
++        self.assertEqual(leaf.held_accepts, 1)
++
++    def test_not_before_corner_dwell_s(self):
++        s, leaf = corner_sim()
++        k = corner_index(leaf)
++        tick(s, leaf, HELD, int(1.5 / s.ctx.dt))
++        self.assertLessEqual(leaf.path.i, k)
++        self.assertFalse(notes(s, 'held-corner accept'))
++
++    def test_baseline_would_not_advance(self):
++        s, leaf = corner_sim(corner_hold_accept_m=0.0)
++        k = corner_index(leaf)
++        tick(s, leaf, HELD, int(60 / s.ctx.dt))
++        self.assertLessEqual(leaf.path.i, k)
++        self.assertFalse(notes(s, 'held-corner'))
++
++    def test_outside_the_hold_radius_never_advances(self):
++        s, leaf = corner_sim()
++        k = corner_index(leaf)
++        tick(s, leaf, (3.0, 0.9), int(60 / s.ctx.dt))
++        self.assertLessEqual(leaf.path.i, k)
++
++    def test_segment_too_close_to_the_map_wall_is_refused_and_logged_once(self):
++        s, leaf = corner_sim(wall_y=-0.30)          # next waypoint only 0.30 m from the map wall
++        k = corner_index(leaf)
++        tick(s, leaf, HELD, int(100 / s.ctx.dt))
++        self.assertLessEqual(leaf.path.i, k)
++        self.assertEqual(leaf.held_accepts, 0)
++        n = notes(s, 'held-corner NOT accepted')
++        self.assertEqual(len(n), 1, n)
++        self.assertIn('m from a mapped wall', n[0])
++
++    def test_closing_in_is_not_held(self):
++        s, leaf = corner_sim()
++        k = corner_index(leaf)
++        y = 0.78
++        for _ in range(int(8.0 / s.ctx.dt)):            # 0.78 -> 0.38 in 8 s: 0.05 m/s
++            y -= 0.05 * s.ctx.dt
++            tick(s, leaf, (3.0, y))
++            self.assertEqual(leaf.held_accepts, 0)
++        self.assertLessEqual(leaf.path.i, k)
++
++    def test_no_map_next_waypoint_within_1m_advances(self):
++        s, leaf = corner_sim(map_on=False)
++        k = corner_index(leaf)
++        tick(s, leaf, HELD, int(10 / s.ctx.dt))
++        self.assertGreater(leaf.path.i, k)
++        self.assertIn('no map', notes(s, 'held-corner accept')[0])
++
++    def test_no_map_next_waypoint_beyond_1m_refused(self):
++        s = planner_sim(trail=line((2.5, 0.0), (8.0, 0.0)), enabled=True)
++        s.p.stuck_check = s.p.stuck_escape = False
++        s.c.ground_speed = lambda: 0.0
++        s.p.return_planner['resample_m'] = 5.0
++        s.out.plan_home = FakePlanner(Req([(6.0, 3.0), (6.0, 0.0), (2.6, 0.0)]))
++        leaf = start_leaf(s, (6.0, 3.0))
++        tick(s, leaf, (6.0, 3.0), 3)
++        k = leaf.path.i = corner_index(leaf, (6.0, 0.0))
++        tick(s, leaf, (6.0, 0.58), int(30 / s.ctx.dt))
++        self.assertLessEqual(leaf.path.i, k)
++        self.assertIn('no map', notes(s, 'held-corner NOT accepted')[0])
++
++    def test_inner_radius_behaviour_unchanged(self):
++        s, leaf = corner_sim(wall_y=-0.30)          # even with a close wall: within return_accept
++        k = corner_index(leaf)
++        tick(s, leaf, (3.0, 0.30), int(5 / s.ctx.dt))
++        self.assertGreater(leaf.path.i, k)
++        self.assertFalse(notes(s, 'held-corner'))
++
++    def test_the_clearance_threshold_is_the_planner_min_clear(self):
++        for wall, ok in ((-0.44, False), (-0.46, True)):
++            s, leaf = corner_sim(wall_y=wall)
++            k = corner_index(leaf)
++            tick(s, leaf, HELD, int(10 / s.ctx.dt))
++            self.assertEqual(leaf.path.i > k, ok, wall)
++
++    def test_stale_map_refuses(self):
++        s, leaf = corner_sim(corner_hold_map_age_s=1.0)
++        k = corner_index(leaf)
++        tick(s, leaf, HELD, int(30 / s.ctx.dt))                 # the map is older than 1 s by the dwell
++        self.assertLessEqual(leaf.path.i, k)
++        self.assertIn('map stale', notes(s, 'held-corner NOT accepted')[0])
++        s.c.on_map(s.t, [(0.5 + 0.05 * j, -0.46) for j in range(0, 100)])    # fresh map
++        tick(s, leaf, HELD, int(3 / s.ctx.dt))
++        self.assertGreater(leaf.path.i, k)
++
++    def test_never_accepts_the_last_waypoint(self):
++        s, leaf = corner_sim()
++        leaf.path.i = len(leaf.path.wps) - 1
++        pad = leaf.path.wps[-1]
++        tick(s, leaf, (pad[0], pad[1] + 0.6), int(20 / s.ctx.dt))
++        self.assertEqual(leaf.held_accepts, 0)
++
++
++if __name__ == '__main__':
++    unittest.main()

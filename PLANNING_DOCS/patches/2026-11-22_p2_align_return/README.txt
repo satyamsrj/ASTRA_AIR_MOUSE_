@@ -1,0 +1,1 @@
+Rollback: git apply -R -p1 p2_align_return.patch (repo root) or copy .orig back (mission_config.yaml.orig already contains the guard stop-fix keys). Source: /home/developer/nidar_analysis/p2_2026-11-22/

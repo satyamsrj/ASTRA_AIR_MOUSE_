@@ -1,0 +1,474 @@
+--- a/catkin_ws/src/FAST_LIO/src/laserMapping.cpp
++++ b/catkin_ws/src/FAST_LIO/src/laserMapping.cpp
+@@ -276,6 +276,19 @@
+ bool   g_zpin_state_en   = true;
+ double g_zpin_gain       = 0.30;   // fraction of the residual applied per scan
+ double g_zpin_max_corr   = 1.00;   // m; ignore residuals larger than this
++// 2026-11-21 map-freeze fix. publish_odometry() replaces Z with the pinned rangefinder height,
++// but /cloud_registered was transformed with the raw state Z. Once the state left the pin's
++// +/- zpin_max_correction window nothing pulled it back (the pin just stopped acting): in the
++// seven freeze runs of 12-21 Nov the state sank 16-37 m while the published odometry stayed at
++// the true height, every registered point landed below FUEL's map floor, and FUEL's map stopped
++// changing although it integrated 10 scans/s (fix_2026-11-21/freeze/NOTES.md).
++//   publish/cloud_z_align    shift /cloud_registered by (pinned Z - state Z) whenever the
++//                            odometry is pinned, so cloud and odometry share one vertical datum
++//   mapping/zpin_reanchor_s  > 0: a residual beyond zpin_max_correction that persists this long
++//                            re-anchors the state Z to the pin (and zeroes vz). 0 = off (as before)
++bool   g_cloud_z_align   = true;
++double g_zpin_reanchor_s = 0.0;
++double g_zpin_far_since  = -1.0;   // lidar time the residual first exceeded max_corr (-1: not)
+ 
+ // Z as a MEASUREMENT (2026-10-08), replacing the post-update ZPIN nudge when enabled. ZPIN moves
+ // the state after the update, so the filter never learns from it: velocity and accelerometer
+@@ -970,10 +983,24 @@
+         PointCloudXYZI::Ptr laserCloudWorld( \
+                         new PointCloudXYZI(size, 1));
+ 
++        // Same condition as publish_odometry(): while the odometry Z is the pinned rangefinder
++        // height, the cloud must use that datum too (see g_cloud_z_align).
++        double z_shift = 0.0;
++        if (g_cloud_z_align && g_range_valid &&
++            (ros::Time::now().toSec() - g_last_range_time) < g_range_timeout)
++        {
++            z_shift = g_pinned_height_camera_init - state_point.pos(2);
++            if (std::fabs(z_shift) > g_zpin_max_corr)
++                ROS_WARN_THROTTLE(2.0, "[FAST-LIO] state z %.2f is %.2f m from the pinned height "
++                                  "%.2f: /cloud_registered shifted to the pinned datum.",
++                                  state_point.pos(2), z_shift, g_pinned_height_camera_init);
++        }
++
+         for (int i = 0; i < size; i++)
+         {
+             RGBpointBodyToWorld(&laserCloudFullRes->points[i], \
+                                 &laserCloudWorld->points[i]);
++            laserCloudWorld->points[i].z += z_shift;
+         }
+ 
+         sensor_msgs::PointCloud2 laserCloudmsg;
+@@ -1481,6 +1508,8 @@
+     nh.param<double>("mapping/zrow_gate", g_zrow_gate, 1.00);
+     nh.param<double>("mapping/zpin_gain", g_zpin_gain, 0.30);
+     nh.param<double>("mapping/zpin_max_correction", g_zpin_max_corr, 1.00);
++    nh.param<double>("mapping/zpin_reanchor_s", g_zpin_reanchor_s, 0.0);
++    nh.param<bool>("publish/cloud_z_align", g_cloud_z_align, true);
+     nh.param<double>("mapping/ba_max", g_ba_max, 0.30);
+     nh.param<double>("mapping/camera_init_world_z", g_camera_init_world_z, 0.26);
+     // Print the datum once at startup. It is invisible at runtime otherwise -- the published Z
+@@ -1716,6 +1745,26 @@
+                     state_point.pos(2) += g_zpin_gain * dz;
+                     kf.change_x(state_point);
+                     state_point = kf.get_x();
++                    g_zpin_far_since = -1.0;
++                }
++                else if (g_zpin_reanchor_s > 0.0)
++                {
++                    // Without this the pin simply stops acting once the state is out of the
++                    // window, and the divergence latches (see g_cloud_z_align).
++                    if (g_zpin_far_since < 0.0 || lidar_end_time < g_zpin_far_since)
++                        g_zpin_far_since = lidar_end_time;
++                    else if (lidar_end_time - g_zpin_far_since >= g_zpin_reanchor_s)
++                    {
++                        ROS_WARN("[ZPIN] state z %.2f out of the pin window for %.1f s "
++                                 "(dz %.2f): re-anchored to %.2f, vz %.2f -> 0.",
++                                 state_point.pos(2), lidar_end_time - g_zpin_far_since, dz,
++                                 g_pinned_height_camera_init, state_point.vel(2));
++                        state_point.pos(2) = g_pinned_height_camera_init;
++                        state_point.vel(2) = 0.0;
++                        kf.change_x(state_point);
++                        state_point = kf.get_x();
++                        g_zpin_far_since = -1.0;
++                    }
+                 }
+                 ROS_INFO_THROTTLE(2.0, "[ZPIN] range_z=%.3f state_z=%.3f dz=%.3f ba=%.4f",
+                                   g_pinned_height_camera_init, state_point.pos(2), dz,
+--- a/catkin_ws/src/fuel/fuel_planner/plan_env/include/plan_env/map_ros.h
++++ b/catkin_ws/src/fuel/fuel_planner/plan_env/include/plan_env/map_ros.h
+@@ -168,6 +168,27 @@
+   std::deque<geometry_msgs::PoseStampedConstPtr> pose_buf_;
+   bool frozen_reported_, fault_active_;
+ 
++  // ---- 2026-11-21: CONTENT freeze (fix_2026-11-21/freeze/NOTES.md) ---------------------------
++  // update_age_s / mapFrozen() measure integration. In the 12-21 Nov freezes integration ran at
++  // 10 Hz while the box content (free/occ/unknown counts) did not change for 125-610 s, so the
++  // health said "ok". The content signature is taken from the coverage sweep (coverageCallback);
++  // the path length is accumulated from the pose stream since the last content change.
++  // Params (map_ros/...):
++  //   content_freeze_s  30.0  content unchanged this long ...
++  //   content_moved_m    3.0  ... while the pose travelled this far => "content_frozen": true,
++  //                           "fault": "map_content_frozen". 0 or less for either disables it.
++  // Diagnostic per scan: points of the last integrated cloud and the fraction inside the map's
++  // z range (a cloud shifted out of the map vertically integrates but changes nothing).
++  double content_freeze_s_, content_moved_m_;
++  long content_sig_[3];
++  bool content_init_, content_have_pos_, content_reported_;
++  ros::Time content_change_time_;
++  double content_path_m_;
++  Eigen::Vector3d content_last_pos_;
++  long last_scan_pts_, last_scan_inmap_z_;
++  double contentAge() const;
++  bool contentFrozen() const;
++
+   friend SDFMap;
+ };
+ }
+--- a/catkin_ws/src/fuel/fuel_planner/plan_env/src/map_ros.cpp
++++ b/catkin_ws/src/fuel/fuel_planner/plan_env/src/map_ros.cpp
+@@ -125,6 +125,13 @@
+   last_pose_pos_ = pos_at_last_update_ = last_out_of_map_pos_ = Eigen::Vector3d::Zero();
+   frozen_reported_ = false;
+   fault_active_ = false;
++  node_.param("map_ros/content_freeze_s", content_freeze_s_, 30.0);
++  node_.param("map_ros/content_moved_m", content_moved_m_, 3.0);
++  content_sig_[0] = content_sig_[1] = content_sig_[2] = 0;
++  content_init_ = content_have_pos_ = content_reported_ = false;
++  content_path_m_ = 0.0;
++  content_last_pos_ = Eigen::Vector3d::Zero();
++  last_scan_pts_ = last_scan_inmap_z_ = 0;
+   cloud_sub_->registerCallback(&MapROS::cloudRawCallback, this);
+   pose_sub_->registerCallback(&MapROS::poseRawCallback, this);
+   health_pub_ = node_.advertise<std_msgs::String>("/sdf_map/health", 10);
+@@ -145,6 +152,22 @@
+   return mapUpdateAge() > freeze_timeout_;
+ }
+ 
++// Seconds since the box content (free/occ/unknown counts of the coverage sweep) last changed;
++// -1 before the first sweep.
++double MapROS::contentAge() const {
++  if (!content_init_) return -1.0;
++  const ros::Time now = ros::Time::now();
++  return now < content_change_time_ ? 0.0 : (now - content_change_time_).toSec();
++}
++
++// A real 10 Hz lidar with range noise never leaves the content identical for 30 s while the
++// vehicle travels 3 m (0 identical 2 s steps while moving in the 8460fa15 runs without a freeze;
++// see NOTES.md). Independent of integration: a cloud can be integrated and change nothing.
++bool MapROS::contentFrozen() const {
++  if (content_freeze_s_ <= 0.0 || content_moved_m_ <= 0.0 || !content_init_) return false;
++  return contentAge() >= content_freeze_s_ && content_path_m_ >= content_moved_m_;
++}
++
+ // Sweep the map box once and report how much of the arena has actually been seen.
+ //
+ // Counted over the FULL 3D box, then converted to an AREA by dividing out the number of z
+@@ -205,6 +228,18 @@
+     unknown_pub_.publish(unknown_msg);
+   }
+ 
++  // Content signature for contentFrozen(): any change of any count restarts the clock and the
++  // path length.
++  if (!content_init_ || free_n != content_sig_[0] || occ_n != content_sig_[1] ||
++      unk_n != content_sig_[2]) {
++    content_sig_[0] = free_n;
++    content_sig_[1] = occ_n;
++    content_sig_[2] = unk_n;
++    content_change_time_ = ros::Time::now();
++    content_path_m_ = 0.0;
++    content_init_ = true;
++  }
++
+   const int layers = std::max(1, imax(2) - imin(2));
+   const double res = map_->getResolution();
+   const double cell_area = res * res;
+@@ -469,6 +504,16 @@
+   last_pose_pos_ = Eigen::Vector3d(pose->pose.position.x, pose->pose.position.y,
+                                    pose->pose.position.z);
+   have_pose_ = true;
++  // Path since the last content change (contentFrozen). A step over 2 m in one 10 Hz sample is
++  // a pose jump, not travel.
++  if (last_pose_pos_.allFinite()) {
++    if (content_have_pos_) {
++      const double step = (last_pose_pos_ - content_last_pos_).norm();
++      if (step < 2.0) content_path_m_ += step;
++    }
++    content_last_pos_ = last_pose_pos_;
++    content_have_pos_ = true;
++  }
+   pose_buf_.push_back(pose);
+   // ~5 s at the 10 Hz relay rate; also drop anything older than 5 s by stamp.
+   while (pose_buf_.size() > 50 ||
+@@ -506,6 +551,15 @@
+     return false;
+   }
+ 
++  // Diagnostic: how much of this cloud lies inside the map's z range at all.
++  {
++    const double zlo = map_->mp_->map_min_boundary_(2), zhi = map_->mp_->map_max_boundary_(2);
++    long in_z = 0;
++    for (const auto& p : cloud.points)
++      if (p.z > zlo && p.z < zhi) ++in_z;
++    last_scan_pts_ = num;
++    last_scan_inmap_z_ = in_z;
++  }
+   map_->inputPointCloud(cloud, num, camera_pos_);
+   ++n_integrated_;
+   last_update_time_ = ros::Time::now();
+@@ -550,13 +604,29 @@
+               update_age, moved);
+   fault_active_ = fault;
+ 
++  const double content_age = contentAge();
++  const bool content_frozen = contentFrozen();
++  const double inmap_z_frac =
++      last_scan_pts_ > 0 ? double(last_scan_inmap_z_) / double(last_scan_pts_) : -1.0;
++  if (content_frozen && !content_reported_) {
++    ROS_ERROR("[map_ros] FAULT map_content_frozen: box content unchanged for %.1f s while the "
++              "pose travelled %.1f m, although scans integrate at the normal rate (last cloud: "
++              "%ld points, %.0f%% inside the map z range).",
++              content_age, content_path_m_, last_scan_pts_, 100.0 * inmap_z_frac);
++    content_reported_ = true;
++  } else if (!content_frozen && content_reported_) {
++    ROS_WARN("[map_ros] map content changing again.");
++    content_reported_ = false;
++  }
++  const char* fault_str = fault ? "map_frozen" : (content_frozen ? "map_content_frozen" : "");
++
+   const double cloud_hz = (n_cloud_rx_ - h_cloud_rx_) / dt;
+   const double pose_hz = (n_pose_rx_ - h_pose_rx_) / dt;
+   const double sync_hz = (n_synced_ - h_synced_) / dt;
+   const double upd_hz = (n_integrated_ - h_integrated_) / dt;
+   const double fb_hz = (n_fallback_ - h_fallback_) / dt;
+ 
+-  char buf[1400];
++  char buf[1800];
+   snprintf(buf, sizeof(buf),
+            "{\"t\":%.3f,\"cloud_rx\":%ld,\"pose_rx\":%ld,\"synced\":%ld,\"fallback\":%ld,"
+            "\"integrated\":%ld,\"cloud_hz\":%.2f,\"pose_hz\":%.2f,\"sync_hz\":%.2f,"
+@@ -566,6 +636,8 @@
+            "\"gap_max_abs_s\":%.4f,\"cloud_age_s\":%.3f,\"pose_age_s\":%.3f,\"sync_age_s\":%.3f,"
+            "\"update_age_s\":%.3f,\"frozen\":%s,\"moved_since_update_m\":%.3f,"
+            "\"pose\":[%.3f,%.3f,%.3f],\"last_out_of_map_pose\":[%.3f,%.3f,%.3f],"
++           "\"content_age_s\":%.3f,\"content_moved_m\":%.3f,\"content_frozen\":%s,"
++           "\"scan_pts\":%ld,\"scan_inmap_z_frac\":%.3f,"
+            "\"fault\":\"%s\"}",
+            now.toSec(), n_cloud_rx_, n_pose_rx_, n_synced_, n_fallback_, n_integrated_, cloud_hz,
+            pose_hz, sync_hz, fb_hz, upd_hz, n_ret_out_of_map_, n_ret_empty_cloud_,
+@@ -573,18 +645,22 @@
+            n_depth_out_of_map_, last_gap_, max_abs_gap_interval_, age(last_cloud_rx_),
+            age(last_pose_rx_), age(last_synced_), update_age, frozen ? "true" : "false", moved,
+            last_pose_pos_(0), last_pose_pos_(1), last_pose_pos_(2), last_out_of_map_pos_(0),
+-           last_out_of_map_pos_(1), last_out_of_map_pos_(2), fault ? "map_frozen" : "");
++           last_out_of_map_pos_(1), last_out_of_map_pos_(2), content_age, content_path_m_,
++           content_frozen ? "true" : "false", last_scan_pts_, inmap_z_frac, fault_str);
+   std_msgs::String h;
+   h.data = buf;
+   health_pub_.publish(h);
+ 
+   ROS_INFO_THROTTLE(1.0, "[map_health] cloud %.1f Hz pose %.1f Hz sync %.1f Hz fb %.1f Hz upd %.1f Hz"
+                          " | gap %.3f (max %.3f) s | age cloud %.2f pose %.2f sync %.2f upd %.2f s"
+-                         " | ret oom %ld empty %ld fbgap %ld | %s%s",
++                         " | ret oom %ld empty %ld fbgap %ld | content %.0f s %.1f m inz %.2f"
++                         " | %s%s%s",
+                     cloud_hz, pose_hz, sync_hz, fb_hz, upd_hz, last_gap_, max_abs_gap_interval_,
+                     age(last_cloud_rx_), age(last_pose_rx_), age(last_synced_), update_age,
+-                    n_ret_out_of_map_, n_ret_empty_cloud_, n_ret_fallback_gap_,
+-                    frozen ? "FROZEN" : "ok", fault ? " FAULT map_frozen" : "");
++                    n_ret_out_of_map_, n_ret_empty_cloud_, n_ret_fallback_gap_, content_age,
++                    content_path_m_, inmap_z_frac, frozen ? "FROZEN" : "ok",
++                    fault ? " FAULT map_frozen" : "",
++                    content_frozen ? " FAULT map_content_frozen" : "");
+ 
+   h_cloud_rx_ = n_cloud_rx_;
+   h_pose_rx_ = n_pose_rx_;
+--- a/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/cache.py
++++ b/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/cache.py
+@@ -112,6 +112,9 @@
+         self.map_update_age_s = None
+         self.map_health_t = None
+         self.map_health_bad = 0       # unparseable messages, counted and ignored
++        # ... and whether its CONTENT changes (2026-11-21; None from a FUEL without the fields)
++        self.map_content_age_s = None     # s since the box free/occ/unknown counts last changed
++        self.map_content_moved_m = None   # path travelled since then, m
+         # operator
+         self.abort = False
+         # EDM state, shadow comparison only (never used for decisions)
+@@ -525,6 +528,19 @@
+             self.map_health_bad += 1
+             return
+         self.map_frozen, self.map_update_age_s, self.map_health_t = frozen, age, t
++        # Optional content fields: absent, negative (no sweep yet) or non-numeric = unknown.
++        self.map_content_age_s = self._opt_nonneg(d.get('content_age_s'))
++        self.map_content_moved_m = self._opt_nonneg(d.get('content_moved_m'))
++
++    @staticmethod
++    def _opt_nonneg(v):
++        if isinstance(v, bool):
++            return None
++        try:
++            v = float(v)
++        except (TypeError, ValueError):
++            return None
++        return v if math.isfinite(v) and v >= 0.0 else None
+ 
+     def map_health_age(self):
+         return None if self.map_health_t is None else self.now - self.map_health_t
+--- a/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/behaviours.py
++++ b/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/behaviours.py
+@@ -913,9 +913,13 @@
+     @staticmethod
+     def _map_frozen_long(ctx, c, p):
+         """The map has not integrated a scan for map_frozen_return_s while FUEL explores (FUEL
+-        holds without limit then). Only a fresh /sdf_map/health counts: a stale or absent one
+-        never triggers (warned, throttled). frozen is legitimately true on the pad and landing,
+-        hence the EXPLORATION gate."""
++        holds without limit then), OR (2026-11-21) it integrates but its content has not changed
++        for map_frozen_return_s while the vehicle travelled >= map_frozen_min_moved_m: the
++        12-21 Nov freezes integrated 10 scans/s with an unchanged map for 125-610 s, so the
++        integration age alone never fired. Only a fresh /sdf_map/health counts: a stale or absent
++        one never triggers (warned, throttled). frozen is legitimately true on the pad and
++        landing, hence the EXPLORATION gate. A FUEL without the content fields (older build)
++        falls back to the integration age only."""
+         if p.map_frozen_return_s <= 0 or ctx.phase != 'EXPLORATION' or not ctx.exploring \
+                 or ctx.fuel_recovering:
+             return False
+@@ -927,7 +931,15 @@
+                 ctx.note('WARNING /sdf_map/health %s: map-frozen limit inactive'
+                          % ('absent' if age is None else 'stale (%.1f s)' % age))
+             return False
+-        return c.map_update_age_s >= p.map_frozen_return_s
++        if c.map_update_age_s >= p.map_frozen_return_s:
++            return True
++        ca, cm = c.map_content_age_s, c.map_content_moved_m
++        if ca is not None and cm is not None and p.map_frozen_min_moved_m > 0 \
++                and ca >= p.map_frozen_return_s and cm >= p.map_frozen_min_moved_m:
++            ctx.note('FUEL map content unchanged for %.0f s over %.1f m of travel while scans '
++                     'integrate (update age %.1f s)' % (ca, cm, c.map_update_age_s))
++            return True
++        return False
+ 
+     def update(self):
+         ctx, c, p = self.ctx, self.ctx.c, self.ctx.p
+--- a/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/params.py
++++ b/catkin_ws/src/nidar_mission_bt/src/nidar_mission_bt/params.py
+@@ -82,6 +82,9 @@
+     # limit when the map stops integrating scans. This many seconds frozen = return home. 0 = off.
+     map_frozen_return_s: float = 45.0
+     map_health_fresh_s: float = 3.0         # health older than this is stale: never triggers
++    # Content freeze (2026-11-21): the same limit also applies to /sdf_map/health content_age_s
++    # (map integrating but unchanged), counted only after this much travel. 0 = content check off.
++    map_frozen_min_moved_m: float = 3.0
+     # Localisation cross-check: FAST-LIO's velocity (from its pose) against the downward optical
+     # flow (/flow/velocity). A disagreement held this long while airborne = FAST-LIO sliding.
+     # Calibrated on the 2026-10-18 eval bundles (flow proxied by truth + 0.05 m/s noise): healthy
+@@ -293,7 +296,7 @@
+         setattr(p, k, float(bt.get(k, getattr(p, k))))
+     p.range_fail_check = bool(bt.get('range_fail_check', p.range_fail_check))
+     p.tick_fail_max = int(bt.get('tick_fail_max', p.tick_fail_max))
+-    for k in ('fuel_silence_s', 'map_frozen_return_s', 'map_health_fresh_s',
++    for k in ('fuel_silence_s', 'map_frozen_return_s', 'map_health_fresh_s', 'map_frozen_min_moved_m',
+               'fuel_restart_timeout_s', 'fuel_restart_min_clock_s',
+               'fuel_restart_max_coverage_pct', 'recover_settle_speed', 'recover_settle_max_s',
+               'recover_spin_rate_dps', 'recover_spin_deg'):
+--- a/catkin_ws/src/nidar_mission_bt/test/test_mapfrozen.py
++++ b/catkin_ws/src/nidar_mission_bt/test/test_mapfrozen.py
+@@ -16,6 +16,15 @@
+                        'fault': 'map_frozen' if frozen else ''})
+ 
+ 
++def content_health(content_age, moved, update_age=0.1):
++    """Integrating at 10 Hz (update_age ~0.1 s, frozen false) but the content is unchanged: the
++    12-21 Nov freeze signature (fix_2026-11-21/freeze/NOTES.md)."""
++    return json.dumps({'frozen': False, 'update_age_s': update_age,
++                       'content_age_s': content_age, 'content_moved_m': moved,
++                       'content_frozen': content_age >= 30.0 and moved >= 3.0,
++                       'fault': 'map_content_frozen' if content_age >= 30.0 else ''})
++
++
+ class TestMapFrozen(unittest.TestCase):
+     def explore(self):
+         s = Sim()
+@@ -79,5 +88,95 @@
+         self.assertIsNone(s.ctx.return_reason)
+ 
+ 
++class TestMapContentFrozen(unittest.TestCase):
++    """Integration alive, content unchanged: the case the update_age check never saw."""
++
++    def explore(self):
++        s = Sim()
++        s.nominal_until_exploring()
++        self.assertEqual(s.ctx.phase, 'EXPLORATION')
++        return s
++
++    def test_default_min_moved_is_3m(self):
++        self.assertEqual(Sim().p.map_frozen_min_moved_m, 3.0)
++
++    def test_content_frozen_at_limit_with_travel_returns(self):
++        s = self.explore()
++        s.c.on_map_health(s.t, content_health(45.0, 12.0))
++        s.step()
++        self.assertEqual(s.ctx.return_reason, 'FUEL map frozen')
++        self.assertTrue(s.ctx.handover_needed)
++        self.assertIn('stop_exploration', s.ctx.out.would)
++        self.assertTrue(any('content unchanged' in n for _, n in s.ctx.notes))
++
++    def test_run_171125_signature_returns(self):
++        # 20261121_171125: integrating (update age 0.08-0.30 s), content flat 254 s, 140 m flown.
++        s = self.explore()
++        s.c.on_map_health(s.t, content_health(254.0, 140.0, update_age=0.28))
++        s.step()
++        self.assertEqual(s.ctx.return_reason, 'FUEL map frozen')
++
++    def test_content_below_limit_does_not(self):
++        s = self.explore()
++        s.c.on_map_health(s.t, content_health(44.0, 20.0))
++        s.step(5)
++        self.assertIsNone(s.ctx.return_reason)
++
++    def test_content_without_travel_does_not(self):
++        # Hovering (dwell, spin, landing approach): an unchanged map is not a fault.
++        s = self.explore()
++        s.c.on_map_health(s.t, content_health(300.0, 2.9))
++        s.step(5)
++        self.assertIsNone(s.ctx.return_reason)
++
++    def test_content_check_zero_disables(self):
++        s = self.explore()
++        s.p.map_frozen_min_moved_m = 0.0
++        s.c.on_map_health(s.t, content_health(300.0, 50.0))
++        s.step(5)
++        self.assertIsNone(s.ctx.return_reason)
++
++    def test_return_zero_disables_content_too(self):
++        s = Sim()
++        s.p.map_frozen_return_s = 0.0
++        s.nominal_until_exploring()
++        s.c.on_map_health(s.t, content_health(300.0, 50.0))
++        s.step(5)
++        self.assertIsNone(s.ctx.return_reason)
++
++    def test_stale_content_health_does_not(self):
++        s = self.explore()
++        s.c.on_map_health(s.t - (s.p.map_health_fresh_s + 1.0), content_health(300.0, 50.0))
++        s.step(5)
++        self.assertIsNone(s.ctx.return_reason)
++
++    def test_old_fuel_without_content_fields_unchanged(self):
++        s = self.explore()
++        s.c.on_map_health(s.t, health(0.1, frozen=False))
++        self.assertIsNone(s.c.map_content_age_s)
++        self.assertIsNone(s.c.map_content_moved_m)
++        s.step(5)
++        self.assertIsNone(s.ctx.return_reason)
++
++    def test_bad_content_fields_are_unknown_not_bad(self):
++        s = self.explore()
++        for ca, cm in ((-1.0, 50.0), ('x', 50.0), (None, 50.0), (True, 50.0), (300.0, float('nan'))):
++            s.c.on_map_health(s.t, json.dumps({'frozen': False, 'update_age_s': 0.1,
++                                               'content_age_s': ca, 'content_moved_m': cm}))
++            self.assertTrue(s.c.map_content_age_s is None or s.c.map_content_moved_m is None)
++        self.assertEqual(s.c.map_health_bad, 0)
++        s.step(5)
++        self.assertIsNone(s.ctx.return_reason)
++
++    def test_content_recovery_clears_before_limit(self):
++        # Content changes again (age resets) before the limit: no return.
++        s = self.explore()
++        s.c.on_map_health(s.t, content_health(40.0, 10.0))
++        s.step()
++        s.c.on_map_health(s.t, content_health(1.0, 0.0))
++        s.step(5)
++        self.assertIsNone(s.ctx.return_reason)
++
++
+ if __name__ == '__main__':
+     unittest.main()

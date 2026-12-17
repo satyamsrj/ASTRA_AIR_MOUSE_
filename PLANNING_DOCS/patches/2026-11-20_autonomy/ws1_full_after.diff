@@ -1,0 +1,816 @@
+diff --git a/catkin_ws/src/fuel/fuel_planner/active_perception/include/active_perception/frontier_finder.h b/catkin_ws/src/fuel/fuel_planner/active_perception/include/active_perception/frontier_finder.h
+index e43f6b47..79c4524a 100644
+--- a/catkin_ws/src/fuel/fuel_planner/active_perception/include/active_perception/frontier_finder.h
++++ b/catkin_ws/src/fuel/fuel_planner/active_perception/include/active_perception/frontier_finder.h
+@@ -83,6 +83,10 @@ public:
+ 
+   void setNextFrontier(const int& id);
+   bool isFrontierCovered();
++  // 2026-11-17 smooth A: same test, but also reports whether a covered frontier owns a
++  // viewpoint within tol of pos (the committed target). The FSM skips a "cluster covered"
++  // replan only when that is false. Scans every overlapping frontier, not just the first hit.
++  bool isFrontierCovered(const Vector3d& pos, const double& tol, bool& near_covered);
+   // REQUEST that the frontier owning the viewpoint nearest to viewpoint_pos be retired to the
+   // dormant list. Called after A* has failed a run of consecutive times to reach a COMMITTED
+   // target (fast_exploration_manager.cpp target_fail_streak_): the normal dormancy path in
+@@ -163,6 +167,11 @@ private:
+   // resurrect it. Bounded rather than permanent: if the map genuinely opens a route in later,
+   // the cluster should come back.
+   double retire_cooldown_;
++  // WS-1 2026-11-20 (frontier/freeze_guard, default true): no retirement while the map is not
++  // being updated (SDFMap::isMapFrozen). A frozen map makes every frontier look uncoverable;
++  // retiring them one per stall period emptied the list and ended exploration early in the
++  // 2026-11-18 s3 runs.
++  bool freeze_guard_;
+   vector<int> removed_ids_;
+   list<Frontier>::iterator first_new_ftr_;
+   Frontier next_frontier_;
+diff --git a/catkin_ws/src/fuel/fuel_planner/active_perception/src/frontier_finder.cpp b/catkin_ws/src/fuel/fuel_planner/active_perception/src/frontier_finder.cpp
+index 62f3b182..b9ab8ce2 100644
+--- a/catkin_ws/src/fuel/fuel_planner/active_perception/src/frontier_finder.cpp
++++ b/catkin_ws/src/fuel/fuel_planner/active_perception/src/frontier_finder.cpp
+@@ -49,6 +49,7 @@ FrontierFinder::FrontierFinder(const EDTEnvironment::Ptr& edt, ros::NodeHandle&
+   nh.param("frontier/retire_min_interval", retire_min_interval_, 5.0);
+   nh.param("frontier/retire_cooldown", retire_cooldown_, 60.0);
+   last_retire_time_ = ros::Time();  // zero == "none yet", so the first retirement is free
++  nh.param("frontier/freeze_guard", freeze_guard_, true);
+ 
+   raycaster_.reset(new RayCaster);
+   resolution_ = edt_env_->sdf_map_->getResolution();
+@@ -90,6 +91,14 @@ void FrontierFinder::searchFrontiers() {
+     return false;
+   };
+ 
++  // WS-1 2026-11-20: requests queued before the map froze are dropped, not applied, while it is
++  // frozen (requestRetireFrontierNear already refuses new ones).
++  if (freeze_guard_ && !pending_retire_.empty() && edt_env_->sdf_map_->isMapFrozen()) {
++    ROS_WARN("[FrontierFinder] map frozen %.1f s: dropping %zu queued retirement(s).",
++             edt_env_->sdf_map_->getMapUpdateAge(), pending_retire_.size());
++    pending_retire_.clear();
++  }
++
+   removed_ids_.clear();
+   int rmv_idx = 0;
+   for (auto iter = frontiers_.begin(); iter != frontiers_.end();) {
+@@ -502,6 +511,15 @@ bool FrontierFinder::hasViewpointNear(const Vector3d& pos, const double& tol) {
+ }
+ 
+ void FrontierFinder::requestRetireFrontierNear(const Vector3d& viewpoint_pos) {
++  // WS-1 2026-11-20: a frozen map says nothing about reachability or coverage.
++  if (freeze_guard_ && edt_env_->sdf_map_->isMapFrozen()) {
++    ROS_WARN_THROTTLE(5.0,
++                      "[FrontierFinder] retirement request for (%.2f %.2f %.2f) ignored: map not "
++                      "updated for %.1f s (frozen).",
++                      viewpoint_pos.x(), viewpoint_pos.y(), viewpoint_pos.z(),
++                      edt_env_->sdf_map_->getMapUpdateAge());
++    return;
++  }
+   // Second, independent guard on the same failure the caller's duration test covers, kept here
+   // so no future caller can mass-retire either. On 2026-09-07 a crashed vehicle retired 19
+   // frontiers in 0.9 s and the emptied list published /exploration_completed at 75.7% coverage.
+@@ -931,6 +949,43 @@ bool FrontierFinder::isFrontierCovered() {
+   return false;
+ }
+ 
++// 2026-11-17 smooth A: see the declaration.
++bool FrontierFinder::isFrontierCovered(const Vector3d& pos, const double& tol, bool& near_covered) {
++  Vector3d update_min, update_max;
++  edt_env_->sdf_map_->getUpdatedBox(update_min, update_max);
++  bool covered = false;
++  near_covered = false;
++
++  auto check = [&](const list<Frontier>& frontiers) {
++    for (const auto& ftr : frontiers) {
++      if (near_covered) return;
++      if (!haveOverlap(ftr.box_min_, ftr.box_max_, update_min, update_max)) continue;
++      bool near = false;
++      for (const auto& vp : ftr.viewpoints_)
++        if ((vp.pos_ - pos).norm() < tol) {
++          near = true;
++          break;
++        }
++      // Once something is covered, only frontiers near the target still matter.
++      if (covered && !near) continue;
++      const int change_thresh = min_view_finish_fraction_ * ftr.cells_.size();
++      int change_num = 0;
++      for (const auto& cell : ftr.cells_) {
++        Eigen::Vector3i idx;
++        edt_env_->sdf_map_->posToIndex(cell, idx);
++        if (!(knownfree(idx) && isNeighborUnknown(idx)) && ++change_num >= change_thresh) {
++          covered = true;
++          if (near) near_covered = true;
++          break;
++        }
++      }
++    }
++  };
++  check(frontiers_);
++  check(dormant_frontiers_);
++  return covered;
++}
++
+ bool FrontierFinder::isNearUnknown(const Eigen::Vector3d& pos) {
+   const int vox_num = floor(min_candidate_clearance_ / resolution_);
+   for (int x = -vox_num; x <= vox_num; ++x)
+diff --git a/catkin_ws/src/fuel/fuel_planner/exploration_manager/include/exploration_manager/expl_data.h b/catkin_ws/src/fuel/fuel_planner/exploration_manager/include/exploration_manager/expl_data.h
+index bc3b2764..01392be7 100644
+--- a/catkin_ws/src/fuel/fuel_planner/exploration_manager/include/exploration_manager/expl_data.h
++++ b/catkin_ws/src/fuel/fuel_planner/exploration_manager/include/exploration_manager/expl_data.h
+@@ -29,6 +29,13 @@ struct FSMParam {
+   double replan_thresh2_;
+   double replan_thresh3_;
+   double replan_time_;  // second
++  // 2026-11-17 smooth A: skip redundant "cluster covered" / "periodic" replans (see
++  // FastExplorationFSM::canSkipReplan). 134 of 209 replans on 2026-11-16 kept the same target.
++  bool skip_redundant_replan_;
++  double skip_min_time_left_;  // [s] current trajectory must have at least this much left
++  double skip_max_age_;        // [s] never skip once the trajectory is this old
++  double skip_target_tol_;     // [m] a covered frontier with a viewpoint this close to the
++                               // committed target counts as the target's frontier
+ };
+ 
+ struct ExplorationData {
+diff --git a/catkin_ws/src/fuel/fuel_planner/exploration_manager/include/exploration_manager/fast_exploration_fsm.h b/catkin_ws/src/fuel/fuel_planner/exploration_manager/include/exploration_manager/fast_exploration_fsm.h
+index 3a3e9998..6ebdfc04 100644
+--- a/catkin_ws/src/fuel/fuel_planner/exploration_manager/include/exploration_manager/fast_exploration_fsm.h
++++ b/catkin_ws/src/fuel/fuel_planner/exploration_manager/include/exploration_manager/fast_exploration_fsm.h
+@@ -67,6 +67,15 @@ private:
+   // handshake that lets it stop us WITHOUT both of us driving /planning/pos_cmd.
+   bool stop_requested_;
+   ros::Time finish_last_recheck_;
++  // WS-1 2026-11-20 map-freeze guard. While SDFMap::isMapFrozen() (no scan integrated for
++  // map_ros/freeze_timeout, default 3 s) the FSM does not take NO_FRONTIER as the end of
++  // exploration, does not spend FINISH re-checks or announce completion, keeps the frontier
++  // stall clocks from running (so no retirement fires on the freeze), and replans at most every
++  // freeze_replan_interval_. Off with fsm/freeze_guard false; never applies after a stop request.
++  bool freeze_guard_;
++  double freeze_replan_interval_;
++  bool freeze_holding_;
++  ros::Time freeze_hold_start_, freeze_last_plan_;
+ 
+   /* ROS utils */
+   ros::NodeHandle node_;
+@@ -79,10 +88,18 @@ private:
+   // the exact correlation needed to tell a productive transit through mapped space from FUEL
+   // re-targeting somewhere it has already finished.
+   ros::Publisher next_view_pub_;
++  // 2026-11-17 smooth A: tells traj_server that NO_FRONTIER ended the flight (no bridge).
++  ros::Publisher finish_hold_pub_;
+ 
+   /* helper functions */
+   int callExplorationPlanner();
+   void transitState(EXPL_STATE new_state, string pos_call);
++  // 2026-11-17 smooth A: may a "cluster covered" / "periodic" replan be skipped? True only when
++  // the committed target is unaffected and the current trajectory has time left. Never used for
++  // the collision or "traj fully executed" replans.
++  bool canSkipReplan(double t_cur, double time_to_end, bool target_covered);
++  // WS-1 2026-11-20: map frozen and the guard applies (see freeze_guard_).
++  bool mapFrozenGuard();
+   // Clamp a measured (noisy) velocity to what the kinodynamic search will accept as a start
+   // state; see the definition for the measurements behind it.
+   Eigen::Vector3d clampStartVel(const Eigen::Vector3d& v) const;
+diff --git a/catkin_ws/src/fuel/fuel_planner/exploration_manager/src/fast_exploration_fsm.cpp b/catkin_ws/src/fuel/fuel_planner/exploration_manager/src/fast_exploration_fsm.cpp
+index af3c36d5..aa51dc92 100644
+--- a/catkin_ws/src/fuel/fuel_planner/exploration_manager/src/fast_exploration_fsm.cpp
++++ b/catkin_ws/src/fuel/fuel_planner/exploration_manager/src/fast_exploration_fsm.cpp
+@@ -24,6 +24,11 @@ void FastExplorationFSM::init(ros::NodeHandle& nh) {
+   nh.param("fsm/thresh_replan2", fp_->replan_thresh2_, -1.0);
+   nh.param("fsm/thresh_replan3", fp_->replan_thresh3_, -1.0);
+   nh.param("fsm/replan_time", fp_->replan_time_, -1.0);
++  // 2026-11-17 smooth A: redundant-replan skip (off unless algorithm.xml enables it).
++  nh.param("fsm/skip_redundant_replan", fp_->skip_redundant_replan_, false);
++  nh.param("fsm/skip_min_time_left", fp_->skip_min_time_left_, 1.0);
++  nh.param("fsm/skip_max_age", fp_->skip_max_age_, 3.0);
++  nh.param("fsm/skip_target_tol", fp_->skip_target_tol_, 1.0);
+ 
+   /* Initialize main modules */
+   expl_manager_.reset(new FastExplorationManager);
+@@ -35,6 +40,9 @@ void FastExplorationFSM::init(ros::NodeHandle& nh) {
+   nh.param("fsm/finish_recheck_max", finish_recheck_max_, 15);
+   finish_recheck_count_ = 0;
+   finish_last_recheck_ = ros::Time::now();
++  nh.param("fsm/freeze_guard", freeze_guard_, true);
++  nh.param("fsm/freeze_replan_interval", freeze_replan_interval_, 0.5);
++  freeze_holding_ = false;
+ 
+   state_ = EXPL_STATE::INIT;
+   fd_->have_odom_ = false;
+@@ -69,6 +77,7 @@ void FastExplorationFSM::init(ros::NodeHandle& nh) {
+   // exploring. queue 1 + latch means a late subscriber still gets it.
+   completed_pub_ = nh.advertise<std_msgs::Bool>("/exploration_completed", 1, true);
+   next_view_pub_ = nh.advertise<geometry_msgs::PoseStamped>("/exploration/next_view", 10);
++  finish_hold_pub_ = nh.advertise<std_msgs::Empty>("/planning/finish_hold", 10);
+   exploration_completed_sent_ = false;
+   stop_requested_ = false;
+ }
+@@ -151,6 +160,33 @@ Eigen::Vector3d FastExplorationFSM::clampStartVelZ(const Eigen::Vector3d& p,
+ void FastExplorationFSM::FSMCallback(const ros::TimerEvent& e) {
+   ROS_INFO_STREAM_THROTTLE(1.0, "[FSM]: state: " << fd_->state_str_[int(state_)]);
+ 
++  // WS-1 2026-11-20 map-freeze guard (see freeze_guard_ in the header).
++  const bool active = state_ == PLAN_TRAJ || state_ == PUB_TRAJ || state_ == EXEC_TRAJ ||
++      state_ == FINISH;
++  const bool map_frozen = active && mapFrozenGuard();
++  if (map_frozen != freeze_holding_) {
++    const ros::Time now = ros::Time::now();
++    if (map_frozen)
++      ROS_WARN("[FSM] map frozen (no scan for %.1f s): holding -- no frontier retirement, no "
++               "completion, replans throttled to %.1f s.",
++               planner_manager_->edt_environment_->sdf_map_->getMapUpdateAge(),
++               freeze_replan_interval_);
++    else
++      ROS_WARN("[FSM] map updating again after %.1f s frozen: guard released.",
++               (now - freeze_hold_start_).toSec());
++    freeze_holding_ = map_frozen;
++    freeze_hold_start_ = now;
++  }
++  if (map_frozen) {
++    // The stall clocks in FastExplorationManager::planExploreMotion retire the held target when
++    // nothing gets covered for global_stale_seconds_; with no map input nothing can be covered,
++    // so freeze time must not count towards them.
++    auto ed = expl_manager_->ed_;
++    const ros::Time now = ros::Time::now();
++    if (!ed->last_progress_time_.isZero()) ed->last_progress_time_ = now;
++    if (!ed->target_progress_time_.isZero()) ed->target_progress_time_ = now;
++  }
++
+   switch (state_) {
+     case INIT: {
+       // Wait for odometry ready
+@@ -170,6 +206,15 @@ void FastExplorationFSM::FSMCallback(const ros::TimerEvent& e) {
+     }
+ 
+     case FINISH: {
++      // WS-1 2026-11-20: a frozen map cannot show new frontiers, so neither a re-check nor the
++      // completion announcement means anything while it lasts. Hold without spending either.
++      if (map_frozen && !exploration_completed_sent_) {
++        ROS_WARN_THROTTLE(2.0, "[FSM] FINISH held: map frozen %.1f s; re-check %d/%d not spent, "
++                               "completion not announced.",
++                          planner_manager_->edt_environment_->sdf_map_->getMapUpdateAge(),
++                          finish_recheck_count_, finish_recheck_max_);
++        break;
++      }
+       // Do not accept the first NO_FRONTIER as the end of the mission -- see the comment on
+       // finish_recheck_* in the header. Re-attempt planning a bounded number of times; the
+       // map keeps growing from the sensor stream while we wait, so frontiers that did not
+@@ -202,6 +247,15 @@ void FastExplorationFSM::FSMCallback(const ros::TimerEvent& e) {
+     }
+ 
+     case PLAN_TRAJ: {
++      // WS-1 2026-11-20: while frozen, replan at most every freeze_replan_interval_ (the map
++      // cannot change between attempts; the 100 Hz timer would only spin the planner).
++      if (map_frozen) {
++        const ros::Time now = ros::Time::now();
++        if (!freeze_last_plan_.isZero() && now >= freeze_last_plan_ &&
++            (now - freeze_last_plan_).toSec() < freeze_replan_interval_)
++          break;
++        freeze_last_plan_ = now;
++      }
+       if (fd_->static_state_) {
+         // Plan from static state (hover)
+         fd_->start_pt_ = fd_->odom_pos_;
+@@ -304,7 +358,18 @@ void FastExplorationFSM::FSMCallback(const ros::TimerEvent& e) {
+         // if we ever land back in FINISH later in the mission.
+         finish_recheck_count_ = 0;
+         transitState(PUB_TRAJ, "FSM");
++      } else if (res == NO_FRONTIER && map_frozen) {
++        // WS-1 2026-11-20: "no frontier" from a map that is not being updated is not the end of
++        // exploration (2026-11-18 s3: 3/4 runs announced completion this way). Stay in
++        // PLAN_TRAJ and retry at freeze_replan_interval_ until the map moves again.
++        ROS_WARN_THROTTLE(1.0, "[FSM] no frontier but map frozen %.1f s: holding in PLAN_TRAJ "
++                               "instead of FINISH.",
++                          planner_manager_->edt_environment_->sdf_map_->getMapUpdateAge());
++        fd_->static_state_ = true;
+       } else if (res == NO_FRONTIER) {
++        // 2026-11-17 smooth A: the cut announced above is the genuine end of this flight, so
++        // traj_server must stop there (original behaviour), not bridge to a new trajectory.
++        finish_hold_pub_.publish(std_msgs::Empty());
+         transitState(FINISH, "FSM");
+         fd_->static_state_ = true;
+         clearVisMarker();
+@@ -348,16 +413,44 @@ void FastExplorationFSM::FSMCallback(const ros::TimerEvent& e) {
+         return;
+       }
+       // Replan if next frontier to be visited is covered
+-      if (t_cur > fp_->replan_thresh2_ && expl_manager_->frontier_finder_->isFrontierCovered()) {
++      // 2026-11-17 smooth A: the target-aware overload also says whether a covered frontier is
++      // the committed target's; if not, and the trajectory has time left, the replan would
++      // re-pick the same target (134 of 209 did on 2026-11-16), so it is skipped.
++      bool target_covered = true;
++      const bool covered =
++          t_cur > fp_->replan_thresh2_ &&
++          (fp_->skip_redundant_replan_
++               ? expl_manager_->frontier_finder_->isFrontierCovered(
++                     expl_manager_->ed_->last_next_pos_, fp_->skip_target_tol_,
++                     target_covered)
++               : expl_manager_->frontier_finder_->isFrontierCovered());
++      if (covered) {
+         // This is the authoritative "exploration actually advanced" signal, so it is what the
+         // global stall clock keys off.
+         expl_manager_->ed_->last_progress_time_ = ros::Time::now();
++        if (canSkipReplan(t_cur, time_to_end, target_covered)) {
++          ROS_INFO_THROTTLE(1.0, "[FSM] cluster covered, target unaffected: replan skipped "
++                                 "(t %.2f s, %.2f s left).", t_cur, time_to_end);
++          break;
++        }
+         transitState(PLAN_TRAJ, "FSM");
+         ROS_WARN("Replan: cluster covered=====================================");
+         return;
+       }
+       // Replan after some time
+       if (t_cur > fp_->replan_thresh3_ && !classic_) {
++        // 2026-11-17 smooth A: same skip; the periodic replan still runs once the trajectory
++        // is skip_max_age old or its target frontier changes.
++        bool target_hit = true;
++        if (fp_->skip_redundant_replan_)
++          expl_manager_->frontier_finder_->isFrontierCovered(
++              expl_manager_->ed_->last_next_pos_, fp_->skip_target_tol_,
++              target_hit);
++        if (canSkipReplan(t_cur, time_to_end, target_hit)) {
++          ROS_INFO_THROTTLE(1.0, "[FSM] periodic replan skipped: target unchanged (t %.2f s, "
++                                 "%.2f s left).", t_cur, time_to_end);
++          break;
++        }
+         transitState(PLAN_TRAJ, "FSM");
+         ROS_WARN("Replan: periodic call=======================================");
+       }
+@@ -366,6 +459,11 @@ void FastExplorationFSM::FSMCallback(const ros::TimerEvent& e) {
+   }
+ }
+ 
++bool FastExplorationFSM::mapFrozenGuard() {
++  if (!freeze_guard_ || stop_requested_) return false;
++  return planner_manager_->edt_environment_->sdf_map_->isMapFrozen();
++}
++
+ int FastExplorationFSM::callExplorationPlanner() {
+   ros::Time time_r = ros::Time::now() + ros::Duration(fp_->replan_time_);
+ 
+@@ -393,7 +491,13 @@ int FastExplorationFSM::callExplorationPlanner() {
+     nv.pose.orientation.w = cos(0.5 * expl_manager_->ed_->last_next_yaw_);
+     next_view_pub_.publish(nv);
+     auto info = &planner_manager_->local_data_;
+-    info->start_time_ = (ros::Time::now() - time_r).toSec() > 0 ? ros::Time::now() : time_r;
++    // 2026-11-17 smooth A: always time_r. The start state was taken from the old trajectory at
++    // time_r (PLAN_TRAJ t_r), so the two trajectories agree at time_r. Upstream used now when
++    // planning overran replan_time, which replayed the new trajectory from a point the command
++    // had already passed: a backward position step of v * (latency - replan_time) at hand-over.
++    // traj_server's stale guard (max_start_lateness) still re-times a trajectory late > 0.5 s.
++    // Old: info->start_time_ = (ros::Time::now() - time_r).toSec() > 0 ? ros::Time::now() : time_r;
++    info->start_time_ = time_r;
+ 
+     bspline::Bspline bspline;
+     bspline.order = planner_manager_->pp_.bspline_degree_;
+@@ -665,6 +769,27 @@ void FastExplorationFSM::odometryCallback(const nav_msgs::OdometryConstPtr& msg)
+   fd_->have_odom_ = true;
+ }
+ 
++// 2026-11-17 smooth A: see the declaration. Conservative: any doubt means replan. The
++// collision replan (safetyCallback) and "traj fully executed" never come through here.
++bool FastExplorationFSM::canSkipReplan(double t_cur, double time_to_end, bool target_covered) {
++  if (!fp_->skip_redundant_replan_ || target_covered) return false;
++  if (t_cur >= fp_->skip_max_age_ || time_to_end <= fp_->skip_min_time_left_) return false;
++  const auto& ed = expl_manager_->ed_;
++  const auto& ep = expl_manager_->ep_;
++  if (!ed->has_last_target_) return false;
++  // Target reached: the next replan picks a new one.
++  if ((ed->last_next_pos_ - fd_->odom_pos_).norm() < ep->target_reached_dist_) return false;
++  // Target no longer has a live viewpoint near it: its frontier is gone.
++  if (!expl_manager_->frontier_finder_->hasViewpointNear(ed->last_next_pos_,
++                                                         ep->target_match_dist_))
++    return false;
++  // Vehicle not tracking the trajectory: let PLAN_TRAJ's divergence check run.
++  LocalTrajData* info = &planner_manager_->local_data_;
++  const double tc = std::min(std::max(t_cur, 0.0), info->duration_);
++  if ((info->position_traj_.evaluateDeBoorT(tc) - fd_->odom_pos_).norm() > 0.5) return false;
++  return true;
++}
++
+ void FastExplorationFSM::transitState(EXPL_STATE new_state, string pos_call) {
+   int pre_s = int(state_);
+   state_ = new_state;
+diff --git a/catkin_ws/src/fuel/fuel_planner/plan_env/include/plan_env/map_ros.h b/catkin_ws/src/fuel/fuel_planner/plan_env/include/plan_env/map_ros.h
+index a43ef5d1..cd76cd3a 100644
+--- a/catkin_ws/src/fuel/fuel_planner/plan_env/include/plan_env/map_ros.h
++++ b/catkin_ws/src/fuel/fuel_planner/plan_env/include/plan_env/map_ros.h
+@@ -13,6 +13,7 @@
+ #include <geometry_msgs/PoseStamped.h>
+ #include <nav_msgs/Odometry.h>
+ 
++#include <deque>
+ #include <memory>
+ #include <random>
+ 
+@@ -29,12 +30,24 @@ public:
+   ~MapROS();
+   void setMap(SDFMap* map);
+   void init();
++  // WS-1 2026-11-20: map liveness, read by SDFMap::getMapUpdateAge / isMapFrozen.
++  double mapUpdateAge() const;
++  bool mapFrozen() const;
+ 
+ private:
+   void depthPoseCallback(const sensor_msgs::ImageConstPtr& img,
+                          const geometry_msgs::PoseStampedConstPtr& pose);
+   void cloudPoseCallback(const sensor_msgs::PointCloud2ConstPtr& msg,
+                          const geometry_msgs::PoseStampedConstPtr& pose);
++  // WS-1 2026-11-20. Raw taps on the same message_filters subscribers the synchronizer uses
++  // (no extra subscription): count arrivals, buffer poses, and feed the sync fallback.
++  void cloudRawCallback(const sensor_msgs::PointCloud2ConstPtr& msg);
++  void poseRawCallback(const geometry_msgs::PoseStampedConstPtr& pose);
++  // Integrate one world-frame cloud with the given sensor pose. Every early return is counted
++  // with its reason. Returns true when the scan was fed to SDFMap::inputPointCloud.
++  bool integrateCloud(const sensor_msgs::PointCloud2ConstPtr& msg,
++                      const geometry_msgs::PoseStamped& pose, bool fallback);
++  void healthCallback(const ros::TimerEvent& /*event*/);
+   void updateESDFCallback(const ros::TimerEvent& /*event*/);
+   void visCallback(const ros::TimerEvent& /*event*/);
+   // Coverage accounting: how much of the arena slab is mapped and how much is left.
+@@ -118,6 +131,43 @@ private:
+ 
+   ros::Time map_start_time_;
+ 
++  // ---- WS-1 2026-11-20: map health / freeze instrumentation ----------------------------------
++  // /sdf_map/health (std_msgs/String, JSON) at health_interval_. Params (map_ros/...):
++  //   freeze_timeout   3.0  s without an integrated scan => mapFrozen()
++  //   fault_frozen_s  30.0  frozen this long ...
++  //   fault_moved_m    3.0  ... while the pose moved this far => "fault": "map_frozen"
++  //   sync_fallback_s  1.0  clouds arriving but no synced pair for this long => pair manually
++  //                         with the nearest buffered pose (0 disables the fallback)
++  //   fallback_max_gap 0.10 max |cloud stamp - pose stamp| (s) the fallback accepts
++  //   health_interval  1.0
++  ros::Publisher health_pub_;
++  ros::Timer health_timer_;
++  double health_interval_, freeze_timeout_, fault_frozen_s_, fault_moved_m_;
++  double sync_fallback_s_, fallback_max_gap_;
++  // Cumulative counters.
++  long n_cloud_rx_, n_pose_rx_, n_synced_, n_fallback_, n_integrated_;
++  long n_ret_out_of_map_, n_ret_empty_cloud_, n_ret_fallback_gap_, n_ret_fallback_no_pose_;
++  long n_depth_out_of_map_;
++  // A cloud the fallback already integrated, later paired by a recovering synchronizer, is not
++  // integrated twice. Stamps of fallback-integrated clouds are kept for kFallbackStampKeepS
++  // (longer than the 100-deep sync queue at 10 Hz) and at most kFallbackStampMax entries;
++  // the set is cleared on a stamp/clock reset (time going backwards).
++  void pruneFallbackStamps(const ros::Time& cloud_stamp);
++  long n_ret_dup_after_fallback_;
++  std::deque<ros::Time> fallback_stamps_;
++  ros::Time last_fallback_time_;
++  // Snapshot of the counters at the previous health tick, for per-interval rates.
++  long h_cloud_rx_, h_pose_rx_, h_synced_, h_integrated_, h_fallback_;
++  ros::Time h_last_tick_;
++  ros::Time last_cloud_rx_, last_pose_rx_, last_synced_, last_update_time_;
++  // Scan-to-pose stamp gap (cloud stamp - pose stamp) of the last pair, and the largest |gap|
++  // since the previous health tick.
++  double last_gap_, max_abs_gap_interval_;
++  bool have_pose_;
++  Eigen::Vector3d last_pose_pos_, pos_at_last_update_, last_out_of_map_pos_;
++  std::deque<geometry_msgs::PoseStampedConstPtr> pose_buf_;
++  bool frozen_reported_, fault_active_;
++
+   friend SDFMap;
+ };
+ }
+diff --git a/catkin_ws/src/fuel/fuel_planner/plan_env/include/plan_env/sdf_map.h b/catkin_ws/src/fuel/fuel_planner/plan_env/include/plan_env/sdf_map.h
+index b037abfe..32327b80 100644
+--- a/catkin_ws/src/fuel/fuel_planner/plan_env/include/plan_env/sdf_map.h
++++ b/catkin_ws/src/fuel/fuel_planner/plan_env/include/plan_env/sdf_map.h
+@@ -64,6 +64,15 @@ public:
+   double getResolution();
+   int getVoxelNum();
+ 
++  // ---- map liveness (WS-1, 2026-11-20) ------------------------------------------------------
++  // Seconds since the last scan was integrated (since map start if none yet). Counts integration,
++  // not change: a scan over already-known space is still an update.
++  double getMapUpdateAge();
++  // True while getMapUpdateAge() > map_ros/freeze_timeout (default 3 s). The FSM and the
++  // frontier finder use it to stop retiring frontiers and to hold off "exploration complete"
++  // while the map is not being fed (2026-11-18 s3 runs: 3/4 froze mid-flight and finished early).
++  bool isMapFrozen();
++
+   // ---- escape zone (2026-10-22) -----------------------------------------------------------
+   // obstacles_inflation (0.40 m) is about the vehicle radius (0.384 m), so a 1.0 m passage keeps
+   // a centre band of roughly one voxel. Map noise closes it, and a vehicle already standing in
+diff --git a/catkin_ws/src/fuel/fuel_planner/plan_env/src/map_ros.cpp b/catkin_ws/src/fuel/fuel_planner/plan_env/src/map_ros.cpp
+index 8b31feda..7dc28bdf 100644
+--- a/catkin_ws/src/fuel/fuel_planner/plan_env/src/map_ros.cpp
++++ b/catkin_ws/src/fuel/fuel_planner/plan_env/src/map_ros.cpp
+@@ -5,7 +5,10 @@
+ #include <pcl/point_types.h>
+ #include <visualization_msgs/Marker.h>
+ #include <std_msgs/Float64MultiArray.h>
++#include <std_msgs/String.h>
+ #include <algorithm>
++#include <cmath>
++#include <cstdio>
+ 
+ #include <fstream>
+ 
+@@ -101,7 +104,45 @@ void MapROS::init() {
+       MapROS::SyncPolicyCloudPose(100), *cloud_sub_, *pose_sub_));
+   sync_cloud_pose_->registerCallback(boost::bind(&MapROS::cloudPoseCallback, this, _1, _2));
+ 
++  // WS-1 2026-11-20: health instrumentation and sync fallback. The raw taps are registered on
++  // the same message_filters subscribers AFTER the synchronizers, so for each message the
++  // synchronizer sees it first (a pair it completes is counted as synced before the tap runs).
++  node_.param("map_ros/health_interval", health_interval_, 1.0);
++  node_.param("map_ros/freeze_timeout", freeze_timeout_, 3.0);
++  node_.param("map_ros/fault_frozen_s", fault_frozen_s_, 30.0);
++  node_.param("map_ros/fault_moved_m", fault_moved_m_, 3.0);
++  node_.param("map_ros/sync_fallback_s", sync_fallback_s_, 1.0);
++  node_.param("map_ros/fallback_max_gap", fallback_max_gap_, 0.10);
++  if (health_interval_ <= 0.0) health_interval_ = 1.0;
++  n_cloud_rx_ = n_pose_rx_ = n_synced_ = n_fallback_ = n_integrated_ = 0;
++  n_ret_out_of_map_ = n_ret_empty_cloud_ = n_ret_fallback_gap_ = n_ret_fallback_no_pose_ = 0;
++  n_depth_out_of_map_ = 0;
++  n_ret_dup_after_fallback_ = 0;
++  h_cloud_rx_ = h_pose_rx_ = h_synced_ = h_integrated_ = h_fallback_ = 0;
++  last_gap_ = 0.0;
++  max_abs_gap_interval_ = 0.0;
++  have_pose_ = false;
++  last_pose_pos_ = pos_at_last_update_ = last_out_of_map_pos_ = Eigen::Vector3d::Zero();
++  frozen_reported_ = false;
++  fault_active_ = false;
++  cloud_sub_->registerCallback(&MapROS::cloudRawCallback, this);
++  pose_sub_->registerCallback(&MapROS::poseRawCallback, this);
++  health_pub_ = node_.advertise<std_msgs::String>("/sdf_map/health", 10);
++  health_timer_ =
++      node_.createTimer(ros::Duration(health_interval_), &MapROS::healthCallback, this);
++
+   map_start_time_ = ros::Time::now();
++  h_last_tick_ = map_start_time_;
++}
++
++double MapROS::mapUpdateAge() const {
++  const ros::Time ref = last_update_time_.isZero() ? map_start_time_ : last_update_time_;
++  const ros::Time now = ros::Time::now();
++  return now < ref ? 0.0 : (now - ref).toSec();
++}
++
++bool MapROS::mapFrozen() const {
++  return mapUpdateAge() > freeze_timeout_;
+ }
+ 
+ // Sweep the map box once and report how much of the arena has actually been seen.
+@@ -298,8 +339,12 @@ void MapROS::depthPoseCallback(const sensor_msgs::ImageConstPtr& img,
+   camera_pos_(0) = pose->pose.position.x;
+   camera_pos_(1) = pose->pose.position.y;
+   camera_pos_(2) = pose->pose.position.z;
+-  if (!map_->isInMap(camera_pos_))  // exceed mapped region
++  if (!map_->isInMap(camera_pos_)) {  // exceed mapped region
++    ++n_depth_out_of_map_;
++    ROS_WARN_THROTTLE(1.0, "[map_ros] depth scan skipped: pose (%.2f %.2f %.2f) outside map.",
++                      camera_pos_(0), camera_pos_(1), camera_pos_(2));
+     return;
++  }
+ 
+   camera_q_ = Eigen::Quaterniond(pose->pose.orientation.w, pose->pose.orientation.x,
+                                  pose->pose.orientation.y, pose->pose.orientation.z);
+@@ -330,19 +375,141 @@ void MapROS::depthPoseCallback(const sensor_msgs::ImageConstPtr& img,
+ 
+ void MapROS::cloudPoseCallback(const sensor_msgs::PointCloud2ConstPtr& msg,
+                                const geometry_msgs::PoseStampedConstPtr& pose) {
+-  camera_pos_(0) = pose->pose.position.x;
+-  camera_pos_(1) = pose->pose.position.y;
+-  camera_pos_(2) = pose->pose.position.z;
+-  camera_q_ = Eigen::Quaterniond(pose->pose.orientation.w, pose->pose.orientation.x,
+-                                 pose->pose.orientation.y, pose->pose.orientation.z);
++  const ros::Time now = ros::Time::now();
++  ++n_synced_;
++  last_synced_ = now;
++  last_gap_ = (msg->header.stamp - pose->header.stamp).toSec();
++  max_abs_gap_interval_ = std::max(max_abs_gap_interval_, std::fabs(last_gap_));
++  pruneFallbackStamps(msg->header.stamp);
++  if (std::find(fallback_stamps_.begin(), fallback_stamps_.end(), msg->header.stamp) !=
++      fallback_stamps_.end()) {
++    ++n_ret_dup_after_fallback_;
++    ROS_WARN_THROTTLE(1.0, "[map_ros] synced scan skipped: stamp %.3f already integrated by the "
++                           "sync fallback.", msg->header.stamp.toSec());
++    return;
++  }
++  integrateCloud(msg, *pose, false);
++}
++
++namespace {
++const double kFallbackStampKeepS = 15.0;  // > sync queue (100) at 10 Hz
++const size_t kFallbackStampMax = 200;
++}  // namespace
++
++void MapROS::pruneFallbackStamps(const ros::Time& cloud_stamp) {
++  if (fallback_stamps_.empty()) return;
++  const ros::Time now = ros::Time::now();
++  // Stamp or clock reset (sim restart, bag loop): stamps from before it mean nothing now, and a
++  // stale entry must never block a new cloud.
++  if ((!last_fallback_time_.isZero() && now < last_fallback_time_) ||
++      cloud_stamp + ros::Duration(kFallbackStampKeepS) < fallback_stamps_.back()) {
++    ROS_WARN("[map_ros] stamp reset detected: clearing %zu fallback stamps.",
++             fallback_stamps_.size());
++    fallback_stamps_.clear();
++    last_fallback_time_ = ros::Time();
++    return;
++  }
++  while (!fallback_stamps_.empty() &&
++         (fallback_stamps_.size() > kFallbackStampMax ||
++          fallback_stamps_.front() + ros::Duration(kFallbackStampKeepS) < cloud_stamp))
++    fallback_stamps_.pop_front();
++}
++
++// WS-1 2026-11-20. Counts every cloud that reaches this node, and if the synchronizer has not
++// produced a pair for sync_fallback_s while clouds keep arriving, pairs this cloud with the
++// buffered pose nearest in stamp. /cloud_registered is already in the world frame, so the pose
++// only supplies the ray origin and the in-map check; fallback_max_gap bounds that origin error
++// (0.10 s at 0.6 m/s = 0.06 m; 0.25 s / 0.15 m could clear wall cells at grazing angles) so a
++// stale pose cannot carve free space through walls.
++void MapROS::cloudRawCallback(const sensor_msgs::PointCloud2ConstPtr& msg) {
++  const ros::Time now = ros::Time::now();
++  ++n_cloud_rx_;
++  last_cloud_rx_ = now;
++  pruneFallbackStamps(msg->header.stamp);
++  if (sync_fallback_s_ <= 0.0) return;
++  const ros::Time ref = last_synced_.isZero() ? map_start_time_ : last_synced_;
++  if (now < ref || (now - ref).toSec() < sync_fallback_s_) return;
++  if (pose_buf_.empty()) {
++    ++n_ret_fallback_no_pose_;
++    ROS_WARN_THROTTLE(1.0, "[map_ros] sync silent %.1f s and no pose buffered: scan dropped.",
++                      (now - ref).toSec());
++    return;
++  }
++  geometry_msgs::PoseStampedConstPtr best;
++  double best_gap = 1e9;
++  for (const auto& p : pose_buf_) {
++    const double g = (msg->header.stamp - p->header.stamp).toSec();
++    if (std::fabs(g) < std::fabs(best_gap)) {
++      best_gap = g;
++      best = p;
++    }
++  }
++  last_gap_ = best_gap;
++  max_abs_gap_interval_ = std::max(max_abs_gap_interval_, std::fabs(best_gap));
++  if (std::fabs(best_gap) > fallback_max_gap_) {
++    ++n_ret_fallback_gap_;
++    ROS_WARN_THROTTLE(1.0, "[map_ros] sync silent %.1f s; fallback refused: nearest pose is "
++                           "%.3f s from the scan (max %.2f s).",
++                      (now - ref).toSec(), best_gap, fallback_max_gap_);
++    return;
++  }
++  ++n_fallback_;
++  ROS_WARN_THROTTLE(1.0, "[map_ros] sync silent %.1f s: integrating scan with nearest pose "
++                         "(gap %.3f s), fallback #%ld.", (now - ref).toSec(), best_gap, n_fallback_);
++  if (integrateCloud(msg, *best, true)) {
++    fallback_stamps_.push_back(msg->header.stamp);
++    last_fallback_time_ = now;
++    pruneFallbackStamps(msg->header.stamp);
++  }
++}
++
++void MapROS::poseRawCallback(const geometry_msgs::PoseStampedConstPtr& pose) {
++  ++n_pose_rx_;
++  last_pose_rx_ = ros::Time::now();
++  last_pose_pos_ = Eigen::Vector3d(pose->pose.position.x, pose->pose.position.y,
++                                   pose->pose.position.z);
++  have_pose_ = true;
++  pose_buf_.push_back(pose);
++  // ~5 s at the 10 Hz relay rate; also drop anything older than 5 s by stamp.
++  while (pose_buf_.size() > 50 ||
++         (!pose_buf_.empty() &&
++          (pose->header.stamp - pose_buf_.front()->header.stamp).toSec() > 5.0))
++    pose_buf_.pop_front();
++}
++
++bool MapROS::integrateCloud(const sensor_msgs::PointCloud2ConstPtr& msg,
++                            const geometry_msgs::PoseStamped& pose, bool fallback) {
++  camera_pos_(0) = pose.pose.position.x;
++  camera_pos_(1) = pose.pose.position.y;
++  camera_pos_(2) = pose.pose.position.z;
++  camera_q_ = Eigen::Quaterniond(pose.pose.orientation.w, pose.pose.orientation.x,
++                                 pose.pose.orientation.y, pose.pose.orientation.z);
+   // Same guard as depthPoseCallback: rays cast from a sensor outside the map index past it.
+   // Since 2026-10-29 the map starts at z 0.3, so this skips the pad and the first of the climb.
+-  if (!map_->isInMap(camera_pos_)) return;
++  // isInMap() is false for a NaN position too (explicit check: NaN compares false both ways).
++  if (!camera_pos_.allFinite() || !map_->isInMap(camera_pos_)) {
++    ++n_ret_out_of_map_;
++    last_out_of_map_pos_ = camera_pos_;
++    ROS_WARN_THROTTLE(1.0, "[map_ros] scan skipped (%s): pose (%.2f %.2f %.2f) outside map.",
++                      fallback ? "fallback" : "synced", camera_pos_(0), camera_pos_(1),
++                      camera_pos_(2));
++    return false;
++  }
+   pcl::PointCloud<pcl::PointXYZ> cloud;
+   pcl::fromROSMsg(*msg, cloud);
+   int num = cloud.points.size();
++  if (num == 0) {
++    // SDFMap::inputPointCloud returns on an empty cloud without touching the map.
++    ++n_ret_empty_cloud_;
++    ROS_WARN_THROTTLE(1.0, "[map_ros] scan skipped (%s): empty cloud (stamp %.3f).",
++                      fallback ? "fallback" : "synced", msg->header.stamp.toSec());
++    return false;
++  }
+ 
+   map_->inputPointCloud(cloud, num, camera_pos_);
++  ++n_integrated_;
++  last_update_time_ = ros::Time::now();
++  pos_at_last_update_ = camera_pos_;
+ 
+   // With inflate_esdf_period_ > 0 the update is left pending (local_updated_ stays set and the
+   // bounds keep merging) for updateESDFCallback to run at the decimated rate.
+@@ -351,6 +518,81 @@ void MapROS::cloudPoseCallback(const sensor_msgs::PointCloud2ConstPtr& msg,
+     esdf_need_update_ = true;
+     local_updated_ = false;
+   }
++  return true;
++}
++
++// WS-1 2026-11-20: one JSON line per health_interval on /sdf_map/health, plus a 1 Hz log line.
++void MapROS::healthCallback(const ros::TimerEvent& /*event*/) {
++  const ros::Time now = ros::Time::now();
++  double dt = (now - h_last_tick_).toSec();
++  if (dt <= 1e-3) dt = health_interval_;
++  auto age = [&](const ros::Time& t) { return t.isZero() || now < t ? -1.0 : (now - t).toSec(); };
++  const double update_age = mapUpdateAge();
++  const bool frozen = mapFrozen();
++  const double moved = have_pose_ ? (last_pose_pos_ - pos_at_last_update_).norm() : 0.0;
++  // The fault needs an update to compare against: before the first scan the vehicle is on the
++  // pad (below the map floor), which is not a freeze.
++  const bool fault = frozen && !last_update_time_.isZero() && update_age >= fault_frozen_s_ &&
++      moved > fault_moved_m_;
++
++  if (frozen && !frozen_reported_) {
++    ROS_WARN("[map_ros] MAP FROZEN: no scan integrated for %.1f s (cloud age %.2f s, pose age "
++             "%.2f s, sync age %.2f s, out_of_map %ld, fallback_gap %ld).",
++             update_age, age(last_cloud_rx_), age(last_pose_rx_), age(last_synced_),
++             n_ret_out_of_map_, n_ret_fallback_gap_);
++    frozen_reported_ = true;
++  } else if (!frozen && frozen_reported_) {
++    ROS_WARN("[map_ros] map updating again.");
++    frozen_reported_ = false;
++  }
++  if (fault && !fault_active_)
++    ROS_ERROR("[map_ros] FAULT map_frozen: map frozen %.1f s while the pose moved %.2f m.",
++              update_age, moved);
++  fault_active_ = fault;
++
++  const double cloud_hz = (n_cloud_rx_ - h_cloud_rx_) / dt;
++  const double pose_hz = (n_pose_rx_ - h_pose_rx_) / dt;
++  const double sync_hz = (n_synced_ - h_synced_) / dt;
++  const double upd_hz = (n_integrated_ - h_integrated_) / dt;
++  const double fb_hz = (n_fallback_ - h_fallback_) / dt;
++
++  char buf[1400];
++  snprintf(buf, sizeof(buf),
++           "{\"t\":%.3f,\"cloud_rx\":%ld,\"pose_rx\":%ld,\"synced\":%ld,\"fallback\":%ld,"
++           "\"integrated\":%ld,\"cloud_hz\":%.2f,\"pose_hz\":%.2f,\"sync_hz\":%.2f,"
++           "\"fallback_hz\":%.2f,\"update_hz\":%.2f,\"ret_out_of_map\":%ld,"
++           "\"ret_empty_cloud\":%ld,\"ret_fallback_gap\":%ld,\"ret_fallback_no_pose\":%ld,"
++           "\"ret_dup_after_fallback\":%ld,\"depth_out_of_map\":%ld,\"gap_last_s\":%.4f,"
++           "\"gap_max_abs_s\":%.4f,\"cloud_age_s\":%.3f,\"pose_age_s\":%.3f,\"sync_age_s\":%.3f,"
++           "\"update_age_s\":%.3f,\"frozen\":%s,\"moved_since_update_m\":%.3f,"
++           "\"pose\":[%.3f,%.3f,%.3f],\"last_out_of_map_pose\":[%.3f,%.3f,%.3f],"
++           "\"fault\":\"%s\"}",
++           now.toSec(), n_cloud_rx_, n_pose_rx_, n_synced_, n_fallback_, n_integrated_, cloud_hz,
++           pose_hz, sync_hz, fb_hz, upd_hz, n_ret_out_of_map_, n_ret_empty_cloud_,
++           n_ret_fallback_gap_, n_ret_fallback_no_pose_, n_ret_dup_after_fallback_,
++           n_depth_out_of_map_, last_gap_, max_abs_gap_interval_, age(last_cloud_rx_),
++           age(last_pose_rx_), age(last_synced_), update_age, frozen ? "true" : "false", moved,
++           last_pose_pos_(0), last_pose_pos_(1), last_pose_pos_(2), last_out_of_map_pos_(0),
++           last_out_of_map_pos_(1), last_out_of_map_pos_(2), fault ? "map_frozen" : "");
++  std_msgs::String h;
++  h.data = buf;
++  health_pub_.publish(h);
++
++  ROS_INFO_THROTTLE(1.0, "[map_health] cloud %.1f Hz pose %.1f Hz sync %.1f Hz fb %.1f Hz upd %.1f Hz"
++                         " | gap %.3f (max %.3f) s | age cloud %.2f pose %.2f sync %.2f upd %.2f s"
++                         " | ret oom %ld empty %ld fbgap %ld | %s%s",
++                    cloud_hz, pose_hz, sync_hz, fb_hz, upd_hz, last_gap_, max_abs_gap_interval_,
++                    age(last_cloud_rx_), age(last_pose_rx_), age(last_synced_), update_age,
++                    n_ret_out_of_map_, n_ret_empty_cloud_, n_ret_fallback_gap_,
++                    frozen ? "FROZEN" : "ok", fault ? " FAULT map_frozen" : "");
++
++  h_cloud_rx_ = n_cloud_rx_;
++  h_pose_rx_ = n_pose_rx_;
++  h_synced_ = n_synced_;
++  h_integrated_ = n_integrated_;
++  h_fallback_ = n_fallback_;
++  h_last_tick_ = now;
++  max_abs_gap_interval_ = 0.0;
+ }
+ 
+ void MapROS::proessDepthImage() {
+diff --git a/catkin_ws/src/fuel/fuel_planner/plan_env/src/sdf_map.cpp b/catkin_ws/src/fuel/fuel_planner/plan_env/src/sdf_map.cpp
+index 98a6df82..9ff9088c 100644
+--- a/catkin_ws/src/fuel/fuel_planner/plan_env/src/sdf_map.cpp
++++ b/catkin_ws/src/fuel/fuel_planner/plan_env/src/sdf_map.cpp
+@@ -580,6 +580,14 @@ int SDFMap::getVoxelNum() {
+   return mp_->map_voxel_num_[0] * mp_->map_voxel_num_[1] * mp_->map_voxel_num_[2];
+ }
+ 
++double SDFMap::getMapUpdateAge() {
++  return mr_ ? mr_->mapUpdateAge() : 0.0;
++}
++
++bool SDFMap::isMapFrozen() {
++  return mr_ ? mr_->mapFrozen() : false;
++}
++
+ void SDFMap::getRegion(Eigen::Vector3d& ori, Eigen::Vector3d& size) {
+   ori = mp_->map_origin_, size = mp_->map_size_;
+ }

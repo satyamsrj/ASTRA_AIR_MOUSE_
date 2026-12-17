@@ -1,0 +1,33 @@
+<launch>
+  <!-- The real drone's mission layer: the SAME nodes the simulation runs
+       (nidar_bringup/mission_only.launch: mission tree, coverage, detector, 2D map) with the
+       real camera's settings, plus the onboard mission commander that turns the operator's
+       TAKEOFF / ABORT / LAND into actions. Started by hw_bringup.sh with values from
+       nidar_config/config/hardware.yaml. -->
+
+  <arg name="hw_config" default="$(find nidar_config)/config/hardware.yaml"/>
+  <arg name="camera" default="true"/>
+  <arg name="model_path"/>
+  <arg name="device" default="cpu"/>
+  <arg name="rotate_180" default="false"/>
+  <arg name="detect_hz" default="3.0"/>
+
+  <include file="$(find nidar_bringup)/launch/mission_only.launch">
+    <arg name="entry_enabled" value="true"/>
+    <arg name="detection_enabled" value="$(arg camera)"/>
+    <arg name="model_path" value="$(arg model_path)"/>
+    <arg name="device" value="$(arg device)"/>
+    <arg name="rotate_180" value="$(arg rotate_180)"/>
+    <arg name="detect_hz" value="$(arg detect_hz)"/>
+    <!-- hw_static_tf.py publishes base_link -> camera_link from hardware.yaml camera.mount -->
+    <arg name="camera_tf" value="false"/>
+    <!-- no /gazebo/model_states on the real drone -->
+    <arg name="ground_truth_check" value="false"/>
+  </include>
+
+  <!-- mission_only.launch loads mission_config.yaml; keep /hardware/... (commander limits) -->
+  <rosparam command="load" file="$(arg hw_config)"/>
+
+  <node pkg="nidar_hardware" type="mission_commander.py" name="mission_commander" output="screen"
+        respawn="true"/>
+</launch>

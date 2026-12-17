@@ -1,0 +1,587 @@
+--- a/catkin_ws/src/fuel/fuel_planner/active_perception/include/active_perception/frontier_finder.h
++++ b/catkin_ws/src/fuel/fuel_planner/active_perception/include/active_perception/frontier_finder.h
+@@ -1,6 +1,7 @@
+ #ifndef _FRONTIER_FINDER_H_
+ #define _FRONTIER_FINDER_H_
+ 
++#include <active_perception/retire_policy.h>
+ #include <ros/ros.h>
+ #include <Eigen/Eigen>
+ #include <memory>
+@@ -56,6 +57,10 @@
+   // same frontier was retired twice. This stamp holds a watchdog-retired cluster down for
+   // retire_cooldown_ seconds so the planner actually moves on to a different one.
+   ros::Time retired_at_;
++  // 2026-11-29: how long THIS retirement holds the cluster down (s); 0 = the finder's flat
++  // retire_cooldown_ (hard failures). A stall-clock retirement of a region retired before gets an
++  // escalating value (base, 2x base, 4x base ... capped), see retire_policy.h EscalatingCooldown.
++  double cooldown_s_ = 0.0;
+ };
+ 
+ class FrontierFinder {
+@@ -102,7 +107,13 @@
+   // Erasing from frontiers_ directly leaves those lists one element too long and the next
+   // positional read runs off the end -- measured 2026-09-07: doing exactly that killed
+   // exploration_node with SIGABRT 0.2 s after the first retirement fired.
+-  void requestRetireFrontierNear(const Vector3d& viewpoint_pos);
++  // 2026-11-29: reason RETIRE_HARD (default: A*/kino could not plan to it) keeps the flat
++  // retire_cooldown_; RETIRE_STALL (a stall clock fired: "held without closing" / "no cluster
++  // covered") says nothing about reachability, so repeated stall retirements of the same region
++  // hold it down for an escalating time (60, 120, 240 s) and are logged as STALL, not unreachable.
++  static const int RETIRE_HARD = 0;
++  static const int RETIRE_STALL = 1;
++  void requestRetireFrontierNear(const Vector3d& viewpoint_pos, int reason = RETIRE_HARD);
+   // REQUEST that every cluster retired to dormant at or after `since` be brought back. Used
+   // when the vehicle was stuck (fast_exploration_manager.cpp, stuck_): retirements made while
+   // it could not move anywhere say nothing about the frontiers. Like retirement, this only
+@@ -155,6 +166,10 @@
+   list<Frontier> frontiers_, dormant_frontiers_, tmp_frontiers_;
+   // Viewpoint positions whose owning frontier is to be retired at the next searchFrontiers().
+   vector<Vector3d> pending_retire_;
++  vector<int> pending_retire_reason_;   // parallel to pending_retire_ (RETIRE_HARD / RETIRE_STALL)
++  // Stall-clock retirement history by region and the escalating cooldown (retire_policy.h, unit
++  // tested in test/retire_policy_test.cpp).
++  EscalatingCooldown retire_policy_;
+   // Zero == no revival pending. See requestReviveRetiredSince().
+   ros::Time pending_revive_since_;
+   // Retirement is rate limited. Frontiers become unreachable one at a time as the map fills
+--- /dev/null
++++ b/catkin_ws/src/fuel/fuel_planner/active_perception/include/active_perception/retire_policy.h
+@@ -0,0 +1,96 @@
++#ifndef _RETIRE_POLICY_H_
++#define _RETIRE_POLICY_H_
++
++// 2026-11-29 (fix D). Pure logic, no ROS: how long a frontier cluster is held down after a
++// STALL-clock retirement, and when repeated kinodynamic failures on one target become a retirement.
++// Kept header-only so test/retire_policy_test.cpp can exercise it with plain g++.
++
++#include <Eigen/Eigen>
++
++#include <algorithm>
++#include <vector>
++
++namespace fast_planner {
++
++// Escalating cooldown per REGION (cluster average position, not cluster id: a revived or re-found
++// cluster gets a new id). n-th stall retirement of a region: base, 2 base, 4 base ... <= max.
++class EscalatingCooldown {
++public:
++  EscalatingCooldown() : base_(60.0), max_(240.0), radius_(1.5), escalate_(true) {}
++  void configure(double base, double max_s, double radius, bool escalate) {
++    base_ = base;
++    max_ = std::max(base, max_s);
++    radius_ = std::max(0.1, radius);
++    escalate_ = escalate;
++  }
++  // Cooldown for the n-th (1-based) retirement; pure.
++  double cooldownFor(int n) const {
++    if (!escalate_) return base_;
++    double v = base_;
++    for (int i = 1; i < n && v < max_; ++i) v *= 2.0;
++    return std::min(v, max_);
++  }
++  // Record a stall retirement at pos (xy distance); returns the cooldown to apply, n = its ordinal.
++  double record(const Eigen::Vector3d& pos, int* n_out = nullptr) {
++    int n = 1;
++    bool found = false;
++    for (auto& r : hist_) {
++      if ((r.pos.head<2>() - pos.head<2>()).norm() < radius_) {
++        n = ++r.count;
++        found = true;
++        break;
++      }
++    }
++    if (!found) hist_.push_back(Rec{pos, 1});
++    if (n_out) *n_out = n;
++    return cooldownFor(n);
++  }
++  size_t regions() const { return hist_.size(); }
++
++private:
++  struct Rec {
++    Eigen::Vector3d pos;
++    int count;
++  };
++  std::vector<Rec> hist_;
++  double base_, max_, radius_;
++  bool escalate_;
++};
++
++// Consecutive kinodynamic-search failures against ONE target (same within match_dist). The
++// A*-based target_fail_streak_ is reset by every successful A* and so never passes 1 for a kino
++// failure. onFail() returns true when the target must be retired (a hard failure); onSuccess()
++// and a different target restart the count.
++class KinoFailCounter {
++public:
++  KinoFailCounter() : count_(0), target_(Eigen::Vector3d::Zero()) {}
++  // edge_dist: distance (m) from the target to the nearest map-box edge in xy.
++  bool onFail(const Eigen::Vector3d& target, double match_dist, double edge_dist, double edge_margin,
++              int limit, int edge_limit, int* limit_used = nullptr) {
++    if (count_ > 0 && (target - target_).norm() < match_dist) {
++      ++count_;
++    } else {
++      target_ = target;
++      count_ = 1;
++    }
++    const bool on_edge = edge_dist < edge_margin;
++    const int lim = std::max(1, on_edge ? std::min(edge_limit, limit) : limit);
++    if (limit_used) *limit_used = lim;
++    if (count_ >= lim) {
++      count_ = 0;
++      return true;
++    }
++    return false;
++  }
++  void onSuccess() { count_ = 0; }
++  void reset() { count_ = 0; }
++  int count() const { return count_; }
++
++private:
++  int count_;
++  Eigen::Vector3d target_;
++};
++
++}  // namespace fast_planner
++
++#endif
+--- a/catkin_ws/src/fuel/fuel_planner/active_perception/src/frontier_finder.cpp
++++ b/catkin_ws/src/fuel/fuel_planner/active_perception/src/frontier_finder.cpp
+@@ -48,6 +48,16 @@
+   nh.param("frontier/min_view_finish_fraction", min_view_finish_fraction_, -1.0);
+   nh.param("frontier/retire_min_interval", retire_min_interval_, 5.0);
+   nh.param("frontier/retire_cooldown", retire_cooldown_, 60.0);
++  // 2026-11-29 escalating stall cooldown (mission_config.yaml nidar.exploration_stall). The base is
++  // retire_cooldown_ above (60 s): 1st stall retirement of a region 60 s, 2nd 120 s, 3rd+ 240 s.
++  {
++    double mx = 240.0, rad = 1.5;
++    bool esc = true;
++    ros::param::get("/nidar/exploration_stall/retire_cooldown_max_s", mx);
++    ros::param::get("/nidar/exploration_stall/retire_region_radius_m", rad);
++    ros::param::get("/nidar/exploration_stall/retire_escalate", esc);
++    retire_policy_.configure(retire_cooldown_, mx, rad, esc);
++  }
+   last_retire_time_ = ros::Time();  // zero == "none yet", so the first retirement is free
+   nh.param("frontier/freeze_guard", freeze_guard_, true);
+ 
+@@ -84,11 +94,14 @@
+   std::cout << "Before remove: " << frontiers_.size() << std::endl;
+ 
+   // Does this cluster own a viewpoint that planExploreMotion gave up on reaching?
++  // Returns the reason (RETIRE_HARD / RETIRE_STALL) or -1.
+   auto retireRequested = [this](const Frontier& ftr) {
+-    for (const auto& want : pending_retire_)
++    for (size_t k = 0; k < pending_retire_.size(); ++k)
+       for (const auto& vp : ftr.viewpoints_)
+-        if ((vp.pos_ - want).norm() < 1e-2) return true;
+-    return false;
++        if ((vp.pos_ - pending_retire_[k]).norm() < 1e-2)
++          return k < pending_retire_reason_.size() ? pending_retire_reason_[k]
++                                                   : int(RETIRE_HARD);
++    return -1;
+   };
+ 
+   // WS-1 2026-11-20: requests queued before the map froze are dropped, not applied, while it is
+@@ -97,6 +110,7 @@
+     ROS_WARN("[FrontierFinder] map frozen %.1f s: dropping %zu queued retirement(s).",
+              edt_env_->sdf_map_->getMapUpdateAge(), pending_retire_.size());
+     pending_retire_.clear();
++    pending_retire_reason_.clear();
+   }
+ 
+   removed_ids_.clear();
+@@ -106,12 +120,26 @@
+         isFrontierChanged(*iter)) {
+       resetFlag(iter, frontiers_);
+       removed_ids_.push_back(rmv_idx);
+-    } else if (retireRequested(*iter)) {
++    } else if (retireRequested(*iter) >= 0) {
+       // Move to dormant rather than resetFlag(): dormant clusters keep their cells and
+       // frontier_flag_ so the existing dormant re-check below can resurrect them if the map
+       // later opens a route in. removed_ids_ still gets the index, because as far as the cost
+       // matrix is concerned this cluster has left frontiers_ exactly like any other removal.
+-      ROS_WARN("[FrontierFinder] retiring frontier %d to dormant (unreachable).", iter->id_);
++      const int why = retireRequested(*iter);
++      if (why == RETIRE_STALL) {
++        // A stall clock fired: nothing says the cluster is unreachable. Count the retirements of
++        // this REGION (positions, not ids: a revived / re-found cluster gets a new id) and hold it
++        // down longer each time.
++        int n = 1;
++        iter->cooldown_s_ = retire_policy_.record(iter->average_, &n);
++        ROS_WARN("[FrontierFinder] retiring frontier %d to dormant (STALL clock, not a planning "
++                 "failure): retirement #%d of this region, held down %.0f s.", iter->id_, n,
++                 iter->cooldown_s_);
++      } else {
++        iter->cooldown_s_ = 0.0;
++        ROS_WARN("[FrontierFinder] retiring frontier %d to dormant (unreachable: hard A*/kino "
++                 "failure), held down %.0f s.", iter->id_, retire_cooldown_);
++      }
+       last_retire_time_ = ros::Time::now();
+       iter->retired_at_ = ros::Time::now();
+       dormant_frontiers_.push_back(*iter);
+@@ -123,6 +151,7 @@
+     }
+   }
+   pending_retire_.clear();
++  pending_retire_reason_.clear();
+   std::cout << "After remove: " << frontiers_.size() << std::endl;
+   for (auto iter = dormant_frontiers_.begin(); iter != dormant_frontiers_.end();) {
+     // A cluster the watchdog retired stays down for retire_cooldown_ seconds. Without this the
+@@ -130,7 +159,8 @@
+     // inside the update box and flickering -- and the planner re-selects the same unreachable
+     // cluster under a fresh id, which is the grind measured in 20260908_091850.
+     const bool cooling = !iter->retired_at_.isZero() &&
+-        (ros::Time::now() - iter->retired_at_).toSec() < retire_cooldown_;
++        (ros::Time::now() - iter->retired_at_).toSec() <
++            (iter->cooldown_s_ > 0.0 ? iter->cooldown_s_ : retire_cooldown_);
+     if (!cooling && haveOverlap(iter->box_min_, iter->box_max_, update_min, update_max) &&
+         isFrontierChanged(*iter))
+       resetFlag(iter, dormant_frontiers_);
+@@ -172,6 +202,7 @@
+       if (!iter->retired_at_.isZero() && iter->retired_at_ >= pending_revive_since_) {
+         Frontier ftr = *iter;
+         ftr.retired_at_ = ros::Time();
++        ftr.cooldown_s_ = 0.0;
+         ftr.viewpoints_.clear();
+         ftr.costs_.clear();
+         ftr.paths_.clear();
+@@ -510,7 +541,7 @@
+   return false;
+ }
+ 
+-void FrontierFinder::requestRetireFrontierNear(const Vector3d& viewpoint_pos) {
++void FrontierFinder::requestRetireFrontierNear(const Vector3d& viewpoint_pos, int reason) {
+   // WS-1 2026-11-20: a frozen map says nothing about reachability or coverage.
+   if (freeze_guard_ && edt_env_->sdf_map_->isMapFrozen()) {
+     ROS_WARN_THROTTLE(5.0,
+@@ -541,9 +572,14 @@
+   for (const auto& p : pending_retire_)
+     if ((p - viewpoint_pos).norm() < 1e-2) return;  // already queued
+   pending_retire_.push_back(viewpoint_pos);
+-  ROS_WARN("[FrontierFinder] queued retirement of the frontier owning viewpoint "
+-           "(%.2f %.2f %.2f): unreachable after repeated A* failure.",
+-           viewpoint_pos.x(), viewpoint_pos.y(), viewpoint_pos.z());
++  pending_retire_reason_.push_back(reason);
++  if (reason == RETIRE_STALL)
++    ROS_WARN("[FrontierFinder] queued STALL-clock retirement of the frontier owning viewpoint "
++             "(%.2f %.2f %.2f).", viewpoint_pos.x(), viewpoint_pos.y(), viewpoint_pos.z());
++  else
++    ROS_WARN("[FrontierFinder] queued retirement of the frontier owning viewpoint "
++             "(%.2f %.2f %.2f): unreachable after repeated A*/kino failure.",
++             viewpoint_pos.x(), viewpoint_pos.y(), viewpoint_pos.z());
+ }
+ 
+ void FrontierFinder::getTopViewpointsInfo(
+--- /dev/null
++++ b/catkin_ws/src/fuel/fuel_planner/active_perception/test/retire_policy_test.cpp
+@@ -0,0 +1,90 @@
++// Plain-assert logic tests for active_perception/retire_policy.h (no ROS, no gtest).
++//   g++ -std=c++14 -I/usr/include/eigen3 -I../include retire_policy_test.cpp -o /tmp/rp_test && /tmp/rp_test
++#include <active_perception/retire_policy.h>
++
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++
++using fast_planner::EscalatingCooldown;
++using fast_planner::KinoFailCounter;
++typedef Eigen::Vector3d V;
++
++static int failures = 0;
++#define CHECK(c)                                                         \
++  do {                                                                   \
++    if (!(c)) {                                                          \
++      std::printf("FAIL line %d: %s\n", __LINE__, #c);                   \
++      ++failures;                                                        \
++    }                                                                    \
++  } while (0)
++
++int main() {
++  {  // 60 / 120 / 240 / 240 for the same region
++    EscalatingCooldown e;
++    e.configure(60.0, 240.0, 1.5, true);
++    int n = 0;
++    CHECK(e.record(V(3, 4, 1), &n) == 60.0 && n == 1);
++    CHECK(e.record(V(3.5, 4.2, 1), &n) == 120.0 && n == 2);   // within 1.5 m: same region
++    CHECK(e.record(V(2.9, 3.8, 1.2), &n) == 240.0 && n == 3);  // z ignored
++    CHECK(e.record(V(3, 4, 1), &n) == 240.0 && n == 4);        // capped
++    CHECK(e.regions() == 1);
++  }
++  {  // a different region starts again at the base
++    EscalatingCooldown e;
++    e.configure(60.0, 240.0, 1.5, true);
++    int n = 0;
++    e.record(V(0, 0, 1), &n);
++    e.record(V(0, 0, 1), &n);
++    CHECK(e.record(V(10, 0, 1), &n) == 60.0 && n == 1);
++    CHECK(e.regions() == 2);
++  }
++  {  // escalation off = flat base (the old behaviour)
++    EscalatingCooldown e;
++    e.configure(60.0, 240.0, 1.5, false);
++    CHECK(e.record(V(0, 0, 1)) == 60.0);
++    CHECK(e.record(V(0, 0, 1)) == 60.0);
++  }
++  {  // max below base is lifted to base (never a cooldown shorter than the old flat one)
++    EscalatingCooldown e;
++    e.configure(60.0, 10.0, 1.5, true);
++    CHECK(e.cooldownFor(1) == 60.0 && e.cooldownFor(5) == 60.0);
++  }
++  {  // kino: K consecutive failures on the same target retire it; a success resets
++    KinoFailCounter k;
++    int lim = 0;
++    CHECK(!k.onFail(V(5, 5, 1), 2.0, 5.0, 1.0, 4, 2, &lim) && lim == 4);
++    CHECK(!k.onFail(V(5.2, 5, 1), 2.0, 5.0, 1.0, 4, 2));
++    CHECK(!k.onFail(V(5, 5.1, 1), 2.0, 5.0, 1.0, 4, 2));
++    CHECK(k.onFail(V(5, 5, 1), 2.0, 5.0, 1.0, 4, 2));
++    CHECK(k.count() == 0);
++    k.onFail(V(5, 5, 1), 2.0, 5.0, 1.0, 4, 2);
++    k.onSuccess();
++    CHECK(k.count() == 0);
++  }
++  {  // a different target restarts the count (no retirement by thrashing between targets)
++    KinoFailCounter k;
++    for (int i = 0; i < 10; ++i)
++      CHECK(!k.onFail(V(i % 2 ? 0 : 9, 0, 1), 2.0, 5.0, 1.0, 4, 2));
++  }
++  {  // map-edge target: the smaller limit applies
++    KinoFailCounter k;
++    int lim = 0;
++    CHECK(!k.onFail(V(9.5, 0, 1), 2.0, 0.4, 1.0, 4, 2, &lim) && lim == 2);
++    CHECK(k.onFail(V(9.5, 0, 1), 2.0, 0.4, 1.0, 4, 2));
++  }
++  {  // edge limit above the general one is clamped; limits below 1 behave as 1
++    KinoFailCounter k;
++    int lim = 0;
++    k.onFail(V(0, 0, 1), 2.0, 0.1, 1.0, 3, 9, &lim);
++    CHECK(lim == 3);
++    KinoFailCounter k2;
++    CHECK(k2.onFail(V(0, 0, 1), 2.0, 5.0, 1.0, 0, 0));
++  }
++  if (failures) {
++    std::printf("%d FAILED\n", failures);
++    return 1;
++  }
++  std::printf("retire_policy_test: all passed\n");
++  return 0;
++}
+--- a/catkin_ws/src/fuel/fuel_planner/exploration_manager/include/exploration_manager/expl_data.h
++++ b/catkin_ws/src/fuel/fuel_planner/exploration_manager/include/exploration_manager/expl_data.h
+@@ -1,6 +1,7 @@
+ #ifndef _EXPL_DATA_H_
+ #define _EXPL_DATA_H_
+ 
++#include <active_perception/retire_policy.h>
+ #include <Eigen/Eigen>
+ #include <vector>
+ #include <deque>
+@@ -78,6 +79,12 @@
+   // alone is satisfied in milliseconds by a vehicle that cannot fly at all, which is not
+   // evidence about any frontier. See target_fail_min_seconds_.
+   ros::Time target_fail_streak_start_;
++  // 2026-11-29: consecutive kinodynamic-search failures against ONE target. target_fail_streak_
++  // cannot count them: A* succeeds every cycle (resetting that streak) and only then does the
++  // kino search fail, so the streak never passed 1 (batch10: "streak 1" in all 80 logged kino
++  // failures, 197-241 "Shot in first search loop" per run). Reset by a kino success, a retirement
++  // or a different target.
++  KinoFailCounter kino_fail_;
+ 
+   // Progress watchdog for a held target. target_fail_streak_ counts only PLANNING failures, so
+   // it is structurally blind to the deadlock where A* keeps returning paths but the vehicle
+@@ -162,6 +169,12 @@
+   // Retire the currently held target if no cluster has been covered for this long, regardless of
+   // how often the target identity changed in the meantime.
+   double global_stale_seconds_;
++  // Retire a target whose kinodynamic search failed this many cycles in a row (the second limit
++  // for a target within kino_edge_margin_ m of the map box edge, where the start/goal clamping
++  // makes "Shot in first search loop" a certainty). 2026-11-29.
++  int kino_fail_limit_;
++  int kino_fail_edge_limit_;
++  double kino_edge_margin_;
+   // Stuck detection (see ExplorationData::stuck_).
+   double trail_step_;             // m of travel between trail points
+   double stuck_probe_back_;       // probe the trail point at least this far back (m)
+--- a/catkin_ws/src/fuel/fuel_planner/exploration_manager/src/fast_exploration_manager.cpp
++++ b/catkin_ws/src/fuel/fuel_planner/exploration_manager/src/fast_exploration_manager.cpp
+@@ -60,6 +60,16 @@
+   nh.param("exploration/target_stale_seconds", ep_->target_stale_seconds_, 20.0);
+   nh.param("exploration/target_progress_eps", ep_->target_progress_eps_, 0.15);
+   nh.param("exploration/global_stale_seconds", ep_->global_stale_seconds_, 40.0);
++  // 2026-11-29 (mission_config.yaml nidar.exploration_stall): consecutive kino failures on one
++  // target before it is retired as a HARD failure; fewer on the map edge.
++  ep_->kino_fail_limit_ = 4;
++  ep_->kino_fail_edge_limit_ = 2;
++  ep_->kino_edge_margin_ = 1.0;
++  ros::param::get("/nidar/exploration_stall/kino_fail_limit", ep_->kino_fail_limit_);
++  ros::param::get("/nidar/exploration_stall/kino_fail_edge_limit", ep_->kino_fail_edge_limit_);
++  ros::param::get("/nidar/exploration_stall/kino_edge_margin_m", ep_->kino_edge_margin_);
++  ep_->kino_fail_limit_ = std::max(1, ep_->kino_fail_limit_);
++  ep_->kino_fail_edge_limit_ = std::max(1, std::min(ep_->kino_fail_edge_limit_, ep_->kino_fail_limit_));
+   nh.param("exploration/trail_step", ep_->trail_step_, 0.5);
+   nh.param("exploration/stuck_probe_back", ep_->stuck_probe_back_, 1.5);
+   nh.param("exploration/stuck_probe_interval", ep_->stuck_probe_interval_, 2.0);
+@@ -322,9 +332,9 @@
+       const double stale_s = (ros::Time::now() - ed_->target_progress_time_).toSec();
+       if (stale_s >= ep_->target_stale_seconds_ && !ed_->stuck_) {
+         ROS_WARN("[FSM] target held %.1f s without closing (best %.2f m, now %.2f m); "
+-                 "retiring it so the planner moves on.", stale_s, ed_->target_best_dist_,
+-                 dist_now);
+-        frontier_finder_->requestRetireFrontierNear(next_pos);
++                 "retiring it so the planner moves on (STALL clock: escalating cooldown, not "
++                 "a planning failure).", stale_s, ed_->target_best_dist_, dist_now);
++        frontier_finder_->requestRetireFrontierNear(next_pos, FrontierFinder::RETIRE_STALL);
+         ed_->target_progress_time_ = ros::Time::now();
+         ed_->target_best_dist_ = 1e9;
+       }
+@@ -341,8 +351,9 @@
+       const double idle_s = (ros::Time::now() - ed_->last_progress_time_).toSec();
+       if (idle_s >= ep_->global_stale_seconds_ && !ed_->stuck_) {
+         ROS_WARN("[FSM] no frontier cluster covered for %.1f s; retiring the held target (%.2f "
+-                 "%.2f %.2f) and moving on.", idle_s, next_pos(0), next_pos(1), next_pos(2));
+-        frontier_finder_->requestRetireFrontierNear(next_pos);
++                 "%.2f %.2f) and moving on (STALL clock: escalating cooldown, not a planning "
++                 "failure).", idle_s, next_pos(0), next_pos(1), next_pos(2));
++        frontier_finder_->requestRetireFrontierNear(next_pos, FrontierFinder::RETIRE_STALL);
+         ed_->last_progress_time_ = ros::Time::now();
+         ed_->target_progress_time_ = ros::Time::now();
+         ed_->target_best_dist_ = 1e9;
+@@ -520,9 +531,30 @@
+         frontier_finder_->requestRetireFrontierNear(next_pos);
+         ed_->has_last_target_ = false;
+         ed_->target_fail_streak_ = 0;
++        ed_->kino_fail_.reset();
++      }
++      // 2026-11-29: per-target count of consecutive kino failures. The streak above is reset by
++      // every successful A* so it never passes 1 for this failure; this one is
++      // only reset by a kino success, a retirement or a different target.
++      Vector3d bmin, bmax;
++      sdf_map_->getBox(bmin, bmax);
++      const double edge_d = std::min(std::min(next_pos(0) - bmin(0), bmax(0) - next_pos(0)),
++                                     std::min(next_pos(1) - bmin(1), bmax(1) - next_pos(1)));
++      const bool on_edge = edge_d < ep_->kino_edge_margin_;
++      int klim = 0;
++      if (ed_->kino_fail_.onFail(next_pos, ep_->target_match_dist_, edge_d, ep_->kino_edge_margin_,
++                                 ep_->kino_fail_limit_, ep_->kino_fail_edge_limit_, &klim)) {
++        ROS_WARN("[FSM] HARD FAILURE: kinodynamic search failed %d consecutive cycles on the same "
++                 "target (%.2f %.2f %.2f), %.2f m from the map edge%s; retiring it (hard failure, "
++                 "not a stall clock).", klim, next_pos(0), next_pos(1), next_pos(2), edge_d,
++                 on_edge ? " (edge target)" : "");
++        frontier_finder_->requestRetireFrontierNear(next_pos, FrontierFinder::RETIRE_HARD);
++        ed_->has_last_target_ = false;
++        ed_->target_fail_streak_ = 0;
+       }
+       return FAIL;
+     }
++    ed_->kino_fail_.onSuccess();
+   }
+ 
+   // 2026-11-22: never publish a trajectory that cuts into the inflated band (see
+--- a/catkin_ws/src/nidar_config/config/mission_config.yaml
++++ b/catkin_ws/src/nidar_config/config/mission_config.yaml
+@@ -1566,6 +1566,21 @@
+     land_allow_s: 60.0           # descend + align + land allowance
+     leg_timeout_min_s: 20.0      # leg deadline = max(this, 3 x length / speed + 20)
+ 
++  # 29 Nov frontier retirement (read by exploration_node as /nidar/exploration_stall/*; absent = the
++  # defaults below). Stall clocks ("target held 20 s without closing", "no cluster covered 40 s":
++  # exploration/target_stale_seconds, global_stale_seconds) say nothing about reachability, so a
++  # region retired by one is held down longer each time (frontier/retire_cooldown 60 s x2 per repeat,
++  # capped), and is logged "STALL clock". A HARD planning failure keeps the flat 60 s. Kino search
++  # failures ("Shot in first search loop") are counted per target (the A* streak never saw them).
++  # No wall inflation / clearance / guard distance is involved.
++  exploration_stall:
++    retire_escalate: true
++    retire_cooldown_max_s: 240.0     # 60 -> 120 -> 240 s for the 1st / 2nd / 3rd+ stall retirement
++    retire_region_radius_m: 1.5      # same region = cluster centre within this (xy)
++    kino_fail_limit: 4               # consecutive kino failures on one target before it is retired
++    kino_fail_edge_limit: 2          # ... when the target is within kino_edge_margin_m of the map edge
++    kino_edge_margin_m: 1.0
++
+   mission:
+     phases: [IDLE, ARM, TAKEOFF, TRANSIT_IN, EXPLORE, TRANSIT_OUT, DESCEND, LAND, DISARM]
+     # ENFORCED since 2026-09-09 by mission_manager.py (BUG-3): before that this key
+--- a/catkin_ws/src/nidar_config/scripts/apply_mission_config.py
++++ b/catkin_ws/src/nidar_config/scripts/apply_mission_config.py
+@@ -576,6 +576,18 @@
+                           '    -> if the line is inside a comment, check for a "--"'
+                           % (os.path.relpath(path, REPO), exc))
+ 
++    # Frontier retirement (29 Nov fix D): the escalation can only lengthen the hold-down, and the
++    # kino limits must be sane (>= 1, edge limit not above the general one).
++    es = cfg.get('exploration_stall') or {}
++    if float(es.get('retire_cooldown_max_s', 240.0)) < 60.0:
++        errors.append('exploration_stall.retire_cooldown_max_s %.0f is below the 60 s flat cooldown '
++                      '(frontier/retire_cooldown): it would SHORTEN the hold-down' %
++                      float(es['retire_cooldown_max_s']))
++    if int(es.get('kino_fail_limit', 4)) < 1 or int(es.get('kino_fail_edge_limit', 2)) < 1 or \
++            int(es.get('kino_fail_edge_limit', 2)) > int(es.get('kino_fail_limit', 4)):
++        errors.append('exploration_stall.kino_fail_limit / kino_fail_edge_limit must be >= 1 with '
++                      'edge <= general')
++
+     return errors, warnings
+ 
+ 
+--- /dev/null
++++ b/catkin_ws/src/nidar_config/test/test_exploration_stall_validation.py
+@@ -0,0 +1,62 @@
++#!/usr/bin/env python3
++"""29 Nov fix D: nidar.exploration_stall is present, sane, and validate() rejects values that
++would shorten the 60 s hold-down or make the kino limits meaningless. Also checks the C++ policy
++header keeps the defaults the yaml documents (60/120/240 s)."""
++import copy
++import os
++import re
++import sys
++import unittest
++
++import yaml
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++sys.path.insert(0, os.path.join(HERE, '..', 'scripts'))
++import apply_mission_config as amc  # noqa: E402
++
++CFG = yaml.safe_load(open(os.path.join(HERE, '..', 'config', 'mission_config.yaml')))['nidar']
++
++
++def errs(cfg):
++    return [e for e in amc.validate(cfg)[0] if 'exploration_stall' in e]
++
++
++class StallConfig(unittest.TestCase):
++    def test_shipped_values(self):
++        es = CFG['exploration_stall']
++        self.assertTrue(es['retire_escalate'])
++        self.assertEqual(es['retire_cooldown_max_s'], 240.0)
++        self.assertEqual((es['kino_fail_limit'], es['kino_fail_edge_limit']), (4, 2))
++        self.assertEqual(errs(CFG), [])
++
++    def test_max_below_flat_cooldown_rejected(self):
++        c = copy.deepcopy(CFG)
++        c['exploration_stall']['retire_cooldown_max_s'] = 30.0
++        self.assertTrue(errs(c))
++
++    def test_edge_limit_above_general_rejected(self):
++        c = copy.deepcopy(CFG)
++        c['exploration_stall']['kino_fail_edge_limit'] = 9
++        self.assertTrue(errs(c))
++
++    def test_zero_limit_rejected(self):
++        c = copy.deepcopy(CFG)
++        c['exploration_stall']['kino_fail_limit'] = 0
++        self.assertTrue(errs(c))
++
++    def test_cpp_defaults_match_yaml(self):
++        src = os.path.join(HERE, '..', '..', 'fuel', 'fuel_planner', 'exploration_manager', 'src',
++                           'fast_exploration_manager.cpp')
++        txt = open(src).read()
++        es = CFG['exploration_stall']
++        self.assertIn('kino_fail_limit_ = %d;' % es['kino_fail_limit'], txt)
++        self.assertIn('kino_fail_edge_limit_ = %d;' % es['kino_fail_edge_limit'], txt)
++        self.assertIn('kino_edge_margin_ = %.1f;' % es['kino_edge_margin_m'], txt)
++        fin = open(os.path.join(HERE, '..', '..', 'fuel', 'fuel_planner', 'active_perception', 'src',
++                                'frontier_finder.cpp')).read()
++        self.assertIn('double mx = %.1f, rad = %.1f;' % (es['retire_cooldown_max_s'],
++                                                          es['retire_region_radius_m']), fin)
++
++
++if __name__ == '__main__':
++    unittest.main()

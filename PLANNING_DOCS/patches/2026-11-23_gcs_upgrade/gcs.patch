@@ -1,0 +1,2171 @@
+diff --git a/catkin_ws/src/nidar_gcs/backend/app/main.py b/catkin_ws/src/nidar_gcs/backend/app/main.py
+index 3493b0d..b7e7d20 100644
+--- a/catkin_ws/src/nidar_gcs/backend/app/main.py
++++ b/catkin_ws/src/nidar_gcs/backend/app/main.py
+@@ -146,6 +146,7 @@ def _hw_payload() -> dict[str, Any]:
+         "autonomy": state["autonomy"].model_dump(),
+         "survivors": [s.model_dump() for s in state["survivors"]],
+         "clearance": state.get("clearance"),
++        "next_waypoint": state.get("next_waypoint"),
+         "link": state["link"],
+         "onboard": state["onboard"],
+         "armed": state["armed"],
+@@ -385,6 +386,7 @@ async def ws_simulation(ws: WebSocket):
+                     "autonomy": state["autonomy"].model_dump(),
+                     "survivors": [s.model_dump() for s in state["survivors"]],
+                     "clearance": state.get("clearance"),
++                    "next_waypoint": state.get("next_waypoint"),
+                     "sim": {
+                         "state": state.get("sim_state", "STOPPED"),
+                         "scenario": state.get("scenario"),
+diff --git a/catkin_ws/src/nidar_gcs/backend/app/services/sim_service.py b/catkin_ws/src/nidar_gcs/backend/app/services/sim_service.py
+index f71e73c..420e74c 100644
+--- a/catkin_ws/src/nidar_gcs/backend/app/services/sim_service.py
++++ b/catkin_ws/src/nidar_gcs/backend/app/services/sim_service.py
+@@ -647,8 +647,42 @@ class SimulationService:
+             "scenario": self.scenario,
+             "coverage": (self.link.state.get("coverage") if self.link.connected else None),
+             "clearance": self.clearance(),
++            "next_waypoint": self.next_waypoint(),
+         }
+ 
++    NEXT_WP_MISSION_S = 5.0      # a /mission/next_waypoint publisher counts as live this long
++    NEXT_WP_VIEW_S = 20.0        # FUEL's /exploration/next_view is only published on a replan
++
++    def next_waypoint(self) -> Optional[Dict[str, Any]]:
++        """Where the drone is heading next, arena `world` frame (the bridge already converted
++        FUEL's camera_init coordinates). Priority: the mission manager's /mission/next_waypoint
++        when it publishes, else FUEL's next view while exploring, else FUEL's path end, else the
++        fixed phase target (entry door, launch pad). None when there is nothing to show."""
++        if not self.link.connected:
++            return None
++        st = self.link.state
++        ms = self.mission_state()
++        pos = st.get("position")
++        wp, src = None, ""
++        if st.get("mission_wp") and self.link.age("mission_wp") < self.NEXT_WP_MISSION_S:
++            wp, src = st["mission_wp"], "MISSION"
++        elif ms in ("EXPLORE", "SURVIVOR_DETECTED", "CONTINUE_EXPLORE"):
++            if st.get("next_view") and self.link.age("next_view") < self.NEXT_WP_VIEW_S:
++                wp, src = st["next_view"], "FUEL VIEW"
++            elif st.get("goal"):
++                wp, src = st["goal"], "FUEL PATH"
++        elif ms in ("RETURN", "LAND", "COMPLETE"):
++            pad = self.arena_info["launch_pad"]
++            wp, src = [pad["x"], pad["y"], 0.0], "LAUNCH PAD"
++        elif ms == "LOCALIZATION":
++            e = self.arena_info["entry"]
++            wp, src = [e["x"], e["y"], 0.0], "ARENA ENTRY"
++        if not wp:
++            return None
++        dist = math.hypot(wp[0] - pos[0], wp[1] - pos[1]) if pos else None
++        return {"x": wp[0], "y": wp[1], "z": wp[2] if len(wp) > 2 else None, "source": src,
++                "distance": None if dist is None else round(dist, 2)}
++
+     CLEARANCE_STALE_S = 1.0      # the guard publishes at 5 Hz
+ 
+     def clearance(self) -> Optional[Dict[str, Any]]:
+diff --git a/catkin_ws/src/nidar_gcs/frontend/src/components/map/OccupancyGridMap.tsx b/catkin_ws/src/nidar_gcs/frontend/src/components/map/OccupancyGridMap.tsx
+index 74f456a..358e027 100644
+--- a/catkin_ws/src/nidar_gcs/frontend/src/components/map/OccupancyGridMap.tsx
++++ b/catkin_ws/src/nidar_gcs/frontend/src/components/map/OccupancyGridMap.tsx
+@@ -1,4 +1,5 @@
+-import { useEffect, useRef } from 'react';
++import { memo, useCallback, useEffect, useRef, useState } from 'react';
++import { Crosshair, Layers, LocateFixed, Maximize, Minus, Plus, RotateCw } from 'lucide-react';
+ import type { OccupancyGrid, TrajectoryPoint, Survivor } from '@/types';
+ import type { ArenaGrid } from '@/store';
+ 
+@@ -16,6 +17,7 @@ const CELL_COLORS = {
+   trajectory: '#00F0FF',
+   survivor:   '#00FF41',
+   start:      '#FFB000',
++  waypoint:   '#E040FB',   // next waypoint: magenta, distinct from drone/survivor/start/frontier
+ };
+ 
+ // ─── Build a demo procedural map ─────────────────────────────
+@@ -99,6 +101,13 @@ export function buildDemoMap(): OccupancyGrid {
+ 
+ // ─── Component ────────────────────────────────────────────────
+ 
++/** The drone's next waypoint, arena `world` frame (backend `next_waypoint`). */
++export interface MapWaypoint {
++  x: number;
++  y: number;
++  source?: string;
++}
++
+ interface OccupancyGridMapProps {
+   map: OccupancyGrid | null;
+   droneX: number | null;
+@@ -111,6 +120,8 @@ interface OccupancyGridMapProps {
+   /** Entry/exit marker position (world frame) and label. */
+   startPoint?: { x: number; y: number };
+   startLabel?: string;
++  /** Next waypoint (world frame): marker, line from the drone and distance label. */
++  nextWaypoint?: MapWaypoint | null;
+   /** Text under "NO DRONE DATA" while there is no map. */
+   emptyHint?: string;
+   className?: string;
+@@ -120,263 +131,448 @@ interface OccupancyGridMapProps {
+ // detector's 0.75 m association radius plus its measured localisation error (~0.5 m median).
+ const HOTSPOT_RADIUS_M = 1.0;
+ 
++const MONO = 'JetBrains Mono, monospace';
++const ZOOM_MIN = 0.5;
++const ZOOM_MAX = 14;
++const PREFS_KEY = 'nidar_map_view_v1';
++
+ function cellLabel(gx: number, gy: number) {
+   // Same convention as nidar_map2d/grid_visualizer.py: row letter from y (south to north),
+   // column number from x (west to east).
+   return `${String.fromCharCode(65 + gy)}${gx + 1}`;
+ }
+ 
+-export function OccupancyGridMap({
++// ─── View state ───────────────────────────────────────────────
++
++interface Layers {
++  grid: boolean;       // competition grid boxes A1..
++  survivors: boolean;  // survivors and hotspots
++  trail: boolean;      // flown path
++  waypoint: boolean;   // next waypoint, line and label
++  frontier: boolean;   // frontier cells (only present if the bridge marks them)
++  axes: boolean;       // world axes at the origin
++}
++
++interface ViewPrefs {
++  layers: Layers;
++  rot: number;         // view rotation in quarter turns, clockwise: 0 = north up (today's view)
++  mirror: boolean;     // mirror left-right (applied before rotation)
++  follow: boolean;     // keep the drone centred
++}
++
++const DEFAULT_PREFS: ViewPrefs = {
++  layers: { grid: true, survivors: true, trail: true, waypoint: true, frontier: true, axes: true },
++  rot: 0, mirror: false, follow: false,
++};
++
++function loadPrefs(): ViewPrefs {
++  try {
++    const raw = window.localStorage.getItem(PREFS_KEY);
++    if (!raw) return DEFAULT_PREFS;
++    const p = JSON.parse(raw) as Partial<ViewPrefs>;
++    return {
++      layers: { ...DEFAULT_PREFS.layers, ...(p.layers ?? {}) },
++      rot: typeof p.rot === 'number' ? ((Math.round(p.rot) % 4) + 4) % 4 : 0,
++      mirror: !!p.mirror,
++      follow: !!p.follow,
++    };
++  } catch {
++    return DEFAULT_PREFS;
++  }
++}
++
++const LAYER_LABELS: [keyof Layers, string][] = [
++  ['grid', 'Grid boxes'], ['survivors', 'Survivors / hotspots'], ['trail', 'Flight trail'],
++  ['waypoint', 'Next waypoint'], ['frontier', 'Frontier'], ['axes', 'World axes'],
++];
++
++const LEGEND: [string, string][] = [
++  [CELL_COLORS.occupied, 'WALL'], [CELL_COLORS.free, 'FREE'], [CELL_COLORS.unknown, 'UNKNOWN'],
++  ['#FFD27A', 'FRONTIER'], [CELL_COLORS.survivor, 'SURVIVOR'], ['#FF5500', 'HOTSPOT'],
++  [CELL_COLORS.drone, 'DRONE'], [CELL_COLORS.waypoint, 'NEXT WP'],
++];
++
++/** One ImageData pixel per map cell, rows flipped so north (+Y) is up, built once per map
++ *  update. It is drawn scaled with smoothing off, so zoom and pan never touch the cells again
++ *  (a 0.05 m arena map has ~118k cells). */
++function buildCellLayer(map: OccupancyGrid, showFrontier: boolean): HTMLCanvasElement {
++  const { width: mW, height: mH } = map.meta;
++  const off = document.createElement('canvas');
++  off.width = mW;
++  off.height = mH;
++  const octx = off.getContext('2d');
++  if (!octx) return off;
++  const img = octx.createImageData(mW, mH);
++  const px = new Uint32Array(img.data.buffer);
++  const little = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
++  const pack = (r: number, g: number, b: number) =>
++    little ? (255 << 24) | (b << 16) | (g << 8) | r : (r << 24) | (g << 16) | (b << 8) | 255;
++  const cUnknown = pack(0x80, 0x80, 0x80), cWall = pack(0, 0, 0), cFree = pack(255, 255, 255);
++  const cExplored = pack(0xE0, 0xE0, 0xE0), cFrontier = pack(0xFF, 0xD2, 0x7A);
++  const data = map.data;
++  for (let y = 0; y < mH; y++) {
++    const dst = (mH - 1 - y) * mW;
++    const src = y * mW;
++    for (let x = 0; x < mW; x++) {
++      const v = data[src + x];
++      px[dst + x] = v === -1 ? cUnknown : v === 100 ? cWall : v === 75 ? (showFrontier ? cFrontier : cFree)
++        : v === 50 ? cExplored : cFree;
++    }
++  }
++  octx.putImageData(img, 0, 0);
++  return off;
++}
++
++const niceLength = (m: number) => {
++  const p = Math.pow(10, Math.floor(Math.log10(m)));
++  const f = m / p;
++  return (f >= 5 ? 5 : f >= 2 ? 2 : 1) * p;
++};
++
++function OccupancyGridMapImpl({
+   map, droneX, droneY, droneYaw, trajectory, survivors, grid = null,
+-  startPoint = { x: 0, y: 0 }, startLabel = 'START',
++  startPoint = { x: 0, y: 0 }, startLabel = 'START', nextWaypoint = null,
+   emptyHint = 'FAST-LIO2 local occupancy grid offline. Connect physical drone to begin GPS-denied 2D mapping.',
+   className = '',
+ }: OccupancyGridMapProps) {
++  const wrapRef = useRef<HTMLDivElement>(null);
+   const canvasRef = useRef<HTMLCanvasElement>(null);
+-  const animRef = useRef<number>(0);
+-  // Static cells are rendered once per map update into an offscreen layer; only the pulsing
+-  // frontier cells are redrawn every frame (a 0.05 m arena map has ~118k cells).
+-  const layerRef = useRef<{ key: string; canvas: HTMLCanvasElement; frontier: number[] } | null>(null);
++  const [prefs, setPrefs] = useState<ViewPrefs>(loadPrefs);
++  const [zoomPct, setZoomPct] = useState(100);
++  const [layersOpen, setLayersOpen] = useState(false);
++  const [legendOpen, setLegendOpen] = useState(true);
++
++  // Everything the draw loop reads lives in refs: the loop is set up once per map presence and
++  // never re-created by the 10 Hz telemetry re-renders, which only mark the view dirty.
++  const propsRef = useRef({ map, droneX, droneY, droneYaw, trajectory, survivors, grid, startPoint, startLabel, nextWaypoint });
++  propsRef.current = { map, droneX, droneY, droneYaw, trajectory, survivors, grid, startPoint, startLabel, nextWaypoint };
++  const prefsRef = useRef(prefs);
++  prefsRef.current = prefs;
++  const view = useRef({ zoom: 1, panX: 0, panY: 0 });
++  const dirty = useRef(true);
++  dirty.current = true;
++  const hasMap = !!map;
++
++  useEffect(() => {
++    try { window.localStorage.setItem(PREFS_KEY, JSON.stringify(prefs)); } catch { /* private mode */ }
++  }, [prefs]);
++
++  const setZoom = useCallback((z: number, anchor?: { x: number; y: number }) => {
++    const v = view.current;
++    const nz = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, z));
++    const cv = canvasRef.current;
++    if (cv) {
++      const C = { x: cv.clientWidth / 2, y: cv.clientHeight / 2 };
++      const a = prefsRef.current.follow || !anchor ? C : anchor;
++      const k = nz / v.zoom;
++      v.panX = a.x - C.x - k * (a.x - C.x - v.panX);
++      v.panY = a.y - C.y - k * (a.y - C.y - v.panY);
++    }
++    v.zoom = nz;
++    setZoomPct(Math.round(nz * 100));
++    dirty.current = true;
++  }, []);
++
++  const resetView = useCallback(() => {
++    view.current = { zoom: 1, panX: 0, panY: 0 };
++    setZoomPct(100);
++    setPrefs(p => ({ ...p, rot: 0, mirror: false, follow: false }));
++    dirty.current = true;
++  }, []);
+ 
+-  // Hooks first, unconditionally: the "no map" early return below used to sit above this
+-  // effect, which breaks React's hook order the moment a map arrives.
+   useEffect(() => {
+     const canvas = canvasRef.current;
+-    if (!canvas || !map) return;
++    const wrap = wrapRef.current;
++    if (!canvas || !wrap || !hasMap) return;
+     const ctx = canvas.getContext('2d');
+     if (!ctx) return;
++    let raf = 0;
++    let layer: { src: OccupancyGrid; frontier: boolean; canvas: HTMLCanvasElement } | null = null;
++    let lastAnim = 0;
+ 
+-    // Assigning canvas.width clears the canvas even when the value is unchanged, and this effect
+-    // re-runs on every telemetry update (10 Hz): only resize when the size really changed.
+     const resize = () => {
+-      if (canvas.width !== canvas.offsetWidth) canvas.width = canvas.offsetWidth;
+-      if (canvas.height !== canvas.offsetHeight) canvas.height = canvas.offsetHeight;
++      const dpr = window.devicePixelRatio || 1;
++      const w = Math.max(1, Math.round(wrap.clientWidth * dpr));
++      const h = Math.max(1, Math.round(wrap.clientHeight * dpr));
++      // Assigning canvas.width clears it even when unchanged: only on a real change.
++      if (canvas.width !== w) canvas.width = w;
++      if (canvas.height !== h) canvas.height = h;
++      dirty.current = true;
+     };
+     resize();
+     const ro = new ResizeObserver(resize);
+-    ro.observe(canvas);
+-
+-    let frame = 0;
+-
+-    const draw = () => {
+-      frame++;
+-      const W = canvas.width;
+-      const H = canvas.height;
+-      ctx.clearRect(0, 0, W, H);
+-      ctx.fillStyle = '#09090B';
+-      ctx.fillRect(0, 0, W, H);
+-
+-      const { meta, data } = map;
++    ro.observe(wrap);
++
++    // ── Pointer: drag = pan (turns follow off), wheel = zoom at the cursor, double click = reset
++    let drag: { id: number; x: number; y: number } | null = null;
++    const onDown = (e: PointerEvent) => {
++      if (e.button !== 0) return;
++      drag = { id: e.pointerId, x: e.clientX, y: e.clientY };
++      canvas.setPointerCapture(e.pointerId);
++      canvas.style.cursor = 'grabbing';
++    };
++    const onMove = (e: PointerEvent) => {
++      if (!drag || drag.id !== e.pointerId) return;
++      const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
++      drag.x = e.clientX; drag.y = e.clientY;
++      if (prefsRef.current.follow && (dx || dy)) setPrefs(p => ({ ...p, follow: false }));
++      view.current.panX += dx;
++      view.current.panY += dy;
++      dirty.current = true;
++    };
++    const onUp = (e: PointerEvent) => {
++      if (drag && drag.id === e.pointerId) { drag = null; canvas.style.cursor = 'grab'; }
++    };
++    const onWheel = (e: WheelEvent) => {
++      e.preventDefault();
++      const r = canvas.getBoundingClientRect();
++      setZoom(view.current.zoom * Math.exp(-e.deltaY * 0.0015), { x: e.clientX - r.left, y: e.clientY - r.top });
++    };
++    canvas.style.cursor = 'grab';
++    canvas.addEventListener('pointerdown', onDown);
++    canvas.addEventListener('pointermove', onMove);
++    canvas.addEventListener('pointerup', onUp);
++    canvas.addEventListener('pointercancel', onUp);
++    canvas.addEventListener('wheel', onWheel, { passive: false });
++    canvas.addEventListener('dblclick', resetView);
++
++    const draw = (ts: number) => {
++      const P = propsRef.current;
++      const pf = prefsRef.current;
++      const m = P.map;
++      if (!m) return;
++      const dpr = window.devicePixelRatio || 1;
++      const W = canvas.width / dpr, H = canvas.height / dpr;
++      const { meta } = m;
+       const mW = meta.width, mH = meta.height;
++      const v = view.current;
+ 
+-      // Fit map in canvas with padding
++      // Base fit: exactly the previous layout (map centred, 20 px padding, north up).
+       const pad = 20;
+-      const scaleX = (W - pad * 2) / mW;
+-      const scaleY = (H - pad * 2) / mH;
+-      const scale = Math.min(scaleX, scaleY);
++      const scale = Math.min((W - pad * 2) / mW, (H - pad * 2) / mH);
+       const offX = (W - mW * scale) / 2;
+       const offY = (H - mH * scale) / 2;
+-
+-      // Map world → canvas. North (+Y) is up: grid row 0 is the map's southern edge.
+-      const toCanvas = (wx: number, wy: number) => ({
+-        cx: offX + (wx - meta.originX) / meta.resolution * scale,
+-        cy: offY + (mH - (wy - meta.originY) / meta.resolution) * scale,
++      const base = (wx: number, wy: number) => ({
++        x: offX + (wx - meta.originX) / meta.resolution * scale,
++        y: offY + (mH - (wy - meta.originY) / meta.resolution) * scale,
+       });
+-      const rowY = (y: number) => offY + (mH - 1 - y) * scale;
+-
+-      // ── Draw cells ── (cached per map update and canvas size; frontier pulses below)
+-      const key = `${map.timestamp}|${W}|${H}`;
+-      let layer = layerRef.current;
+-      if (!layer || layer.key !== key) {
+-        const off = document.createElement('canvas');
+-        off.width = W;
+-        off.height = H;
+-        const octx = off.getContext('2d');
+-        const frontier: number[] = [];
+-        if (octx) {
+-          for (let y = 0; y < mH; y++) {
+-            for (let x = 0; x < mW; x++) {
+-              const val = data[y * mW + x];
+-              let color: string;
+-              if (val === -1) color = CELL_COLORS.unknown;
+-              else if (val === 100) color = CELL_COLORS.occupied;
+-              else if (val === 75) { frontier.push(y * mW + x); continue; }
+-              else if (val === 50) color = CELL_COLORS.explored;
+-              else color = CELL_COLORS.free;
+-
+-              octx.fillStyle = color;
+-              octx.fillRect(
+-                offX + x * scale,
+-                rowY(y),
+-                Math.ceil(scale) + 0.5,
+-                Math.ceil(scale) + 0.5,
+-              );
+-            }
+-          }
+-        }
+-        layer = { key, canvas: off, frontier };
+-        layerRef.current = layer;
+-      }
+-      ctx.drawImage(layer.canvas, 0, 0);
+-      for (const i of layer.frontier) {
+-        const x = i % mW, y = Math.floor(i / mW);
+-        // Frontier — pulsing amber
+-        const pulse = 0.5 + 0.5 * Math.sin(frame * 0.08 + x * 0.3);
+-        ctx.fillStyle = `rgba(255,176,0,${0.15 + 0.1 * pulse})`;
+-        ctx.fillRect(offX + x * scale, rowY(y), Math.ceil(scale) + 0.5, Math.ceil(scale) + 0.5);
+-      }
+ 
+-      // ── Grid overlay (only if cells large enough) ──
+-      if (scale > 4) {
+-        ctx.strokeStyle = 'rgba(27,27,30,0.6)';
+-        ctx.lineWidth = 0.5;
+-        for (let x = 0; x <= mW; x += 5) {
+-          ctx.beginPath();
+-          ctx.moveTo(offX + x * scale, offY);
+-          ctx.lineTo(offX + x * scale, offY + mH * scale);
+-          ctx.stroke();
+-        }
+-        for (let y = 0; y <= mH; y += 5) {
+-          ctx.beginPath();
+-          ctx.moveTo(offX, offY + y * scale);
+-          ctx.lineTo(offX + mW * scale, offY + y * scale);
+-          ctx.stroke();
+-        }
++      // View transform about the canvas centre: mirror, rotate (quarter turns), zoom, pan.
++      const ang = pf.rot * Math.PI / 2;
++      const c = Math.round(Math.cos(ang)), s = Math.round(Math.sin(ang));
++      const mir = pf.mirror ? -1 : 1;
++      const a = v.zoom * c * mir, b = v.zoom * s * mir, c2 = -v.zoom * s, d = v.zoom * c;
++      const Cx = W / 2, Cy = H / 2;
++      const lin = (px: number, py: number) => ({ x: a * px + c2 * py, y: b * px + d * py });
++
++      if (pf.follow && P.droneX !== null && P.droneY !== null) {
++        const q = base(P.droneX, P.droneY);
++        const t = lin(q.x - Cx, q.y - Cy);
++        const dx = -t.x - v.panX, dy = -t.y - v.panY;
++        v.panX += dx * 0.4; v.panY += dy * 0.4;
++        if (Math.abs(dx) + Math.abs(dy) > 0.5) dirty.current = true;
+       }
++      const tf = (wx: number, wy: number) => {
++        const q = base(wx, wy);
++        const t = lin(q.x - Cx, q.y - Cy);
++        return { cx: Cx + v.panX + t.x, cy: Cy + v.panY + t.y };
++      };
++      const dirVec = (vx: number, vy: number) => lin(vx, -vy);   // world direction -> screen
++
++      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
++      ctx.fillStyle = '#09090B';
++      ctx.fillRect(0, 0, W, H);
+ 
+-      // ── Competition grid (A1..) — survivor grid boxes highlighted ──
+-      if (grid) {
++      // ── Cells ── (cached per map update; zoom, pan and rotation only change the transform)
++      if (!layer || layer.src !== m || layer.frontier !== pf.layers.frontier) {
++        layer = { src: m, frontier: pf.layers.frontier, canvas: buildCellLayer(m, pf.layers.frontier) };
++      }
++      const e = Cx + v.panX - (a * Cx + c2 * Cy), f = Cy + v.panY - (b * Cx + d * Cy);
++      ctx.save();
++      ctx.setTransform(dpr * a, dpr * b, dpr * c2, dpr * d, dpr * e, dpr * f);
++      ctx.imageSmoothingEnabled = false;
++      ctx.drawImage(layer.canvas, offX, offY, mW * scale, mH * scale);
++      ctx.restore();
++
++      const pxPerM = scale / meta.resolution * v.zoom;
++      ctx.textBaseline = 'alphabetic';
++
++      // ── Competition grid (A1..) ── survivor grid boxes highlighted
++      if (pf.layers.grid && P.grid) {
++        const g = P.grid;
+         const tagged = new Set<string>();
+-        survivors.forEach(s => {
+-          if (s.position.x === null || s.position.y === null) return;
+-          const gx = Math.floor((s.position.x - grid.originX) / grid.cellSize);
+-          const gy = Math.floor((s.position.y - grid.originY) / grid.cellSize);
+-          if (gx >= 0 && gy >= 0 && gx < grid.cellsX && gy < grid.cellsY) tagged.add(cellLabel(gx, gy));
++        P.survivors.forEach(sv => {
++          if (sv.position.x === null || sv.position.y === null) return;
++          const gx = Math.floor((sv.position.x - g.originX) / g.cellSize);
++          const gy = Math.floor((sv.position.y - g.originY) / g.cellSize);
++          if (gx >= 0 && gy >= 0 && gx < g.cellsX && gy < g.cellsY) tagged.add(cellLabel(gx, gy));
+         });
+-        for (let gy = 0; gy < grid.cellsY; gy++) {
+-          for (let gx = 0; gx < grid.cellsX; gx++) {
++        const fs = Math.max(8, Math.min(12, 8 * Math.sqrt(v.zoom)));
++        for (let gy = 0; gy < g.cellsY; gy++) {
++          for (let gx = 0; gx < g.cellsX; gx++) {
+             const label = cellLabel(gx, gy);
+-            const nw = toCanvas(grid.originX + gx * grid.cellSize, grid.originY + (gy + 1) * grid.cellSize);
+-            const se = toCanvas(grid.originX + (gx + 1) * grid.cellSize, grid.originY + gy * grid.cellSize);
+-            const w = se.cx - nw.cx, h = se.cy - nw.cy;
++            const p1 = tf(g.originX + gx * g.cellSize, g.originY + (gy + 1) * g.cellSize);
++            const p2 = tf(g.originX + (gx + 1) * g.cellSize, g.originY + gy * g.cellSize);
++            const x0 = Math.min(p1.cx, p2.cx), y0 = Math.min(p1.cy, p2.cy);
++            const w = Math.abs(p2.cx - p1.cx), h = Math.abs(p2.cy - p1.cy);
++            if (x0 > W || y0 > H || x0 + w < 0 || y0 + h < 0) continue;
+             const isTagged = tagged.has(label);
+             if (isTagged) {
+-              ctx.fillStyle = 'rgba(0,255,65,0.08)';
+-              ctx.fillRect(nw.cx, nw.cy, w, h);
+-              ctx.strokeStyle = 'rgba(0,255,65,0.75)';
++              ctx.fillStyle = 'rgba(0,255,65,0.09)';
++              ctx.fillRect(x0, y0, w, h);
++              ctx.strokeStyle = 'rgba(0,255,65,0.8)';
+               ctx.lineWidth = 1.5;
+               ctx.setLineDash([4, 3]);
+             } else {
+-              ctx.strokeStyle = 'rgba(82,82,91,0.5)';
++              ctx.strokeStyle = 'rgba(82,82,91,0.55)';
+               ctx.lineWidth = 0.75;
+             }
+-            ctx.strokeRect(nw.cx, nw.cy, w, h);
++            ctx.strokeRect(x0, y0, w, h);
+             ctx.setLineDash([]);
+-            ctx.font = `${isTagged ? 'bold ' : ''}8px JetBrains Mono, monospace`;
+-            ctx.fillStyle = isTagged ? '#00FF41' : 'rgba(113,113,122,0.85)';
++            ctx.font = `${isTagged ? 'bold ' : ''}${fs}px ${MONO}`;
++            ctx.fillStyle = isTagged ? '#00FF41' : 'rgba(113,113,122,0.9)';
+             ctx.textAlign = 'left';
+-            ctx.fillText(label, nw.cx + 3, nw.cy + 10);
++            ctx.fillText(label, x0 + 3, y0 + fs + 2);
+           }
+         }
+       }
+ 
+       // ── Trajectory ──
+-      if (trajectory.length > 1) {
++      if (pf.layers.trail && P.trajectory.length > 1) {
+         ctx.beginPath();
+-        trajectory.forEach((pt, i) => {
+-          const { cx, cy } = toCanvas(pt.x, pt.y);
++        P.trajectory.forEach((pt, i) => {
++          const { cx, cy } = tf(pt.x, pt.y);
+           if (i === 0) ctx.moveTo(cx, cy);
+           else ctx.lineTo(cx, cy);
+         });
+-        ctx.strokeStyle = 'rgba(0,240,255,0.4)';
++        ctx.strokeStyle = 'rgba(0,240,255,0.45)';
+         ctx.lineWidth = 1.5;
+         ctx.setLineDash([3, 4]);
+         ctx.stroke();
+         ctx.setLineDash([]);
+       }
+ 
+-      // ── Survivors ── (hotspot area, then the original marker)
+-      survivors.forEach(surv => {
+-        if (surv.position.x === null || surv.position.y === null) return;
+-        const { cx, cy } = toCanvas(surv.position.x, surv.position.y);
+-        const pulse = 0.7 + 0.3 * Math.sin(frame * 0.06 + surv.id);
+-        const r = HOTSPOT_RADIUS_M / meta.resolution * scale;
+-        const heat = ctx.createRadialGradient(cx, cy, 0, cx, cy, r);
+-        heat.addColorStop(0, `rgba(255,0,60,${0.55 * pulse})`);
+-        heat.addColorStop(0.45, `rgba(255,85,0,${0.3 * pulse})`);
+-        heat.addColorStop(1, 'rgba(255,176,0,0)');
+-        ctx.beginPath();
+-        ctx.arc(cx, cy, r, 0, Math.PI * 2);
+-        ctx.fillStyle = heat;
+-        ctx.fill();
+-        ctx.beginPath();
+-        ctx.arc(cx, cy, 8 * pulse, 0, Math.PI * 2);
+-        ctx.fillStyle = `rgba(0,255,65,${0.12 * pulse})`;
+-        ctx.fill();
+-        ctx.beginPath();
+-        ctx.arc(cx, cy, 5, 0, Math.PI * 2);
+-        ctx.fillStyle = '#00FF41';
+-        ctx.fill();
+-        ctx.font = 'bold 8px JetBrains Mono, monospace';
+-        ctx.fillStyle = '#00FF41';
+-        ctx.textAlign = 'center';
+-        ctx.fillText(surv.gridLabel ? `S${surv.id} · ${surv.gridLabel}` : `S${surv.id}`, cx, cy - 10);
+-      });
++      // ── Survivors ── (hotspot area, then the marker)
++      if (pf.layers.survivors) {
++        P.survivors.forEach(surv => {
++          if (surv.position.x === null || surv.position.y === null) return;
++          const { cx, cy } = tf(surv.position.x, surv.position.y);
++          const pulse = 0.7 + 0.3 * Math.sin(ts * 0.0035 + surv.id);
++          const r = HOTSPOT_RADIUS_M * pxPerM;
++          const heat = ctx.createRadialGradient(cx, cy, 0, cx, cy, r);
++          heat.addColorStop(0, `rgba(255,0,60,${0.55 * pulse})`);
++          heat.addColorStop(0.45, `rgba(255,85,0,${0.3 * pulse})`);
++          heat.addColorStop(1, 'rgba(255,176,0,0)');
++          ctx.beginPath();
++          ctx.arc(cx, cy, r, 0, Math.PI * 2);
++          ctx.fillStyle = heat;
++          ctx.fill();
++          ctx.beginPath();
++          ctx.arc(cx, cy, 8 * pulse, 0, Math.PI * 2);
++          ctx.fillStyle = `rgba(0,255,65,${0.14 * pulse})`;
++          ctx.fill();
++          ctx.beginPath();
++          ctx.arc(cx, cy, 5, 0, Math.PI * 2);
++          ctx.fillStyle = '#00FF41';
++          ctx.fill();
++          ctx.strokeStyle = 'rgba(0,0,0,0.6)';
++          ctx.lineWidth = 1;
++          ctx.stroke();
++          ctx.font = `bold 9px ${MONO}`;
++          ctx.fillStyle = '#00FF41';
++          ctx.textAlign = 'center';
++          ctx.fillText(surv.gridLabel ? `S${surv.id} · ${surv.gridLabel}` : `S${surv.id}`, cx, cy - 10);
++        });
++      }
+ 
+       // ── Start/Exit marker ──
+       {
+-        const { cx, cy } = toCanvas(startPoint.x, startPoint.y);
+-        const pulse = 0.6 + 0.4 * Math.sin(frame * 0.05);
++        const { cx, cy } = tf(P.startPoint.x, P.startPoint.y);
++        const pulse = 0.6 + 0.4 * Math.sin(ts * 0.003);
+         ctx.beginPath();
+         ctx.arc(cx, cy, 10 * pulse, 0, Math.PI * 2);
+-        ctx.fillStyle = `rgba(255,176,0,${0.1 * pulse})`;
++        ctx.fillStyle = `rgba(255,176,0,${0.12 * pulse})`;
+         ctx.fill();
+         ctx.beginPath();
+         ctx.arc(cx, cy, 5, 0, Math.PI * 2);
+         ctx.fillStyle = '#FFB000';
+         ctx.fill();
+-        ctx.font = '7px JetBrains Mono, monospace';
++        ctx.font = `8px ${MONO}`;
+         ctx.fillStyle = '#FFB000';
+         ctx.textAlign = 'center';
+-        ctx.fillText(startLabel, cx, cy - 12);
++        ctx.fillText(P.startLabel, cx, cy - 12);
++      }
++
++      // ── Next waypoint ── ring + diamond, thin line from the drone, label with distance
++      const wp = P.nextWaypoint;
++      if (pf.layers.waypoint && wp && Number.isFinite(wp.x) && Number.isFinite(wp.y)) {
++        const w = tf(wp.x, wp.y);
++        const col = CELL_COLORS.waypoint;
++        if (P.droneX !== null && P.droneY !== null) {
++          const dp = tf(P.droneX, P.droneY);
++          ctx.beginPath();
++          ctx.moveTo(dp.cx, dp.cy);
++          ctx.lineTo(w.cx, w.cy);
++          ctx.strokeStyle = 'rgba(224,64,251,0.85)';
++          ctx.lineWidth = 1;
++          ctx.stroke();
++        }
++        const pulse = 0.5 + 0.5 * Math.sin(ts * 0.005);
++        ctx.beginPath();
++        ctx.arc(w.cx, w.cy, 9 + 4 * pulse, 0, Math.PI * 2);
++        ctx.strokeStyle = `rgba(224,64,251,${0.55 - 0.3 * pulse})`;
++        ctx.lineWidth = 1.5;
++        ctx.stroke();
++        ctx.beginPath();
++        ctx.moveTo(w.cx, w.cy - 7); ctx.lineTo(w.cx + 7, w.cy); ctx.lineTo(w.cx, w.cy + 7); ctx.lineTo(w.cx - 7, w.cy);
++        ctx.closePath();
++        ctx.fillStyle = col;
++        ctx.fill();
++        ctx.strokeStyle = '#09090B';
++        ctx.lineWidth = 1.25;
++        ctx.stroke();
++        const dist = P.droneX !== null && P.droneY !== null ? Math.hypot(wp.x - P.droneX, wp.y - P.droneY) : null;
++        const text = dist === null ? 'WP' : `WP ${dist.toFixed(1)} m`;
++        ctx.font = `bold 10px ${MONO}`;
++        const tw = ctx.measureText(text).width;
++        const lx = Math.min(Math.max(w.cx + 12, 4), W - tw - 12), ly = Math.min(Math.max(w.cy - 12, 14), H - 8);
++        ctx.fillStyle = 'rgba(9,9,11,0.82)';
++        ctx.fillRect(lx - 3, ly - 11, tw + 6, 14);
++        ctx.strokeStyle = 'rgba(224,64,251,0.7)';
++        ctx.lineWidth = 0.75;
++        ctx.strokeRect(lx - 3 + 0.5, ly - 11 + 0.5, tw + 5, 13);
++        ctx.fillStyle = col;
++        ctx.textAlign = 'left';
++        ctx.fillText(text, lx, ly);
+       }
+ 
+-      // ── Drone (Only drawn if telemetry coordinates exist) ──
+-      if (droneX !== null && droneY !== null) {
+-        // canvas y points down, world +Y points up: mirror the heading
+-        const yaw = -(droneYaw ?? 0);
+-        const { cx, cy } = toCanvas(droneX, droneY);
++      // ── Drone ── (only drawn if telemetry coordinates exist)
++      if (P.droneX !== null && P.droneY !== null) {
++        const hv = dirVec(Math.cos(P.droneYaw ?? 0), Math.sin(P.droneYaw ?? 0));
++        const yaw = Math.atan2(hv.y, hv.x);
++        const { cx, cy } = tf(P.droneX, P.droneY);
+         const armL = Math.max(8, scale * 0.6);
+         const angles = [yaw, yaw + Math.PI, yaw + Math.PI / 2, yaw - Math.PI / 2];
+ 
+-        // Drone shadow
+         ctx.beginPath();
+         ctx.arc(cx, cy, armL * 1.3, 0, Math.PI * 2);
+-        ctx.fillStyle = 'rgba(0,240,255,0.06)';
++        ctx.fillStyle = 'rgba(0,240,255,0.08)';
+         ctx.fill();
+-
+-        // Arms
+-        angles.forEach(a => {
++        angles.forEach(an => {
+           ctx.beginPath();
+           ctx.moveTo(cx, cy);
+-          ctx.lineTo(cx + Math.cos(a) * armL, cy + Math.sin(a) * armL);
++          ctx.lineTo(cx + Math.cos(an) * armL, cy + Math.sin(an) * armL);
+           ctx.strokeStyle = '#00F0FF';
+           ctx.lineWidth = 2;
+           ctx.stroke();
+         });
+-
+-        // Rotors
+-        angles.forEach(a => {
+-          const rx = cx + Math.cos(a) * armL;
+-          const ry = cy + Math.sin(a) * armL;
++        angles.forEach(an => {
+           ctx.beginPath();
+-          ctx.arc(rx, ry, armL * 0.35, 0, Math.PI * 2);
+-          ctx.strokeStyle = 'rgba(0,240,255,0.5)';
++          ctx.arc(cx + Math.cos(an) * armL, cy + Math.sin(an) * armL, armL * 0.35, 0, Math.PI * 2);
++          ctx.strokeStyle = 'rgba(0,240,255,0.55)';
+           ctx.lineWidth = 1.5;
+           ctx.stroke();
+         });
+-
+-        // Body
+         ctx.beginPath();
+         ctx.arc(cx, cy, 4, 0, Math.PI * 2);
+         ctx.fillStyle = '#00F0FF';
+@@ -384,8 +580,6 @@ export function OccupancyGridMap({
+         ctx.shadowBlur = 8;
+         ctx.fill();
+         ctx.shadowBlur = 0;
+-
+-        // Direction arrow
+         ctx.beginPath();
+         ctx.moveTo(cx + Math.cos(yaw) * 14, cy + Math.sin(yaw) * 14);
+         ctx.lineTo(cx + Math.cos(yaw + 2.6) * 8, cy + Math.sin(yaw + 2.6) * 8);
+@@ -395,69 +589,88 @@ export function OccupancyGridMap({
+         ctx.fill();
+       }
+ 
+-      // ── Scale bar ──
+-      {
+-        const barMeters = 2;
+-        const barPx = (barMeters / meta.resolution) * scale;
+-        const barX = offX + 10;
+-        const barY = offY + mH * scale + 8;
+-        ctx.beginPath();
+-        ctx.moveTo(barX, barY); ctx.lineTo(barX + barPx, barY);
+-        ctx.strokeStyle = '#A1A1AA'; ctx.lineWidth = 1.5; ctx.stroke();
+-        ctx.font = '8px JetBrains Mono, monospace';
+-        ctx.fillStyle = '#A1A1AA'; ctx.textAlign = 'left';
+-        ctx.fillText(`${barMeters}m`, barX + barPx + 4, barY + 4);
+-      }
+-
+-      // ── Coordinate axes ──
+-      {
+-        const org = toCanvas(0, 0);
+-        const xEnd = toCanvas(1.5, 0);
+-        const yEnd = toCanvas(0, 1.5);
++      // ── World axes ──
++      if (pf.layers.axes) {
++        const org = tf(0, 0), xe = tf(1.5, 0), ye = tf(0, 1.5);
+         ctx.lineWidth = 1.5;
+-        ctx.beginPath(); ctx.moveTo(org.cx, org.cy); ctx.lineTo(xEnd.cx, xEnd.cy);
++        ctx.beginPath(); ctx.moveTo(org.cx, org.cy); ctx.lineTo(xe.cx, xe.cy);
+         ctx.strokeStyle = '#FF003C'; ctx.stroke();
+-        ctx.beginPath(); ctx.moveTo(org.cx, org.cy); ctx.lineTo(yEnd.cx, yEnd.cy);
++        ctx.beginPath(); ctx.moveTo(org.cx, org.cy); ctx.lineTo(ye.cx, ye.cy);
+         ctx.strokeStyle = '#00FF41'; ctx.stroke();
+-        ctx.font = '7px JetBrains Mono, monospace';
+-        ctx.fillStyle = '#FF003C'; ctx.textAlign = 'left';
+-        ctx.fillText('+X', xEnd.cx + 2, xEnd.cy + 4);
+-        ctx.fillStyle = '#00FF41';
+-        ctx.fillText('+Y', yEnd.cx + 2, yEnd.cy + 4);
++        ctx.font = `8px ${MONO}`;
++        ctx.textAlign = 'left';
++        ctx.fillStyle = '#FF003C'; ctx.fillText('+X', xe.cx + 2, xe.cy + 4);
++        ctx.fillStyle = '#00FF41'; ctx.fillText('+Y', ye.cx + 2, ye.cy + 4);
+       }
+ 
+-      // ── Legend ──
+-      const legendItems = [
+-        { color: CELL_COLORS.occupied, label: 'WALL' },
+-        { color: CELL_COLORS.explored, label: 'EXPLORED' },
+-        { color: CELL_COLORS.free,     label: 'FREE' },
+-        { color: '#FFB000',            label: 'FRONTIER' },
+-        { color: CELL_COLORS.survivor, label: 'SURVIVOR' },
+-        { color: '#FF5500',            label: 'HOTSPOT' },
+-        { color: CELL_COLORS.drone,    label: 'DRONE' },
+-      ];
+-      const legX = W - 100;
+-      const legY = H - legendItems.length * 14 - 8;
+-      ctx.fillStyle = 'rgba(9,9,11,0.8)';
+-      ctx.fillRect(legX - 6, legY - 10, 100, legendItems.length * 14 + 14);
+-      legendItems.forEach((item, i) => {
+-        ctx.fillStyle = item.color;
+-        ctx.fillRect(legX, legY + i * 14, 8, 8);
+-        ctx.strokeStyle = '#71717A';   // black WALL / white FREE swatches stay visible
+-        ctx.lineWidth = 0.75;
+-        ctx.strokeRect(legX + 0.5, legY + i * 14 + 0.5, 7, 7);
+-        ctx.fillStyle = '#A1A1AA';
+-        ctx.font = '8px JetBrains Mono, monospace';
+-        ctx.textAlign = 'left';
+-        ctx.fillText(item.label, legX + 12, legY + i * 14 + 7);
+-      });
++      // ── Scale bar (bottom-left) ──
++      {
++        const meters = niceLength(80 / pxPerM);
++        const barPx = meters * pxPerM;
++        const bx = 14, by = H - 16;
++        ctx.beginPath();
++        ctx.moveTo(bx, by - 3); ctx.lineTo(bx, by); ctx.lineTo(bx + barPx, by); ctx.lineTo(bx + barPx, by - 3);
++        ctx.strokeStyle = '#D4D4D8'; ctx.lineWidth = 1.5; ctx.stroke();
++        ctx.font = `9px ${MONO}`;
++        ctx.fillStyle = '#D4D4D8'; ctx.textAlign = 'left';
++        ctx.fillText(`${meters} m`, bx + barPx + 5, by);
++      }
+ 
+-      animRef.current = requestAnimationFrame(draw);
++      // ── North arrow (below the toolbar, top-right) ──
++      {
++        const n = dirVec(0, 1);
++        const len = Math.hypot(n.x, n.y) || 1;
++        const ux = n.x / len, uy = n.y / len;
++        const nx0 = W - 26, ny0 = 112, r = 13;
++        ctx.beginPath();
++        ctx.arc(nx0, ny0, r + 3, 0, Math.PI * 2);
++        ctx.fillStyle = 'rgba(9,9,11,0.72)';
++        ctx.fill();
++        ctx.strokeStyle = 'rgba(63,63,70,0.9)';
++        ctx.lineWidth = 0.75;
++        ctx.stroke();
++        ctx.beginPath();
++        ctx.moveTo(nx0 + ux * r, ny0 + uy * r);
++        ctx.lineTo(nx0 - ux * r * 0.55 - uy * 5, ny0 - uy * r * 0.55 + ux * 5);
++        ctx.lineTo(nx0 - ux * r * 0.2, ny0 - uy * r * 0.2);
++        ctx.lineTo(nx0 - ux * r * 0.55 + uy * 5, ny0 - uy * r * 0.55 - ux * 5);
++        ctx.closePath();
++        ctx.fillStyle = '#FF003C';
++        ctx.fill();
++        ctx.font = `bold 9px ${MONO}`;
++        ctx.fillStyle = '#E4E4E7';
++        ctx.textAlign = 'center';
++        ctx.textBaseline = 'middle';
++        ctx.fillText('N', nx0 + ux * (r + 10), ny0 + uy * (r + 10));
++        ctx.textBaseline = 'alphabetic';
++      }
+     };
+ 
+-    animRef.current = requestAnimationFrame(draw);
+-    return () => { cancelAnimationFrame(animRef.current); ro.disconnect(); };
+-  }, [map, droneX, droneY, droneYaw, trajectory, survivors, grid, startPoint.x, startPoint.y, startLabel]);
++    const loop = (ts: number) => {
++      raf = requestAnimationFrame(loop);
++      const P = propsRef.current;
++      // Pulses (survivors, waypoint, start marker) run at ~15 fps; everything else only when
++      // something changed (telemetry, map, interaction).
++      const animate = ts - lastAnim > 66;
++      if (!dirty.current && !animate) return;
++      if (document.hidden) return;
++      dirty.current = false;
++      if (animate) lastAnim = ts;
++      if (P.map) draw(ts);
++    };
++    raf = requestAnimationFrame(loop);
++
++    return () => {
++      cancelAnimationFrame(raf);
++      ro.disconnect();
++      canvas.removeEventListener('pointerdown', onDown);
++      canvas.removeEventListener('pointermove', onMove);
++      canvas.removeEventListener('pointerup', onUp);
++      canvas.removeEventListener('pointercancel', onUp);
++      canvas.removeEventListener('wheel', onWheel);
++      canvas.removeEventListener('dblclick', resetView);
++    };
++  }, [hasMap, setZoom, resetView]);
+ 
+   if (!map) {
+     return (
+@@ -487,11 +700,69 @@ export function OccupancyGridMap({
+     );
+   }
+ 
++  const btn = 'flex items-center justify-center h-6 min-w-[24px] px-1 rounded border text-[10px] font-mono transition-colors';
++  const idle = { color: '#A1A1AA', borderColor: '#27272A', background: 'rgba(17,17,19,0.85)' };
++  const on = { color: '#00F0FF', borderColor: 'rgba(0,240,255,0.5)', background: 'rgba(0,240,255,0.1)' };
++
+   return (
+-    <canvas
+-      ref={canvasRef}
+-      className={`w-full h-full ${className}`}
+-      style={{ display: 'block' }}
+-    />
++    <div ref={wrapRef} className={`relative w-full h-full overflow-hidden ${className}`}>
++      <canvas ref={canvasRef} className="absolute inset-0 w-full h-full touch-none" style={{ display: 'block' }} />
++
++      <div className="absolute top-9 right-2 left-2 flex flex-wrap items-center justify-end gap-1 z-10 pointer-events-none [&>*]:pointer-events-auto">
++        <button type="button" className={btn} style={idle} title="Zoom out" onClick={() => setZoom(view.current.zoom / 1.4)}><Minus size={12} /></button>
++        <span className="text-[10px] font-mono text-muted w-9 text-center tabular-nums select-none">{zoomPct}%</span>
++        <button type="button" className={btn} style={idle} title="Zoom in" onClick={() => setZoom(view.current.zoom * 1.4)}><Plus size={12} /></button>
++        <button type="button" className={btn} style={idle} title="Reset view: zoom, pan, orientation (double-click the map)" onClick={resetView}><Maximize size={12} /></button>
++        <button type="button" className={btn} style={prefs.follow ? on : idle} title="Follow the drone"
++                onClick={() => { setPrefs(p => ({ ...p, follow: !p.follow })); dirty.current = true; }}>
++          <LocateFixed size={12} />
++        </button>
++        <button type="button" className={btn} style={prefs.rot ? on : idle}
++                title="Rotate the view 90 degrees (north arrow shows where north is)"
++                onClick={() => { setPrefs(p => ({ ...p, rot: (p.rot + 1) % 4 })); dirty.current = true; }}>
++          <RotateCw size={12} /><span className="ml-0.5 tabular-nums">{prefs.rot * 90}</span>
++        </button>
++        <button type="button" className={btn} style={prefs.mirror ? on : idle} title="Mirror the view left-right"
++                onClick={() => { setPrefs(p => ({ ...p, mirror: !p.mirror })); dirty.current = true; }}>
++          MIR
++        </button>
++        <button type="button" className={btn} style={layersOpen ? on : idle} title="Layers" onClick={() => setLayersOpen(o => !o)}>
++          <Layers size={12} />
++        </button>
++      </div>
++
++      {layersOpen && (
++        <div className="absolute top-[68px] right-2 z-20 rounded border p-2 flex flex-col gap-1"
++             style={{ background: 'rgba(17,17,19,0.96)', borderColor: '#3f3f46' }}>
++          {LAYER_LABELS.map(([k, label]) => (
++            <label key={k} className="flex items-center gap-2 text-[10px] font-mono text-muted cursor-pointer select-none">
++              <input type="checkbox" checked={prefs.layers[k]}
++                     onChange={() => { setPrefs(p => ({ ...p, layers: { ...p.layers, [k]: !p.layers[k] } })); dirty.current = true; }} />
++              {label}
++            </label>
++          ))}
++        </div>
++      )}
++
++      <div className="absolute bottom-2 right-2 z-10 rounded border select-none"
++           style={{ background: 'rgba(9,9,11,0.82)', borderColor: '#27272A' }}>
++        <button type="button" onClick={() => setLegendOpen(o => !o)}
++                className="flex items-center gap-1 w-full px-1.5 py-0.5 text-[9px] font-mono tracking-widest text-disabled hover:text-muted">
++          <Crosshair size={9} /> LEGEND {legendOpen ? '–' : '+'}
++        </button>
++        {legendOpen && (
++          <div className="grid grid-cols-2 gap-x-3 gap-y-0.5 px-1.5 pb-1.5">
++            {LEGEND.map(([color, label]) => (
++              <span key={label} className="flex items-center gap-1 text-[9px] font-mono text-muted">
++                <span className="inline-block w-2 h-2 rounded-[2px]" style={{ background: color, border: '1px solid #71717A' }} />
++                {label}
++              </span>
++            ))}
++          </div>
++        )}
++      </div>
++    </div>
+   );
+ }
++
++export const OccupancyGridMap = memo(OccupancyGridMapImpl);
+diff --git a/catkin_ws/src/nidar_gcs/frontend/src/components/shared/EventTimeline.tsx b/catkin_ws/src/nidar_gcs/frontend/src/components/shared/EventTimeline.tsx
+new file mode 100644
+index 0000000..73d8784
+--- /dev/null
++++ b/catkin_ws/src/nidar_gcs/frontend/src/components/shared/EventTimeline.tsx
+@@ -0,0 +1,169 @@
++import { memo, useEffect, useMemo, useRef, useState } from 'react';
++import { Pause, Play, Search, X } from 'lucide-react';
++import type { MissionEvent } from '@/types';
++
++type Level = MissionEvent['level'];
++
++const LEVELS: { id: Level; label: string; color: string }[] = [
++  { id: 'INFO',    label: 'INFO',  color: '#A1A1AA' },
++  { id: 'SUCCESS', label: 'OK',    color: '#00FF41' },
++  { id: 'WARN',    label: 'WARN',  color: '#FFB000' },
++  { id: 'ERROR',   label: 'ERROR', color: '#FF003C' },
++];
++const LEVEL_COLOR: Record<string, string> = Object.fromEntries(LEVELS.map(l => [l.id, l.color]));
++const LEVEL_RANK: Record<string, number> = { INFO: 0, SUCCESS: 1, WARN: 2, ERROR: 3 };
++
++/** Rows shown before "show more" (the store keeps the last 200 events). */
++const PAGE = 80;
++/** A repeat merges into an earlier row only if that row is among the newest this many rows, so
++ *  two alternating floods (WALL CLOSE / CLEARANCE_PUSH) each collapse into one row. */
++const MERGE_WINDOW = 8;
++
++interface Row {
++  key: string;
++  level: Level;
++  count: number;
++  last: MissionEvent;
++  firstTs: number;
++}
++
++/** Message with every number replaced, so "WALL CLOSE 0.38 M (HARD 0.30 M)" and
++ *  "WALL CLOSE 0.41 M (HARD 0.30 M)" are the same message. */
++const messageKey = (m: string) => m.replace(/-?\d+(\.\d+)?/g, '#').replace(/\s+/g, ' ').trim();
++
++/** Events arrive newest first (the store prepends). Rows are returned newest first as well. */
++export function collapseEvents(events: MissionEvent[]): Row[] {
++  const rows: Row[] = [];
++  for (let i = events.length - 1; i >= 0; i--) {          // oldest -> newest
++    const e = events[i];
++    const key = messageKey(e.message);
++    let hit: Row | undefined;
++    for (let j = rows.length - 1; j >= 0 && j >= rows.length - MERGE_WINDOW; j--) {
++      if (rows[j].key === key) { hit = rows[j]; break; }
++    }
++    if (hit) {
++      hit.count += 1;
++      hit.last = e;
++      if ((LEVEL_RANK[e.level] ?? 0) > (LEVEL_RANK[hit.level] ?? 0)) hit.level = e.level;
++      // a merged row moves to the newest position so the list stays in order of last occurrence
++      rows.splice(rows.indexOf(hit), 1);
++      rows.push(hit);
++    } else {
++      rows.push({ key, level: e.level, count: 1, last: e, firstTs: e.timestamp });
++    }
++  }
++  return rows.reverse();
++}
++
++const hms = (t: number) => {
++  const d = new Date(t);
++  const p = (n: number) => String(n).padStart(2, '0');
++  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
++};
++
++const EventRow = memo(function EventRow({ row }: { row: Row }) {
++  const color = LEVEL_COLOR[row.level] ?? '#A1A1AA';
++  return (
++    <div className="flex items-start gap-2 py-1 px-1 border-b" style={{ borderColor: '#1c1c1f' }}
++         title={row.count > 1 ? `${row.count} similar messages, ${hms(row.firstTs)} to ${hms(row.last.timestamp)}` : undefined}>
++      <span className="w-[3px] self-stretch rounded-sm flex-shrink-0" style={{ background: color, opacity: row.level === 'INFO' ? 0.35 : 0.9 }} />
++      <span className="text-[10px] font-mono text-disabled flex-shrink-0 pt-px tabular-nums">{hms(row.last.timestamp)}</span>
++      <span className="text-[11px] font-mono leading-snug flex-1 min-w-0 break-words" style={{ color }}>
++        {row.last.message}
++      </span>
++      {row.count > 1 && (
++        <span className="text-[10px] font-mono font-semibold flex-shrink-0 px-1.5 rounded tabular-nums"
++              style={{ color, background: `${color}22` }}>
++          ×{row.count}
++        </span>
++      )}
++    </div>
++  );
++});
++
++interface EventTimelineProps {
++  events: MissionEvent[];
++  maxHeight?: string;
++}
++
++export function EventTimeline({ events, maxHeight = '200px' }: EventTimelineProps) {
++  const [enabled, setEnabled] = useState<Record<string, boolean>>({ INFO: true, SUCCESS: true, WARN: true, ERROR: true });
++  const [query, setQuery] = useState('');
++  const [paused, setPaused] = useState(false);
++  const [limit, setLimit] = useState(PAGE);
++  const scroller = useRef<HTMLDivElement>(null);
++
++  const counts = useMemo(() => {
++    const c: Record<string, number> = { INFO: 0, SUCCESS: 0, WARN: 0, ERROR: 0 };
++    for (const e of events) c[e.level] = (c[e.level] ?? 0) + 1;
++    return c;
++  }, [events]);
++
++  const rows = useMemo(() => {
++    const q = query.trim().toLowerCase();
++    const filtered = events.filter(e => enabled[e.level] !== false && (!q || e.message.toLowerCase().includes(q)));
++    return collapseEvents(filtered);
++  }, [events, enabled, query]);
++
++  // Newest first: "live" means pinned to the top. While paused the list is left where it is.
++  const newest = rows.length ? rows[0].last.id + rows[0].count : '';
++  useEffect(() => {
++    if (!paused && scroller.current) scroller.current.scrollTop = 0;
++  }, [newest, paused]);
++
++  const shown = rows.slice(0, limit);
++
++  return (
++    <div className="flex flex-col h-full min-h-0" style={{ maxHeight }}>
++      <div className="flex items-center gap-1.5 px-1 py-1.5 border-b flex-shrink-0 flex-wrap" style={{ borderColor: '#27272A' }}>
++        {LEVELS.map(l => (
++          <button key={l.id} type="button"
++                  onClick={() => setEnabled(s => ({ ...s, [l.id]: !s[l.id] }))}
++                  className="text-[9px] font-mono tracking-wider px-1.5 py-0.5 rounded border transition-colors tabular-nums"
++                  style={enabled[l.id]
++                    ? { color: l.color, borderColor: `${l.color}66`, background: `${l.color}14` }
++                    : { color: '#52525B', borderColor: '#27272A', background: 'transparent' }}
++                  aria-pressed={enabled[l.id]}>
++            {l.label} {counts[l.id] ?? 0}
++          </button>
++        ))}
++        <div className="flex items-center gap-1 flex-1 min-w-[90px] max-w-[220px] ml-1 px-1.5 rounded border" style={{ borderColor: '#27272A', background: '#0c0c0e' }}>
++          <Search size={10} className="text-disabled flex-shrink-0" />
++          <input value={query} onChange={e => setQuery(e.target.value)} placeholder="search"
++                 className="bg-transparent outline-none text-[10px] font-mono text-text py-0.5 w-full min-w-0" />
++          {query && (
++            <button type="button" onClick={() => setQuery('')} aria-label="clear search" className="text-disabled hover:text-text">
++              <X size={10} />
++            </button>
++          )}
++        </div>
++        <button type="button" onClick={() => setPaused(p => !p)}
++                className="ml-auto flex items-center gap-1 text-[9px] font-mono tracking-wider px-1.5 py-0.5 rounded border"
++                style={paused
++                  ? { color: '#FFB000', borderColor: '#FFB00066', background: '#FFB00014' }
++                  : { color: '#A1A1AA', borderColor: '#27272A' }}
++                title={paused ? 'Resume following the newest events' : 'Stop jumping to the newest events'}>
++          {paused ? <Play size={9} /> : <Pause size={9} />}
++          {paused ? 'PAUSED' : 'LIVE'}
++        </button>
++      </div>
++      <div ref={scroller} className="overflow-y-auto flex-1 min-h-0" style={{ scrollbarWidth: 'thin' }}>
++        {rows.length === 0 ? (
++          <div className="text-[10px] font-mono text-disabled text-center py-4 tracking-wider">
++            {events.length === 0 ? 'AWAITING EVENTS' : 'NO EVENTS MATCH THE FILTER'}
++          </div>
++        ) : (
++          <div className="flex flex-col">
++            {shown.map(r => <EventRow key={r.key + r.firstTs} row={r} />)}
++            {rows.length > shown.length && (
++              <button type="button" onClick={() => setLimit(l => l + PAGE)}
++                      className="text-[10px] font-mono text-muted hover:text-text py-1.5 tracking-wider">
++                SHOW {Math.min(PAGE, rows.length - shown.length)} MORE ({rows.length - shown.length} hidden)
++              </button>
++            )}
++          </div>
++        )}
++      </div>
++    </div>
++  );
++}
+diff --git a/catkin_ws/src/nidar_gcs/frontend/src/components/shared/WallClearancePanel.tsx b/catkin_ws/src/nidar_gcs/frontend/src/components/shared/WallClearancePanel.tsx
+index 753f07c..774a018 100644
+--- a/catkin_ws/src/nidar_gcs/frontend/src/components/shared/WallClearancePanel.tsx
++++ b/catkin_ws/src/nidar_gcs/frontend/src/components/shared/WallClearancePanel.tsx
+@@ -14,7 +14,7 @@ const GREEN = '#00FF41';
+ const AMBER = '#FFB000';
+ const RED = '#FF003C';
+ const CYAN = '#00F0FF';
+-const DIM = '#52525B';
++const DIM = '#71717A';
+ 
+ function distColor(d: number, hard: number, slow: number): string {
+   return d > slow ? GREEN : d >= hard ? AMBER : RED;
+@@ -34,9 +34,9 @@ function wedge(i: number): string {
+ function Chip({ label, on, color }: { label: string; on: boolean; color: string }) {
+   return (
+     <span
+-      className="text-[8px] font-mono tracking-wider uppercase px-1.5 py-0.5"
++      className="text-[9px] font-mono tracking-wider uppercase px-1.5 py-0.5 rounded-sm"
+       style={on
+-        ? { color, border: `1px solid ${color}`, background: 'rgba(255,255,255,0.04)' }
++        ? { color, border: `1px solid ${color}`, background: `${color}1f`, fontWeight: 600 }
+         : { color: DIM, border: '1px solid #27272A' }}
+     >
+       {label}
+@@ -76,12 +76,12 @@ export function WallClearancePanel({ clearance: c, minD }: Props) {
+         <div className="flex items-center justify-between">
+           <div>
+             <div className="flex items-baseline gap-1">
+-              <span className="text-[28px] leading-none font-mono font-bold" style={{ color: col }}>
++              <span className="text-[30px] leading-none font-mono font-bold tabular-nums" style={{ color: col, textShadow: d !== null ? `0 0 10px ${col}55` : undefined }}>
+                 {d !== null ? d.toFixed(2) : '--'}
+               </span>
+               {d !== null && <span className="text-[10px] font-mono text-muted">m</span>}
+             </div>
+-            <div className="text-[8px] font-mono text-disabled uppercase tracking-wider mt-1">
++            <div className="text-[9px] font-mono text-muted uppercase tracking-wider mt-1">
+               {d !== null
+                 ? `NEAREST WALL${bearing !== null ? `  ${bearing >= 0 ? '+' : ''}${Math.round(bearing)}°` : ''}`
+                 : c ? 'NO WALL IN RANGE' : 'NO DATA'}
+@@ -93,14 +93,14 @@ export function WallClearancePanel({ clearance: c, minD }: Props) {
+                 <line x1="0" y1="0" x2="0" y2="4" stroke="#E4E4E7" strokeWidth="1.4" opacity="0.55" />
+               </pattern>
+             </defs>
+-            <circle cx={CX} cy={CY} r={R1} fill="none" stroke="#27272A" strokeWidth="0.5" />
++            <circle cx={CX} cy={CY} r={R1 + 1.5} fill="none" stroke="#3f3f46" strokeWidth="0.6" />
+             {Array.from({ length: 12 }, (_, i) => {
+               const v = sec ? sec[i] : null;
+-              const fill = v === null || v === undefined ? '#18181B' : distColor(v, hard, slow);
++              const fill = v === null || v === undefined ? '#212125' : distColor(v, hard, slow);
+               const fromMem = !!(sec && mem[i]);
+               return (
+                 <g key={i}>
+-                  <path d={wedge(i)} fill={fill} fillOpacity={v === null || v === undefined ? 1 : 0.55}
++                  <path d={wedge(i)} fill={fill} fillOpacity={v === null || v === undefined ? 1 : 0.85}
+                         stroke="#0A0A0B" strokeWidth="0.8" />
+                   {fromMem && <path d={wedge(i)} fill="url(#wc-mem)" stroke={CYAN} strokeWidth="0.8" strokeDasharray="2 1.5" />}
+                 </g>
+@@ -133,7 +133,7 @@ export function WallClearancePanel({ clearance: c, minD }: Props) {
+             color={minD !== null ? distColor(minD, hard, slow) : '#E4E4E7'}
+           />
+         </div>
+-        <p className="text-[8px] font-mono text-disabled leading-snug">
++        <p className="text-[9px] font-mono text-disabled leading-snug">
+           HARD {hard.toFixed(2)} m · SLOW {slow.toFixed(2)} m{sec && mem.some(Boolean) ? ' · HATCHED = REAR MEMORY' : ''}
+         </p>
+       </div>
+diff --git a/catkin_ws/src/nidar_gcs/frontend/src/components/shared/index.tsx b/catkin_ws/src/nidar_gcs/frontend/src/components/shared/index.tsx
+index 851dee0..fc8fd03 100644
+--- a/catkin_ws/src/nidar_gcs/frontend/src/components/shared/index.tsx
++++ b/catkin_ws/src/nidar_gcs/frontend/src/components/shared/index.tsx
+@@ -11,10 +11,10 @@ export function statusColor(status: SubsystemStatus): string {
+     case 'READY':
+       return '#00FF41';
+     case 'DEGRADED':
+-      return '#FF5500';
++      return '#FFB000';       // warn
+     case 'OFFLINE':
+     case 'UNKNOWN':
+-      return '#FF003C';
++      return '#FF003C';       // critical
+     default:
+       return '#A1A1AA';
+   }
+@@ -47,11 +47,11 @@ interface SystemHealthRowProps {
+ export function SystemHealthRow({ subsystem }: SystemHealthRowProps) {
+   const color = statusColor(subsystem.status);
+   return (
+-    <div className="flex items-center justify-between py-1.5 border-b last:border-b-0" style={{ borderColor: '#27272A' }}>
++    <div className="flex items-center justify-between py-1.5 border-b last:border-b-0" style={{ borderColor: '#1c1c1f' }}>
+       <span className="text-[10px] font-mono tracking-widest uppercase text-muted">{subsystem.name}</span>
+       <div className="flex items-center gap-2">
+         <span className={`status-dot ${statusDotClass(subsystem.status)}`} />
+-        <span className="text-[10px] font-mono tracking-wider" style={{ color }}>
++        <span className="text-[10px] font-mono tracking-wider font-medium" style={{ color }}>
+           {subsystem.status}
+         </span>
+       </div>
+@@ -69,15 +69,15 @@ interface TelemetryValueProps {
+   highlighted?: boolean;
+ }
+ 
+-export function TelemetryValue({ label, value, unit, color = '#E4E4E7', highlighted }: TelemetryValueProps) {
++export function TelemetryValue({ label, value, unit, color = '#F4F4F5', highlighted }: TelemetryValueProps) {
+   return (
+     <div
+       className="flex items-center justify-between py-1"
+       style={highlighted ? { background: 'rgba(0,240,255,0.04)', padding: '3px 6px', margin: '0 -6px' } : undefined}
+     >
+       <span className="text-[10px] font-mono tracking-widest text-muted uppercase">{label}</span>
+-      <span className="text-[11px] font-mono font-medium" style={{ color }}>
+-        {value}{unit && <span className="text-muted ml-1 text-[9px]">{unit}</span>}
++      <span className="text-[12px] font-mono font-medium tabular-nums" style={{ color }}>
++        {value}{unit && <span className="text-muted ml-1 text-[10px] font-normal">{unit}</span>}
+       </span>
+     </div>
+   );
+@@ -94,14 +94,17 @@ interface PanelHeaderProps {
+ export function PanelHeader({ title, accent, right }: PanelHeaderProps) {
+   return (
+     <div
+-      className="flex items-center justify-between px-3 py-2 border-b"
+-      style={{ borderColor: '#27272A', background: '#111113' }}
++      className="flex items-center justify-between px-3 py-1.5 border-b"
++      style={{ borderColor: '#27272A', background: 'linear-gradient(180deg, #151517 0%, #111113 100%)' }}
+     >
+-      <span
+-        className="text-[9px] font-mono tracking-[0.2em] uppercase font-semibold"
+-        style={{ color: accent || '#A1A1AA' }}
+-      >
+-        {title}
++      <span className="flex items-center gap-2">
++        <span className="inline-block w-[3px] h-3 rounded-sm" style={{ background: accent || '#52525B', opacity: accent ? 0.9 : 0.6 }} />
++        <span
++          className="text-[10px] font-mono tracking-[0.18em] uppercase font-semibold"
++          style={{ color: accent || '#A1A1AA' }}
++        >
++          {title}
++        </span>
+       </span>
+       {right}
+     </div>
+@@ -160,52 +163,8 @@ export function MissionStateTracker({ phases, current: _current }: MissionStateT
+ }
+ 
+ // ─── EventTimeline ─────────────────────────────────────────────
+-
+-import type { MissionEvent } from '@/types';
+-
+-interface EventTimelineProps {
+-  events: MissionEvent[];
+-  maxHeight?: string;
+-}
+-
+-const levelColor = (level: MissionEvent['level']) => {
+-  switch (level) {
+-    case 'SUCCESS': return '#00FF41';
+-    case 'WARN':    return '#FF5500';
+-    case 'ERROR':   return '#FF003C';
+-    default:        return '#A1A1AA';
+-  }
+-};
+-
+-export function EventTimeline({ events, maxHeight = '200px' }: EventTimelineProps) {
+-  return (
+-    <div
+-      className="overflow-y-auto"
+-      style={{ maxHeight, scrollbarWidth: 'thin' }}
+-    >
+-      {events.length === 0 ? (
+-        <div className="text-[10px] font-mono text-disabled text-center py-4 tracking-wider">
+-          AWAITING EVENTS
+-        </div>
+-      ) : (
+-        <div className="flex flex-col">
+-          {events.map(evt => {
+-            const d = new Date(evt.timestamp);
+-            const ts = `${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}:${String(d.getSeconds()).padStart(2,'0')}`;
+-            return (
+-              <div key={evt.id} className="flex gap-3 py-1.5 border-b last:border-b-0" style={{ borderColor: '#1c1c1e' }}>
+-                <span className="text-[9px] font-mono text-disabled flex-shrink-0 pt-0.5">{ts}</span>
+-                <span className="text-[10px] font-mono leading-snug" style={{ color: levelColor(evt.level) }}>
+-                  {evt.message}
+-                </span>
+-              </div>
+-            );
+-          })}
+-        </div>
+-      )}
+-    </div>
+-  );
+-}
++// Lives in ./EventTimeline.tsx (collapse of repeats, severity filter, search, live/pause).
++export { EventTimeline } from './EventTimeline';
+ 
+ // ─── BatteryBar ───────────────────────────────────────────────
+ 
+@@ -217,7 +176,7 @@ interface BatteryBarProps {
+ 
+ export function BatteryBar({ percentage, voltage, current }: BatteryBarProps) {
+   const isAvailable = percentage !== null && !isNaN(percentage);
+-  const color = !isAvailable ? '#52525B' : percentage > 50 ? '#00FF41' : percentage > 20 ? '#FF5500' : '#FF003C';
++  const color = !isAvailable ? '#52525B' : percentage > 50 ? '#00FF41' : percentage > 20 ? '#FFB000' : '#FF003C';
+   const pctStr = isAvailable ? `${percentage.toFixed(0)}%` : '--';
+   const voltStr = voltage !== null && !isNaN(voltage) ? `${voltage.toFixed(1)} V` : '-- V';
+   const currStr = current !== null && current !== undefined && !isNaN(current) ? `${current.toFixed(1)} A` : '-- A';
+@@ -226,7 +185,7 @@ export function BatteryBar({ percentage, voltage, current }: BatteryBarProps) {
+     <div className="flex flex-col gap-1">
+       <div className="flex items-center justify-between">
+         <span className="text-[10px] font-mono tracking-widest text-muted uppercase">BATTERY</span>
+-        <span className="text-[11px] font-mono font-bold" style={{ color }}>
++        <span className="text-[13px] font-mono font-bold tabular-nums" style={{ color }}>
+           {pctStr}
+         </span>
+       </div>
+@@ -237,8 +196,8 @@ export function BatteryBar({ percentage, voltage, current }: BatteryBarProps) {
+         />
+       </div>
+       <div className="flex gap-3">
+-        <span className="text-[9px] font-mono text-disabled">{voltStr}</span>
+-        <span className="text-[9px] font-mono text-disabled">{currStr}</span>
++        <span className="text-[10px] font-mono text-muted tabular-nums">{voltStr}</span>
++        <span className="text-[10px] font-mono text-muted tabular-nums">{currStr}</span>
+       </div>
+     </div>
+   );
+@@ -264,7 +223,7 @@ export function TopBarBadge({ label, value, color, dot, dotStatus }: TopBarBadge
+       <div className="flex flex-col">
+         <span className="text-[8px] font-mono tracking-[0.2em] text-disabled uppercase">{label}</span>
+         <span
+-          className="text-[10px] font-mono tracking-wider font-medium uppercase"
++          className="text-[11px] font-mono tracking-wider font-semibold uppercase tabular-nums"
+           style={{ color: color || '#E4E4E7' }}
+         >
+           {value}
+diff --git a/catkin_ws/src/nidar_gcs/frontend/src/hooks/useSimulationBackend.ts b/catkin_ws/src/nidar_gcs/frontend/src/hooks/useSimulationBackend.ts
+index 9ec74db..af7c2fe 100644
+--- a/catkin_ws/src/nidar_gcs/frontend/src/hooks/useSimulationBackend.ts
++++ b/catkin_ws/src/nidar_gcs/frontend/src/hooks/useSimulationBackend.ts
+@@ -3,7 +3,7 @@ import { useSimulationStore, type ArenaInfo } from '@/store';
+ import { ManagedWebSocket } from '@/services/websocket';
+ import type {
+   AutonomyInfo, DroneState, MissionEvent, MissionPhase, MissionState, OccupancyGridMeta,
+-  SimulationState, Survivor, SystemHealth, WallClearance,
++  NextWaypoint, SimulationState, Survivor, SystemHealth, WallClearance,
+ } from '@/types';
+ 
+ import { API_BASE, WS_BASE } from '@/services/apiBase';
+@@ -19,6 +19,7 @@ interface TelemetryPayload {
+   autonomy?: AutonomyInfo;
+   survivors?: Survivor[];
+   clearance?: WallClearance | null;
++  next_waypoint?: NextWaypoint | null;
+   sim?: {
+     state: SimulationState;
+     scenario?: string;
+@@ -97,6 +98,7 @@ export function useSimulationBackend() {
+       if (p.survivors) s.setSurvivors(p.survivors);
+       if (p.mission_phases) s.setMissionPhases(p.mission_phases);
+       s.setClearance(p.clearance);
++      s.setNextWaypoint(p.next_waypoint);
+       if (p.sim) {
+         const st = p.sim.state;
+         // A new run (or a reset) starts a fresh flown path.
+@@ -155,6 +157,7 @@ export function useSimulationBackend() {
+       s.setSimConfig({ gazeboConnected: false, px4SitlConnected: false, ros2Connected: false });
+       s.setDrone({ connectionStatus: 'DISCONNECTED' });
+       s.setClearance(null);
++      s.setNextWaypoint(null);
+       s.addEvent({
+         id: `ui-${Date.now()}`, timestamp: Date.now(), level: 'ERROR',
+         message: 'GCS BACKEND UNREACHABLE — start it with catkin_ws/src/nidar_gcs/scripts/start_gcs.sh',
+diff --git a/catkin_ws/src/nidar_gcs/frontend/src/pages/Simulation/index.tsx b/catkin_ws/src/nidar_gcs/frontend/src/pages/Simulation/index.tsx
+index f1e8bb7..dfff8eb 100644
+--- a/catkin_ws/src/nidar_gcs/frontend/src/pages/Simulation/index.tsx
++++ b/catkin_ws/src/nidar_gcs/frontend/src/pages/Simulation/index.tsx
+@@ -1,4 +1,4 @@
+-import { useState, useRef } from 'react';
++import { memo, useEffect, useState, useRef } from 'react';
+ import { useNavigate } from 'react-router-dom';
+ import {
+   ChevronLeft, Play, Pause, RotateCcw, FastForward, Layers, Monitor, ShieldAlert,
+@@ -24,7 +24,7 @@ const SCENARIOS = ['scenario_01', 'scenario_02', 'scenario_03', 'scenario_04'];
+ // (scripts/test_takeoff.sh), pauses Gazebo physics, or stops every simulation process.
+ const simProvider = new SimulationProvider(SIM_API_BASE);
+ 
+-function SimControls() {
++const SimControls = memo(function SimControls() {
+   const scenario    = useSimulationStore(s => s.simConfig.scenario);
+   const simState    = useSimulationStore(s => s.simConfig.state);
+   const setSimConfig = useSimulationStore(s => s.setSimConfig);
+@@ -33,7 +33,7 @@ function SimControls() {
+ 
+   const handleStart = () => { void simProvider.sendSimControl('start', { scenario }); };
+   const handlePause = () => { void simProvider.sendSimControl('pause'); };
+-  const handleReset = () => { void simProvider.sendSimControl('reset'); };
++  const handleStop = () => { void simProvider.sendSimControl('reset'); };
+ 
+   // Emergency abort (brief §4, §10): same two-press confirm as the Hardware page's button.
+   // Confirmed abort commands PX4 AUTO.LAND through the backend.
+@@ -60,6 +60,24 @@ function SimControls() {
+     setAbortArmed(false);
+     void simProvider.triggerAbort();
+   };
++  // RESET stops every simulation process. While a mission is running it needs a second press
++  // within 4 s (same pattern as the abort); with nothing running it resets at once.
++  const [resetArmed, setResetArmed] = useState(false);
++  const resetTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
++  useEffect(() => () => clearTimeout(resetTimerRef.current), []);
++  const missionRunning = (simState === 'RUNNING' || simState === 'PAUSED' || simState === 'STARTING')
++    && missionState !== 'IDLE' && missionState !== 'COMPLETE';
++  const handleReset = () => {
++    if (!missionRunning) { handleStop(); return; }
++    if (!resetArmed) {
++      setResetArmed(true);
++      resetTimerRef.current = setTimeout(() => setResetArmed(false), 4000);
++      return;
++    }
++    clearTimeout(resetTimerRef.current);
++    setResetArmed(false);
++    handleStop();
++  };
+   const cycleSpeed = () => {
+     const speeds = [0.5, 1, 2, 4];
+     const idx = speeds.indexOf(speed);
+@@ -114,9 +132,12 @@ function SimControls() {
+         <button
+           onClick={handleReset}
+           className={`${btnBase} hover:text-red`}
+-          style={{ color: '#FF003C', borderColor: '#27272A', background: 'transparent', borderLeft: 'none' }}
++          title={missionRunning ? 'A mission is running: press twice to stop and reset' : 'Stop every simulation process'}
++          style={resetArmed
++            ? { color: '#09090B', borderColor: '#FF003C', background: '#FF003C', borderLeft: 'none' }
++            : { color: '#FF003C', borderColor: '#27272A', background: 'transparent', borderLeft: 'none' }}
+         >
+-          <RotateCcw size={9} />RESET
++          <RotateCcw size={9} />{resetArmed ? 'CONFIRM RESET — MISSION RUNNING' : 'RESET'}
+         </button>
+         <button
+           onClick={handleAbortPress}
+@@ -140,183 +161,239 @@ function SimControls() {
+       </div>
+     </div>
+   );
+-}
++});
+ 
+ // ─── Telemetry panel ──────────────────────────────────────────
++// Every block subscribes to its own few fields and is memoised, so a 10 Hz position update
++// re-renders the POSITION rows only, not the whole sidebar (health list, survivors, tracker).
+ 
+-function SimTelemetry() {
+-  // Use granular primitive selectors to avoid object reference churn
+-  const px = useSimulationStore(s => s.drone.position.x);
+-  const py = useSimulationStore(s => s.drone.position.y);
+-  const pz = useSimulationStore(s => s.drone.position.z);
+-  const vx = useSimulationStore(s => s.drone.velocity.x);
+-  const vy = useSimulationStore(s => s.drone.velocity.y);
+-  const vz = useSimulationStore(s => s.drone.velocity.z);
+-  const roll  = useSimulationStore(s => s.drone.attitude.roll);
+-  const pitch = useSimulationStore(s => s.drone.attitude.pitch);
+-  const yaw   = useSimulationStore(s => s.drone.attitude.yaw);
+-  const batPct = useSimulationStore(s => s.drone.battery.percentage);
+-  const batV   = useSimulationStore(s => s.drone.battery.voltage);
+-  const batA   = useSimulationStore(s => s.drone.battery.current);
+-  const mode   = useSimulationStore(s => s.drone.mode);
++const BORDER = { borderBottom: '1px solid #27272A' } as const;
++const fmt = (v: number | null, d: number) => (v !== null ? v.toFixed(d) : '--');
++const deg = (v: number | null) => (v !== null ? (v * 180 / Math.PI).toFixed(1) : '--');
+ 
++const MissionPanel = memo(function MissionPanel() {
+   const missionState  = useSimulationStore(s => s.missionState);
+   const missionPhases = useSimulationStore(s => s.missionPhases);
+-  const clearance    = useSimulationStore(s => s.clearance);
+-  const clearanceMin = useSimulationStore(s => s.clearanceMin);
+   const missionTimer  = useSimulationStore(s => s.missionTimer);
+-  const health        = useSimulationStore(s => s.health);
+-  const autonomy      = useSimulationStore(s => s.autonomy);
+-  const scenario      = useSimulationStore(s => s.simConfig.scenario);
+-  const survivors     = useSimulationStore(s => s.survivors);
+-
+   const mins = Math.floor(missionTimer / 60).toString().padStart(2, '0');
+   const secs = (missionTimer % 60).toString().padStart(2, '0');
+-
+   return (
+-    <div className="flex flex-col h-full overflow-y-auto" style={{ scrollbarWidth: 'thin' }}>
+-      {/* Mission */}
+-      <div style={{ borderBottom: '1px solid #27272A' }}>
+-        <PanelHeader title="MISSION" accent="#FFB000" />
+-        <div className="px-3 py-2">
+-          <TelemetryValue label="STATE"   value={missionState} color="#FFB000" />
+-          <TelemetryValue label="ELAPSED" value={`${mins}:${secs}`} color="#00F0FF" />
+-        </div>
+-        <div className="px-3 pb-3">
+-          <MissionStateTracker phases={missionPhases} current={missionState} />
+-        </div>
++    <div style={BORDER}>
++      <PanelHeader title="MISSION" accent="#FFB000" />
++      <div className="px-3 py-2">
++        <TelemetryValue label="STATE"   value={missionState} color="#FFB000" />
++        <TelemetryValue label="ELAPSED" value={`${mins}:${secs}`} color="#00F0FF" />
++      </div>
++      <div className="px-3 pb-3">
++        <MissionStateTracker phases={missionPhases} current={missionState} />
+       </div>
++    </div>
++  );
++});
+ 
+-      {/* Survivors — grid box and position of every tagged survivor (brief §1, §6).
+-          Entry styling is the Hardware page's SurvivorPanel. */}
+-      <div style={{ borderBottom: '1px solid #27272A' }}>
+-        <PanelHeader
+-          title="SURVIVORS"
+-          accent="#00FF41"
+-          right={
+-            <div className="flex items-center gap-1 text-[10px] font-mono" style={{ color: '#00FF41' }}>
+-              <span className="font-bold">{String(survivors.length).padStart(2, '0')}</span>
+-              <span className="text-muted"> / 06</span>
+-            </div>
+-          }
+-        />
+-        {survivors.length === 0 ? (
+-          <div className="flex items-center justify-center h-12 text-[10px] font-mono text-disabled uppercase tracking-wider">
+-            NO SURVIVORS DETECTED
++/** Survivors: grid box and position of every tagged survivor (brief §1, §6). Entry styling is
++ *  the Hardware page's SurvivorPanel. */
++const SurvivorsPanel = memo(function SurvivorsPanel() {
++  const survivors = useSimulationStore(s => s.survivors);
++  return (
++    <div style={BORDER}>
++      <PanelHeader
++        title="SURVIVORS"
++        accent="#00FF41"
++        right={
++          <div className="flex items-center gap-1 text-[11px] font-mono tabular-nums" style={{ color: '#00FF41' }}>
++            <span className="font-bold">{String(survivors.length).padStart(2, '0')}</span>
++            <span className="text-muted"> / 06</span>
+           </div>
+-        ) : (
+-          survivors.map(s => {
+-            const confColor = s.confidence >= 90 ? '#00FF41' : s.confidence >= 70 ? '#FFB000' : '#FF5500';
+-            return (
+-              <div key={s.id} className="px-3 py-2 border-b" style={{ borderColor: '#1c1c1e' }}>
+-                <div className="flex items-center justify-between mb-1">
+-                  <span className="text-[10px] font-mono font-bold tracking-wider" style={{ color: '#00FF41' }}>
+-                    SURVIVOR #{String(s.id).padStart(2, '0')}
+-                  </span>
+-                  <span className="text-[9px] font-mono px-1.5 py-0.5"
+-                    style={{ background: 'rgba(0,255,65,0.1)', color: '#00FF41', border: '1px solid rgba(0,255,65,0.3)' }}>
+-                    {s.status}
+-                  </span>
++        }
++      />
++      {survivors.length === 0 ? (
++        <div className="flex items-center justify-center h-12 text-[10px] font-mono text-disabled uppercase tracking-wider">
++          NO SURVIVORS DETECTED
++        </div>
++      ) : (
++        survivors.map(s => {
++          const confColor = s.confidence >= 90 ? '#00FF41' : s.confidence >= 70 ? '#FFB000' : '#FF5500';
++          return (
++            <div key={s.id} className="px-3 py-2 border-b" style={{ borderColor: '#1c1c1f' }}>
++              <div className="flex items-center justify-between mb-1">
++                <span className="text-[11px] font-mono font-bold tracking-wider" style={{ color: '#00FF41' }}>
++                  SURVIVOR #{String(s.id).padStart(2, '0')}
++                </span>
++                <span className="text-[9px] font-mono px-1.5 py-0.5 rounded-sm"
++                  style={{ background: 'rgba(0,255,65,0.1)', color: '#00FF41', border: '1px solid rgba(0,255,65,0.3)' }}>
++                  {s.status}
++                </span>
++              </div>
++              <div className="flex gap-4">
++                <div>
++                  <div className="text-[9px] font-mono text-disabled uppercase tracking-wider">GRID</div>
++                  <div className="text-[12px] font-mono font-bold" style={{ color: '#00F0FF' }}>{s.gridLabel}</div>
+                 </div>
+-                <div className="flex gap-4">
+-                  <div>
+-                    <div className="text-[8px] font-mono text-disabled uppercase tracking-wider">GRID</div>
+-                    <div className="text-[11px] font-mono font-bold" style={{ color: '#00F0FF' }}>{s.gridLabel}</div>
+-                  </div>
+-                  <div>
+-                    <div className="text-[8px] font-mono text-disabled uppercase tracking-wider">CONF</div>
+-                    <div className="text-[11px] font-mono font-bold" style={{ color: confColor }}>
+-                      {s.confidence.toFixed(1)}%
+-                    </div>
++                <div>
++                  <div className="text-[9px] font-mono text-disabled uppercase tracking-wider">CONF</div>
++                  <div className="text-[12px] font-mono font-bold tabular-nums" style={{ color: confColor }}>
++                    {s.confidence.toFixed(1)}%
+                   </div>
+                 </div>
+-                <div className="mt-1 text-[8px] font-mono text-disabled">
+-                  X:{s.position.x !== null ? s.position.x.toFixed(2) : '--'} Y:{s.position.y !== null ? s.position.y.toFixed(2) : '--'} Z:{s.position.z !== null ? s.position.z.toFixed(2) : '--'}
+-                </div>
+-                <div className="mt-1.5 h-1 w-full rounded-sm overflow-hidden" style={{ background: '#27272A' }}>
+-                  <div className="h-full" style={{ width: `${s.confidence}%`, background: confColor }} />
+-                </div>
+               </div>
+-            );
+-          })
+-        )}
+-      </div>
++              <div className="mt-1 text-[9px] font-mono text-muted tabular-nums">
++                X:{fmt(s.position.x, 2)} Y:{fmt(s.position.y, 2)} Z:{fmt(s.position.z, 2)}
++              </div>
++              <div className="mt-1.5 h-1 w-full rounded-sm overflow-hidden" style={{ background: '#27272A' }}>
++                <div className="h-full" style={{ width: `${s.confidence}%`, background: confColor }} />
++              </div>
++            </div>
++          );
++        })
++      )}
++    </div>
++  );
++});
+ 
+-      {/* Position */}
+-      <div style={{ borderBottom: '1px solid #27272A' }}>
+-        <PanelHeader title="POSITION  (LOCAL XYZ)" accent="#00F0FF" />
+-        <div className="px-3 py-2">
+-          <TelemetryValue label="X" value={px !== null ? px.toFixed(3) : '--'} unit={px !== null ? 'm' : undefined} color="#00F0FF" />
+-          <TelemetryValue label="Y" value={py !== null ? py.toFixed(3) : '--'} unit={py !== null ? 'm' : undefined} color="#00F0FF" />
+-          <TelemetryValue label="Z" value={pz !== null ? pz.toFixed(3) : '--'} unit={pz !== null ? 'm' : undefined} color="#00F0FF" />
+-        </div>
++const PositionPanel = memo(function PositionPanel() {
++  const px = useSimulationStore(s => s.drone.position.x);
++  const py = useSimulationStore(s => s.drone.position.y);
++  const pz = useSimulationStore(s => s.drone.position.z);
++  const u = (v: number | null) => (v !== null ? 'm' : undefined);
++  return (
++    <div style={BORDER}>
++      <PanelHeader title="POSITION  (LOCAL XYZ)" accent="#00F0FF" />
++      <div className="px-3 py-2">
++        <TelemetryValue label="X" value={fmt(px, 3)} unit={u(px)} color="#00F0FF" />
++        <TelemetryValue label="Y" value={fmt(py, 3)} unit={u(py)} color="#00F0FF" />
++        <TelemetryValue label="Z" value={fmt(pz, 3)} unit={u(pz)} color="#00F0FF" />
+       </div>
++    </div>
++  );
++});
+ 
+-      {/* Attitude */}
+-      <div style={{ borderBottom: '1px solid #27272A' }}>
+-        <PanelHeader title="ATTITUDE" />
+-        <div className="px-3 py-2">
+-          <TelemetryValue label="ROLL"  value={roll !== null ? (roll  * 180 / Math.PI).toFixed(2) : '--'} unit={roll !== null ? '°' : undefined} />
+-          <TelemetryValue label="PITCH" value={pitch !== null ? (pitch * 180 / Math.PI).toFixed(2) : '--'} unit={pitch !== null ? '°' : undefined} />
+-          <TelemetryValue label="YAW"   value={yaw !== null ? (yaw   * 180 / Math.PI).toFixed(2) : '--'} unit={yaw !== null ? '°' : undefined} />
+-        </div>
++const AttitudePanel = memo(function AttitudePanel() {
++  const roll  = useSimulationStore(s => s.drone.attitude.roll);
++  const pitch = useSimulationStore(s => s.drone.attitude.pitch);
++  const yaw   = useSimulationStore(s => s.drone.attitude.yaw);
++  const u = (v: number | null) => (v !== null ? '°' : undefined);
++  return (
++    <div style={BORDER}>
++      <PanelHeader title="ATTITUDE" />
++      <div className="px-3 py-2">
++        <TelemetryValue label="ROLL"  value={deg(roll)}  unit={u(roll)} />
++        <TelemetryValue label="PITCH" value={deg(pitch)} unit={u(pitch)} />
++        <TelemetryValue label="YAW"   value={deg(yaw)}   unit={u(yaw)} />
+       </div>
++    </div>
++  );
++});
+ 
+-      {/* Velocity */}
+-      <div style={{ borderBottom: '1px solid #27272A' }}>
+-        <PanelHeader title="VELOCITY" />
+-        <div className="px-3 py-2">
+-          <TelemetryValue label="VX" value={vx !== null ? vx.toFixed(2) : '--'} unit={vx !== null ? 'm/s' : undefined} />
+-          <TelemetryValue label="VY" value={vy !== null ? vy.toFixed(2) : '--'} unit={vy !== null ? 'm/s' : undefined} />
+-          <TelemetryValue label="VZ" value={vz !== null ? vz.toFixed(2) : '--'} unit={vz !== null ? 'm/s' : undefined} />
+-        </div>
++const VelocityPanel = memo(function VelocityPanel() {
++  const vx = useSimulationStore(s => s.drone.velocity.x);
++  const vy = useSimulationStore(s => s.drone.velocity.y);
++  const vz = useSimulationStore(s => s.drone.velocity.z);
++  const u = (v: number | null) => (v !== null ? 'm/s' : undefined);
++  return (
++    <div style={BORDER}>
++      <PanelHeader title="VELOCITY" />
++      <div className="px-3 py-2">
++        <TelemetryValue label="VX" value={fmt(vx, 2)} unit={u(vx)} />
++        <TelemetryValue label="VY" value={fmt(vy, 2)} unit={u(vy)} />
++        <TelemetryValue label="VZ" value={fmt(vz, 2)} unit={u(vz)} />
+       </div>
++    </div>
++  );
++});
+ 
+-      {/* Battery */}
+-      <div style={{ borderBottom: '1px solid #27272A' }}>
+-        <div className="px-3 py-2">
+-          <BatteryBar percentage={batPct} voltage={batV} current={batA} />
+-        </div>
++const BatteryPanel = memo(function BatteryPanel() {
++  const batPct = useSimulationStore(s => s.drone.battery.percentage);
++  const batV   = useSimulationStore(s => s.drone.battery.voltage);
++  const batA   = useSimulationStore(s => s.drone.battery.current);
++  return (
++    <div style={BORDER}>
++      <div className="px-3 py-2">
++        <BatteryBar percentage={batPct} voltage={batV} current={batA} />
+       </div>
++    </div>
++  );
++});
+ 
+-      {/* PX4 */}
+-      <div style={{ borderBottom: '1px solid #27272A' }}>
+-        <PanelHeader title="PX4 SITL" />
+-        <div className="px-3 py-2">
+-          <TelemetryValue label="MODE"     value={mode} color="#00F0FF" />
+-          <TelemetryValue label="SCENARIO" value={scenario.toUpperCase()} />
+-        </div>
++const Px4Panel = memo(function Px4Panel() {
++  const mode     = useSimulationStore(s => s.drone.mode);
++  const scenario = useSimulationStore(s => s.simConfig.scenario);
++  return (
++    <div style={BORDER}>
++      <PanelHeader title="PX4 SITL" />
++      <div className="px-3 py-2">
++        <TelemetryValue label="MODE"     value={mode} color="#00F0FF" />
++        <TelemetryValue label="SCENARIO" value={scenario.toUpperCase()} />
+       </div>
++    </div>
++  );
++});
+ 
+-      {/* Autonomy */}
+-      <div style={{ borderBottom: '1px solid #27272A' }}>
+-        <PanelHeader title="AUTONOMY" accent="#FFB000" />
+-        <div className="px-3 py-2">
+-          <TelemetryValue label="PLANNER" value={autonomy.planner}                 color="#A1A1AA" />
+-          <TelemetryValue label="LOCALIZ" value={autonomy.localization}            color="#A1A1AA" />
+-          <TelemetryValue label="TARGET"  value={autonomy.currentTarget}           color="#FFB000" />
+-          <TelemetryValue label="DIST"    value={`${autonomy.distanceToTarget.toFixed(1)} m`} />
+-        </div>
+-        <div className="px-3 pb-2">
+-          <p className="text-[9px] font-mono text-disabled leading-snug">{autonomy.reason}</p>
++const AutonomyPanel = memo(function AutonomyPanel() {
++  const autonomy = useSimulationStore(s => s.autonomy);
++  const wp       = useSimulationStore(s => s.nextWaypoint);
++  return (
++    <div style={BORDER}>
++      <PanelHeader title="AUTONOMY" accent="#FFB000" />
++      <div className="px-3 py-2">
++        <TelemetryValue label="PLANNER" value={autonomy.planner}      color="#A1A1AA" />
++        <TelemetryValue label="LOCALIZ" value={autonomy.localization} color="#A1A1AA" />
++        <TelemetryValue label="TARGET"  value={autonomy.currentTarget} color="#FFB000" />
++        <TelemetryValue label="DIST"    value={`${autonomy.distanceToTarget.toFixed(1)} m`} />
++        {/* Next waypoint: magenta, the same colour as its marker on the 2D map */}
++        <div className="flex items-center justify-between py-1" title={wp ? `source: ${wp.source}` : 'no waypoint published'}>
++          <span className="text-[10px] font-mono tracking-widest uppercase" style={{ color: '#E040FB' }}>NEXT WP</span>
++          <span className="text-[12px] font-mono font-medium tabular-nums" style={{ color: wp ? '#E040FB' : '#71717A' }}>
++            {wp
++              ? <>({wp.x.toFixed(1)}, {wp.y.toFixed(1)}){wp.distance !== null && <span className="ml-1.5">{wp.distance.toFixed(1)}<span className="text-muted ml-0.5 text-[10px] font-normal">m</span></span>}</>
++              : '--'}
++          </span>
+         </div>
++        {wp && <div className="text-right text-[9px] font-mono text-disabled tracking-wider uppercase -mt-0.5">{wp.source}</div>}
++      </div>
++      <div className="px-3 pb-2">
++        <p className="text-[10px] font-mono text-muted leading-snug">{autonomy.reason}</p>
+       </div>
++    </div>
++  );
++});
+ 
+-      {/* Wall clearance (guard feed) */}
+-      <WallClearancePanel clearance={clearance} minD={clearanceMin} />
++const ClearanceBlock = memo(function ClearanceBlock() {
++  const clearance    = useSimulationStore(s => s.clearance);
++  const clearanceMin = useSimulationStore(s => s.clearanceMin);
++  return <WallClearancePanel clearance={clearance} minD={clearanceMin} />;
++});
+ 
+-      {/* System Health */}
+-      <div>
+-        <PanelHeader title="SYSTEM HEALTH" />
+-        <div className="px-3 py-1">
+-          {Object.values(health).map(sub => (
+-            <SystemHealthRow key={sub.name} subsystem={sub} />
+-          ))}
+-        </div>
++const HealthPanel = memo(function HealthPanel() {
++  const health = useSimulationStore(s => s.health);
++  return (
++    <div>
++      <PanelHeader title="SYSTEM HEALTH" />
++      <div className="px-3 py-1">
++        {Object.values(health).map(sub => (
++          <SystemHealthRow key={sub.name} subsystem={sub} />
++        ))}
+       </div>
+     </div>
+   );
+-}
++});
++
++const SimTelemetry = memo(function SimTelemetry() {
++  return (
++    <div className="flex flex-col h-full overflow-y-auto" style={{ scrollbarWidth: 'thin' }}>
++      <MissionPanel />
++      <SurvivorsPanel />
++      <PositionPanel />
++      <AttitudePanel />
++      <VelocityPanel />
++      <BatteryPanel />
++      <Px4Panel />
++      <AutonomyPanel />
++      <ClearanceBlock />
++      <HealthPanel />
++    </div>
++  );
++});
+ 
+ // ─── Top Bar ──────────────────────────────────────────────────
+ 
+@@ -324,7 +401,7 @@ interface SimTopBarProps {
+   onResetLayout?: () => void;
+ }
+ 
+-function SimTopBar({ onResetLayout }: SimTopBarProps) {
++const SimTopBar = memo(function SimTopBar({ onResetLayout }: SimTopBarProps) {
+   const navigate = useNavigate();
+   const gazebo    = useSimulationStore(s => s.simConfig.gazeboConnected);
+   const px4Sitl   = useSimulationStore(s => s.simConfig.px4SitlConnected);
+@@ -362,7 +439,7 @@ function SimTopBar({ onResetLayout }: SimTopBarProps) {
+           dot dotStatus={mState === 'IDLE' ? 'idle' : 'active'} />
+         <TopBarBadge label="ELAPSED"  value={`${mins}:${secs}`} color="#00F0FF" />
+         <TopBarBadge label="BATTERY"  value={batPct !== null ? `${batPct.toFixed(0)}%` : '--'}
+-          color={batPct === null ? '#A1A1AA' : batPct > 50 ? '#00FF41' : batPct > 20 ? '#FF5500' : '#FF003C'} />
++          color={batPct === null ? '#A1A1AA' : batPct > 50 ? '#00FF41' : batPct > 20 ? '#FFB000' : '#FF003C'} />
+ 
+         {onResetLayout && (
+           <button
+@@ -381,14 +458,14 @@ function SimTopBar({ onResetLayout }: SimTopBarProps) {
+       </div>
+     </div>
+   );
+-}
++});
+ 
+ // ─── Simulation Dashboard ─────────────────────────────────────
+ 
+-export default function SimulationDashboard() {
+-  useSimulationBackend();
++// The map and the timeline subscribe to the fast-changing store fields themselves, so the page
++// (layout, dividers, camera, sidebar) does not re-render on every 10 Hz telemetry tick.
+ 
+-  const events     = useSimulationStore(s => s.events);
++const SimMap = memo(function SimMap() {
+   const map        = useSimulationStore(s => s.map);
+   const trajectory = useSimulationStore(s => s.trajectory);
+   const survivors  = useSimulationStore(s => s.survivors);
+@@ -396,6 +473,32 @@ export default function SimulationDashboard() {
+   const droneX     = useSimulationStore(s => s.drone.position.x);
+   const droneY     = useSimulationStore(s => s.drone.position.y);
+   const droneYaw   = useSimulationStore(s => s.drone.attitude.yaw);
++  const nextWp     = useSimulationStore(s => s.nextWaypoint);
++  return (
++    <OccupancyGridMap
++      map={map}
++      droneX={droneX}
++      droneY={droneY}
++      droneYaw={droneYaw}
++      trajectory={trajectory}
++      survivors={survivors}
++      grid={arena?.grid ?? null}
++      startPoint={arena?.entry}
++      startLabel="ENTRY / EXIT"
++      nextWaypoint={nextWp}
++      emptyHint="Live 2D map appears once the simulation is running. Press START."
++      className="w-full h-full"
++    />
++  );
++});
++
++const SimTimeline = memo(function SimTimeline() {
++  const events = useSimulationStore(s => s.events);
++  return <EventTimeline events={events} maxHeight="100%" />;
++});
++
++export default function SimulationDashboard() {
++  useSimulationBackend();
+ 
+   // VS Code style resizable layout for Simulation
+   const {
+@@ -447,19 +550,7 @@ export default function SimulationDashboard() {
+                   LOCAL 2D OCCUPANCY GRID  —  FAST-LIO2  —  GAZEBO + PX4 SITL
+                 </span>
+               </div>
+-              <OccupancyGridMap
+-                map={map}
+-                droneX={droneX}
+-                droneY={droneY}
+-                droneYaw={droneYaw}
+-                trajectory={trajectory}
+-                survivors={survivors}
+-                grid={arena?.grid ?? null}
+-                startPoint={arena?.entry}
+-                startLabel="ENTRY / EXIT"
+-                emptyHint="Live 2D map appears once the simulation is running. Press START."
+-                className="w-full h-full"
+-              />
++              <SimMap />
+             </div>
+ 
+             {/* Draggable Vertical Divider between Map and Camera */}
+@@ -494,7 +585,7 @@ export default function SimulationDashboard() {
+           <div className="flex flex-col flex-shrink-0 overflow-hidden" style={{ height: `${bottomHeight}px` }}>
+             <PanelHeader title="EVENT TIMELINE" />
+             <div className="flex-1 overflow-hidden px-1 py-1">
+-              <EventTimeline events={events} maxHeight="100%" />
++              <SimTimeline />
+             </div>
+           </div>
+         </div>
+diff --git a/catkin_ws/src/nidar_gcs/frontend/src/store/index.ts b/catkin_ws/src/nidar_gcs/frontend/src/store/index.ts
+index 6d8c362..bddfc1d 100644
+--- a/catkin_ws/src/nidar_gcs/frontend/src/store/index.ts
++++ b/catkin_ws/src/nidar_gcs/frontend/src/store/index.ts
+@@ -3,7 +3,7 @@ import { API_BASE } from '@/services/apiBase';
+ import type {
+   DroneState, MissionState, MissionEvent, MissionPhase, AutonomyInfo,
+   Survivor, SystemHealth, SubsystemHealth, OccupancyGrid, TrajectoryPoint,
+-  CameraFrame, SimulationConfig, WallClearance,
++  CameraFrame, SimulationConfig, WallClearance, NextWaypoint,
+ } from '@/types';
+ 
+ // ─── Defaults ─────────────────────────────────────────────────
+@@ -99,6 +99,8 @@ interface SimState {
+   arena: ArenaInfo | null;
+   clearance: WallClearance | null;
+   clearanceMin: number | null;
++  nextWaypoint: NextWaypoint | null;
++  setNextWaypoint: (w: NextWaypoint | null | undefined) => void;
+   setClearance: (c: WallClearance | null | undefined) => void;
+   resetClearanceMin: () => void;
+   setDrone: (d: Partial<DroneState>) => void;
+@@ -139,7 +141,18 @@ export const useSimulationStore = create<SimState>()((set, get) => ({
+   arena: null,
+   clearance: null,
+   clearanceMin: null,
++  nextWaypoint: null,
+ 
++  // Telemetry arrives at 10 Hz; keep the old state while nothing changed so subscribers of
++  // nextWaypoint do not re-render for identical values.
++  setNextWaypoint: (w) => set(s => {
++    const n = w ?? null;
++    const o = s.nextWaypoint;
++    if (n === null && o === null) return s;
++    if (n && o && n.x === o.x && n.y === o.y && n.z === o.z && n.source === o.source
++        && n.distance === o.distance) return s;
++    return { nextWaypoint: n };
++  }),
+   setDrone: (d) => set(s => ({ drone: { ...s.drone, ...d } })),
+   setMissionState: (missionState) => set({ missionState }),
+   setHealth: (h) => set(s => ({ health: { ...s.health, ...h } })),
+diff --git a/catkin_ws/src/nidar_gcs/frontend/src/styles/globals.css b/catkin_ws/src/nidar_gcs/frontend/src/styles/globals.css
+index e926cbf..1aabd63 100644
+--- a/catkin_ws/src/nidar_gcs/frontend/src/styles/globals.css
++++ b/catkin_ws/src/nidar_gcs/frontend/src/styles/globals.css
+@@ -14,6 +14,31 @@
+ @tailwind components;
+ @tailwind utilities;
+ 
++:root {
++  /* Surfaces */
++  --c-bg: #09090B;
++  --c-surface: #111113;
++  --c-surface-2: #18181B;
++  --c-border: #27272A;
++  --c-border-soft: #1c1c1f;
++  /* Text */
++  --c-text: #F4F4F5;
++  --c-text-2: #D4D4D8;
++  --c-muted: #A1A1AA;
++  --c-dim: #71717A;
++  /* Status: ok / warn / critical (+ info) */
++  --c-ok: #00FF41;
++  --c-warn: #FFB000;
++  --c-critical: #FF003C;
++  --c-info: #00F0FF;
++  --c-waypoint: #E040FB;
++  /* Spacing and type scale */
++  --sp-1: 4px; --sp-2: 8px; --sp-3: 12px;
++  --fs-label: 10px; --fs-value: 12px; --fs-title: 10px;
++}
++
++.tabular { font-variant-numeric: tabular-nums; }
++
+ /* ─── Global resets ─────────────────────────────────────────── */
+ *, *::before, *::after {
+   box-sizing: border-box;
+@@ -103,7 +128,7 @@ html, body, #root {
+ }
+ .status-dot.online  { background: #00FF41; box-shadow: 0 0 6px #00FF41; }
+ .status-dot.offline { background: #FF003C; box-shadow: 0 0 6px #FF003C; }
+-.status-dot.degraded{ background: #FF5500; box-shadow: 0 0 6px #FF5500; }
++.status-dot.degraded{ background: #FFB000; box-shadow: 0 0 6px #FFB000; }
+ .status-dot.idle    { background: #A1A1AA; }
+ .status-dot.active  { background: #FFB000; box-shadow: 0 0 6px #FFB000; animation: pulse_slow 2s ease-in-out infinite; }
+ 
+diff --git a/catkin_ws/src/nidar_gcs/frontend/src/types/index.ts b/catkin_ws/src/nidar_gcs/frontend/src/types/index.ts
+index 2d66363..1d79275 100644
+--- a/catkin_ws/src/nidar_gcs/frontend/src/types/index.ts
++++ b/catkin_ws/src/nidar_gcs/frontend/src/types/index.ts
+@@ -84,6 +84,17 @@ export interface OccupancyGrid {
+   timestamp: number;
+ }
+ 
++/** Where the drone is heading next, arena `world` frame, metres (backend `next_waypoint`). */
++export interface NextWaypoint {
++  x: number;
++  y: number;
++  z: number | null;
++  /** MISSION | FUEL VIEW | FUEL PATH | LAUNCH PAD | ARENA ENTRY */
++  source: string;
++  /** Horizontal distance from the drone, m (null until the drone's position is known). */
++  distance: number | null;
++}
++
+ export interface TrajectoryPoint {
+   x: number;
+   y: number;
+diff --git a/catkin_ws/src/nidar_gcs/frontend/tailwind.config.js b/catkin_ws/src/nidar_gcs/frontend/tailwind.config.js
+index 4c03313..2a80d1d 100644
+--- a/catkin_ws/src/nidar_gcs/frontend/tailwind.config.js
++++ b/catkin_ws/src/nidar_gcs/frontend/tailwind.config.js
+@@ -13,7 +13,10 @@ export default {
+         // ── Text ──
+         text:      '#E4E4E7',
+         muted:     '#A1A1AA',
+-        disabled:  '#52525B',
++        disabled:  '#71717A',   // was #52525B: 2.5:1 on the panel colour, now ~4:1
++        warn:      '#FFB000',
++        ok:        '#00FF41',
++        critical:  '#FF003C',
+ 
+         // ── Semantic accent ──
+         cyan:   '#00F0FF',
+diff --git a/catkin_ws/src/nidar_gcs/scripts/gcs_ros_bridge.py b/catkin_ws/src/nidar_gcs/scripts/gcs_ros_bridge.py
+index 89eb5f8..6595d51 100755
+--- a/catkin_ws/src/nidar_gcs/scripts/gcs_ros_bridge.py
++++ b/catkin_ws/src/nidar_gcs/scripts/gcs_ros_bridge.py
+@@ -14,7 +14,9 @@ Output messages (field "type"):
+   bridge      lifecycle: {"status": "waiting_master" | "connected" | "master_lost"}
+   state       10 Hz snapshot: vehicle pose/velocity/attitude in the arena `world` frame, MAVROS
+               state, battery, EDM mission state, coverage, FUEL goal, topic liveness, paused flag,
+-              `clearance` (last /nidar/guard/clearance JSON of the guard, wall closeness, 5 Hz)
++              `clearance` (last /nidar/guard/clearance JSON of the guard, wall closeness, 5 Hz),
++              `next_view` (FUEL /exploration/next_view, converted to `world`), `mission_wp`
++              (/mission/next_waypoint, optional, `world`); ages are in `age`
+   map         /map_2d (nav_msgs/OccupancyGrid, frame `world`), at most 1 Hz, only when changed.
+               Cells: -1 unknown, 0 free, 100 wall (75 frontier = free next to unexplored space,
+               only with NIDAR_GCS_MAP_FRONTIER=1), run-length encoded as a flat
+@@ -86,7 +88,7 @@ import numpy as np  # noqa: E402
+ import rospy  # noqa: E402
+ import tf2_ros  # noqa: E402
+ import tf.transformations as tft  # noqa: E402
+-from geometry_msgs.msg import PoseStamped, TwistStamped  # noqa: E402
++from geometry_msgs.msg import PointStamped, PoseStamped, TwistStamped  # noqa: E402
+ from mavros_msgs.msg import State  # noqa: E402
+ from mavros_msgs.srv import SetMode  # noqa: E402
+ from nav_msgs.msg import OccupancyGrid  # noqa: E402
+@@ -196,6 +198,8 @@ class Bridge(object):
+         self.coverage = None
+         self.explore_done = False
+         self.goal_local = None            # last FUEL B-spline end point, camera_init
++        self.next_view = None             # (x, y, z, frame) of /exploration/next_view
++        self.mission_wp = None            # (x, y, z, frame) of /mission/next_waypoint (optional)
+         self.T_world_local = None         # 4x4, static
+         self.paused = None
+         self.cam_enabled = False
+@@ -242,6 +246,11 @@ class Bridge(object):
+             S('/camera/image_raw', Image, self._img_cb, queue_size=1, buff_size=2 ** 24)
+         if SurvivorArray is not None:
+             S('/survivors', SurvivorArray, self._surv_cb, queue_size=1)
++        # Next waypoint. FUEL's next viewpoint is in camera_init (converted like `goal`); a mission
++        # manager may publish /mission/next_waypoint (PointStamped or PoseStamped, `world`). The
++        # latter is subscribed untyped, so a missing or either-typed publisher is fine.
++        S('/exploration/next_view', PoseStamped, self._next_view_cb, queue_size=1)
++        S('/mission/next_waypoint', rospy.AnyMsg, self._mission_wp_cb, queue_size=1)
+         if Bspline is not None:
+             S('/planning/bspline', Bspline, self._bspline_cb, queue_size=1)
+         # Liveness only: AnyMsg skips deserialisation, so watching the heavy topics is cheap.
+@@ -300,6 +309,39 @@ class Bridge(object):
+             p = msg.pos_pts[-1]
+             self.goal_local = (p.x, p.y, p.z)
+ 
++    def _next_view_cb(self, msg):
++        p = msg.pose.position
++        self.next_view = (p.x, p.y, p.z, msg.header.frame_id or LOCAL)
++        self.last['next_view'] = time.time()
++
++    def _mission_wp_cb(self, msg):
++        try:
++            kind = msg._connection_header.get('type', '')
++            cls = {'geometry_msgs/PointStamped': PointStamped,
++                   'geometry_msgs/PoseStamped': PoseStamped}.get(kind)
++            if cls is None:
++                return
++            m = cls()
++            m.deserialize(msg._buff)
++            p = m.point if cls is PointStamped else m.pose.position
++            self.mission_wp = (p.x, p.y, p.z, m.header.frame_id or WORLD)
++            self.last['mission_wp'] = time.time()
++        except Exception as e:
++            rospy.logwarn_throttle(30.0, '[gcs_bridge] next_waypoint decode failed: %s', e)
++
++    def _to_world(self, T, pt):
++        """(x, y, z, frame) -> [x, y, z] in `world`. Same transform as `goal`: points in
++        camera_init go through world->camera_init; anything else is taken as world already."""
++        if pt is None:
++            return None
++        x, y, z, frame = pt
++        if frame == LOCAL:
++            if T is None:
++                return None
++            w = T.dot([x, y, z, 1.0])
++            x, y, z = w[0], w[1], w[2]
++        return [round(x, 2), round(y, 2), round(z, 2)]
++
+     def _clearance_cb(self, msg):
+         try:
+             d = json.loads(msg.data)
+@@ -568,6 +610,8 @@ class Bridge(object):
+                  'current': None if math.isnan(bat.current) else round(bat.current, 2),
+                  'percentage': None if math.isnan(bat.percentage) else round(bat.percentage, 3)},
+              edm_state=self.edm_state, coverage=self.coverage, exploration_done=self.explore_done,
++             next_view=self._to_world(T, self.next_view),
++             mission_wp=self._to_world(T, self.mission_wp),
+              clearance=self.clearance, age=age, camera_fps=round(self._rate(self.cam_times), 1),
+              detect_fps=round(self._rate(self.det_times), 1),
+              detect_latency_ms=(self.det or {}).get('latency_ms'),

@@ -1,0 +1,51 @@
+diff -ru a/catkin_ws/src/FAST_LIO/src/laserMapping.cpp b/catkin_ws/src/FAST_LIO/src/laserMapping.cpp
+--- a/catkin_ws/src/FAST_LIO/src/laserMapping.cpp	2026-11-22 12:29:07.523614961 +0000
++++ b/catkin_ws/src/FAST_LIO/src/laserMapping.cpp	2026-11-22 12:29:18.708542531 +0000
+@@ -1736,15 +1736,26 @@
+                                       (int)g_flow_have_prev);
+                 }
+             }
+-            if (!g_zrow_en && g_zpin_state_en && g_range_valid &&
++            // 2026-11-22 fix C: with the z row on (zrow_enabled) the post-update nudge stays off,
++            // but the re-anchor below still runs. The z row is fused only while |dz| < zrow_gate,
++            // so a runaway that escapes the gate used to latch exactly like the old pin window
++            // (arina_v3_tough runs 20261122_105418 / 121223: n_eff 36-200, weak axis vertical,
++            // ba 0.33 -> 0.72, vel 1-1.9 m/s against ~0.4 true). Re-anchoring puts the state back
++            // inside the gate so the z row can resume informing velocity and bias.
++            const bool zpin_block = g_zrow_en ? (g_zpin_reanchor_s > 0.0) : g_zpin_state_en;
++            if (zpin_block && g_range_valid &&
+                 (ros::Time::now().toSec() - g_last_range_time) < g_range_timeout)
+             {
+                 const double dz = g_pinned_height_camera_init - state_point.pos(2);
+-                if (std::fabs(dz) < g_zpin_max_corr)
++                const double win = g_zrow_en ? g_zrow_gate : g_zpin_max_corr;
++                if (std::fabs(dz) < win)
+                 {
+-                    state_point.pos(2) += g_zpin_gain * dz;
+-                    kf.change_x(state_point);
+-                    state_point = kf.get_x();
++                    if (!g_zrow_en)
++                    {
++                        state_point.pos(2) += g_zpin_gain * dz;
++                        kf.change_x(state_point);
++                        state_point = kf.get_x();
++                    }
+                     g_zpin_far_since = -1.0;
+                 }
+                 else if (g_zpin_reanchor_s > 0.0)
+diff -ru a/catkin_ws/src/nidar_slam/launch/nidar_mapping.launch b/catkin_ws/src/nidar_slam/launch/nidar_mapping.launch
+--- a/catkin_ws/src/nidar_slam/launch/nidar_mapping.launch	2026-11-22 12:29:07.529614922 +0000
++++ b/catkin_ws/src/nidar_slam/launch/nidar_mapping.launch	2026-11-22 12:29:18.709542525 +0000
+@@ -36,6 +36,12 @@
+     <param name="filter_size_surf" type="double" value="0.25" />
+     <param name="filter_size_map" type="double" value="0.25" />
+     <param name="cube_side_length" type="double" value="1000" />
++    <!-- 2026-11-22 fix C: rangefinder height as a filter MEASUREMENT (z row, built 2026-10-08, off
++         until now) instead of only the post-update ZPIN nudge, so velocity and accelerometer bias
++         learn from it; plus re-anchor when the state stays outside the z-row gate (1 m) for 1 s.
++         Evidence and rollback: PLANNING_DOCS/patches/2026-11-22_fixC/. -->
++    <param name="mapping/zrow_enabled" type="bool" value="true" />
++    <param name="mapping/zpin_reanchor_s" type="double" value="1.0" />
+     <param name="runtime_pos_log_enable" type="bool" value="0" />
+ 
+     <!-- Load URDF -->

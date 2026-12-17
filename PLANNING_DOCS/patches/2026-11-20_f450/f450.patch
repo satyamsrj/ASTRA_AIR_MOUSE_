@@ -1,0 +1,603 @@
+diff --git a/catkin_ws/src/nidar_bringup/scripts/test_takeoff.sh b/catkin_ws/src/nidar_bringup/scripts/test_takeoff.sh
+index bfe2742e..e81ef313 100755
+--- a/catkin_ws/src/nidar_bringup/scripts/test_takeoff.sh
++++ b/catkin_ws/src/nidar_bringup/scripts/test_takeoff.sh
+@@ -28,6 +28,39 @@ SPAWN_YAW=${5:-$(cfg "c['launch_pad']['spawn_yaw']" 1.5708)}
+ # CURRENT airframe. It said iris_vlp16 well after the X500 migration, which would have silently
+ # flown a 0.386 m collision radius through an arena whose median corridor does not fit it.
+ VEHICLE=${VEHICLE:-$(cfg "c['vehicle']['model']" x500_vlp16)}
++# Vehicle profiles (2026-11-20, e.g. VEHICLE=f450_mid360): a vehicle with an entry under
++# nidar.vehicle_profiles flies on mission_config.yaml with that entry merged over it (written to
++# /tmp below and handed to every launch that loads the mission config), plus its own generated
++# FAST-LIO / URDF / guard overlay / FUEL launch. The default vehicle has no profile: nothing below
++# changes for it. See PLANNING_DOCS/patches/2026-11-20_f450/f450_notes.md.
++PROFILE_CFG=""
++GUARD_OVERLAY=""
++FUEL_LAUNCH_FILE=nidar_fuel_upstream.launch
++MAPPING_PROFILE_ARGS=""
++MISSION_PROFILE_ARGS=""
++# rc 0 = VEHICLE has a profile, 2 = it has none (the default path); anything else is an error and
++# must stop the run rather than silently fly the default vehicle's config.
++PROFILE_ERR=$(python3 "$ROOT_DIR/catkin_ws/src/nidar_config/scripts/apply_mission_config.py" \
++        --emit-profile-config "$VEHICLE" "/tmp/nidar_mission_config_${VEHICLE}.yaml" 2>&1)
++PROFILE_RC=$?
++if [ "$PROFILE_RC" != "0" ] && [ "$PROFILE_RC" != "2" ]; then
++    echo "ERROR: could not build the mission config for vehicle $VEHICLE (rc $PROFILE_RC):"
++    echo "$PROFILE_ERR"
++    exit 1
++fi
++if [ "$PROFILE_RC" = "0" ]; then
++    PROFILE_CFG="/tmp/nidar_mission_config_${VEHICLE}.yaml"
++    MISSION_CFG="$PROFILE_CFG"
++    GUARD_OVERLAY="$ROOT_DIR/catkin_ws/src/nidar_config/config/flight_envelope_guard_${VEHICLE}.yaml"
++    FUEL_LAUNCH_FILE="nidar_fuel_upstream_${VEHICLE}.launch"
++    for f in "$GUARD_OVERLAY" "$ROOT_DIR/catkin_ws/src/nidar_bringup/launch/$FUEL_LAUNCH_FILE"; do
++        [ -f "$f" ] || { echo "Vehicle $VEHICLE: $f missing; run apply_mission_config.py"; exit 1; }
++    done
++    SPAWN_Z=${4:-$(cfg "round(c['launch_pad']['thickness']+c['vehicle']['belly_clearance'],3)" 0.19)}
++    MAPPING_PROFILE_ARGS="mission_config:=$PROFILE_CFG guard_overlay:=$GUARD_OVERLAY"
++    MISSION_PROFILE_ARGS="config:=$PROFILE_CFG"
++    echo "Vehicle profile $VEHICLE: $PROFILE_CFG, $GUARD_OVERLAY, $FUEL_LAUNCH_FILE"
++fi
+ # RViz is controlled separately from the Gazebo GUI and defaults to OFF, because it is by far the
+ # most expensive optional process in this stack: measured at ~290% CPU, i.e. roughly 3 of this
+ # machine's 12 hardware threads, purely for visualisation. Leaving it off gives FAST-LIO and
+@@ -167,7 +200,7 @@ if [ "${HW_COMMANDER:-0}" != "0" ]; then
+ fi
+ 
+ echo "Launching FAST-LIO2 Mapping (RViz=${RVIZ_ARG}; set RVIZ=1 to show it)..."
+-roslaunch nidar_slam nidar_mapping.launch rviz:=$RVIZ_ARG vehicle:=$VEHICLE > /tmp/fast_lio.log 2>&1 &
++roslaunch nidar_slam nidar_mapping.launch rviz:=$RVIZ_ARG vehicle:=$VEHICLE $MAPPING_PROFILE_ARGS > /tmp/fast_lio.log 2>&1 &
+ sim_sleep 2
+ pin_process "fastlio_mapping" "0,1"
+ 
+@@ -193,7 +226,7 @@ verify_topic "/mavros/imu/data" 90 || exit 1
+ # The LiDAR topics follow the vehicle: each model publishes what its real driver publishes
+ # (livox_ros_driver2, rslidar_sdk, HesaiLidar_ROS_2.0); the VLP-16 one the Gazebo plugin's.
+ case "$VEHICLE" in
+-    x500_mid360) LIDAR_TOPIC=/livox/lidar;     LIDAR_IMU_TOPIC=/livox/imu ;;
++    x500_mid360|f450_mid360) LIDAR_TOPIC=/livox/lidar; LIDAR_IMU_TOPIC=/livox/imu ;;
+     x500_airy96) LIDAR_TOPIC=/rslidar_points;  LIDAR_IMU_TOPIC=/rslidar_imu_data ;;
+     x500_jt128)  LIDAR_TOPIC=/lidar_points;    LIDAR_IMU_TOPIC=/lidar_imu ;;
+     *)           LIDAR_TOPIC=/velodyne_points; LIDAR_IMU_TOPIC=/mavros/imu/data ;;
+@@ -215,6 +248,7 @@ done
+ 
+ echo "Loading Flight Envelope Guard parameters onto ROS Parameter Server..."
+ rosparam load "$ROOT_DIR/catkin_ws/src/nidar_config/config/flight_envelope_guard.yaml" /
++[ -n "$GUARD_OVERLAY" ] && rosparam load "$GUARD_OVERLAY" /
+ 
+ echo "Starting Flight Envelope Guard (FUEL -> MAVROS Execution Safety Layer)..."
+ "$ROOT_DIR/catkin_ws/src/nidar_safety/scripts/flight_envelope_guard.py" > /tmp/bridge.log 2>&1 &
+@@ -237,7 +271,7 @@ rosrun mavros mavparam set MIS_TAKEOFF_ALT 1.5 >/dev/null 2>&1 || true
+ echo "============================================================"
+ echo "Launching Upstream FUEL Exploration Stack..."
+ echo "============================================================"
+-roslaunch nidar_bringup nidar_fuel_upstream.launch > /tmp/fuel.log 2>&1 &
++roslaunch nidar_bringup $FUEL_LAUNCH_FILE > /tmp/fuel.log 2>&1 &
+ FUEL_PID=$!
+ sim_sleep 5
+ 
+@@ -285,7 +319,7 @@ fi
+ ENTRY_ARG=${ENTRY:-1}
+ if [ "$ENTRY_ARG" = "1" ] || [ "$ENTRY_ARG" = "true" ]; then ENTRY_ARG=true; else ENTRY_ARG=false; fi
+ echo "Launching NIDAR mission layer (entry_enabled=${ENTRY_ARG})..."
+-roslaunch nidar_bringup mission_only.launch entry_enabled:=$ENTRY_ARG > /tmp/mission.log 2>&1 &
++roslaunch nidar_bringup mission_only.launch entry_enabled:=$ENTRY_ARG $MISSION_PROFILE_ARGS > /tmp/mission.log 2>&1 &
+ MISSION_PID=$!
+ sim_sleep 3
+ if [ "${HW_COMMANDER:-0}" != "0" ]; then
+diff --git a/catkin_ws/src/nidar_config/config/mission_config.yaml b/catkin_ws/src/nidar_config/config/mission_config.yaml
+index fdfd3fde..250ee11d 100644
+--- a/catkin_ws/src/nidar_config/config/mission_config.yaml
++++ b/catkin_ws/src/nidar_config/config/mission_config.yaml
+@@ -199,6 +199,59 @@ nidar:
+     # nominal 0.2195 would start the vehicle already interpenetrating the pad.
+     belly_clearance: 0.23
+ 
++  # ---------------------------------------------------------------------------
++  # VEHICLE PROFILES (2026-11-20)
++  # ---------------------------------------------------------------------------
++  # Overrides for a second simulated airframe, DEEP-MERGED over this whole file when that vehicle
++  # is selected (VEHICLE=f450_mid360 ./scripts/test_takeoff.sh, see the notes). The default vehicle
++  # (vehicle.model above) never reads this block, so no value above changes. apply_mission_config.py
++  # renders each profile into its OWN files (f450_mid360.sdf, airframe 1029, nidar_sim_f450_mid360.yaml,
++  # f450_mid360.urdf, flight_envelope_guard_f450_mid360.yaml, nidar_fuel_upstream_f450_mid360.launch);
++  # the x500 files are not touched. Measured values, derivations and how to revert:
++  # PLANNING_DOCS/patches/2026-11-20_f450/f450_notes.md.
++  vehicle_profiles:
++    f450_mid360:
++      vehicle:
++        # Prop reach measured from where the guard and FUEL put the vehicle: the odometry body
++        # (Mid-360 IMU) at (0.02825, 0.02329) in base_link, not base_link. Farthest tip: hub
++        # (-0.15556, -0.15556) is 0.2565 m from the body, + 0.0889 prop = 0.345 m (user decision
++        # 2026-11-20; 0.309 from base_link).
++        collision_radius: 0.345
++        belly_clearance: 0.155       # base_link (estimated CoM) 0.152 m above the gear feet, +3 mm settle
++        # The x500 rule wants obstacles_inflation >= collision_radius + 0.10. Inflation stays 0.40
++        # (same map connectivity as the x500; 0.45 is where arina_nidar disconnects), which leaves
++        # 0.40 - 0.345 = 0.055 m over the reach: stated here, accepted by the user (2026-11-20).
++        min_inflation_margin: 0.055
++        # Prop geometry the generator checks the Mid-360's lowest rays against (exact ray/disc test).
++        prop_hub_xy: 0.15556         # hubs at (+-, +-) this, i.e. 0.220 m at +-45 deg
++        prop_radius: 0.0889          # 7 in
++        prop_top_z: 0.0425           # prop plane 0.0384 (top of the motor bells) + blade thickness
++        plate_top: 0.080             # upper deck top, where the LiDAR standoff (visual) starts
++      lidar_mid360:                  # measured from the CAD (optical origin, 47 mm above the bottom face)
++        mount_height: 0.186
++        mount_x: 0.033
++        mount_y: 0.0
++        mount_pitch_deg: 20.0
++      rangefinder:                   # MTF-01P ToF channel, lens face under the battery plate
++        mount_offset: 0.0586
++        mount_x: 0.083
++        mount_y: 0.006
++        range_min: 0.03              # parked the face is 0.094 m up (TFmini's 0.10 would read nothing)
++        range_max: 8.0
++      flow_sensor:
++        mount: {x: 0.083, y: -0.006, z: -0.0586}   # MTF-01P flow lens, beside the range aperture
++      planner:
++        obstacles_inflation: 0.40
++        # FUEL A* escape clearances (algorithm.xml astar/escape_min/max_clearance, 0.32 / 0.35 for the
++        # x500): raised to the inflation for this vehicle, since 0.32-0.35 is inside its 0.345 reach.
++        # Written only into the f450 FUEL launch as overrides.
++        astar_escape_min_clearance: 0.40
++        astar_escape_max_clearance: 0.40
++      # guard: no override. hard_m is the default 0.40 (= reach 0.345 + 0.055). The clearance
++      # z_min_m / z_max_m are DERIVED by the generator (the x500's band kept at the same height
++      # around base_link, in this vehicle's LiDAR body frame); the rear keys are LiDAR-relative
++      # (same sensor, same 20 deg pitch) and stay as above.
++
+   # ---------------------------------------------------------------------------
+   # LIDAR  (VLP-16)
+   # ---------------------------------------------------------------------------
+diff --git a/catkin_ws/src/nidar_config/scripts/apply_mission_config.py b/catkin_ws/src/nidar_config/scripts/apply_mission_config.py
+index 85ebf03c..737395b0 100755
+--- a/catkin_ws/src/nidar_config/scripts/apply_mission_config.py
++++ b/catkin_ws/src/nidar_config/scripts/apply_mission_config.py
+@@ -14,6 +14,7 @@ Usage:
+ """
+ 
+ import argparse
++import copy
+ import math
+ import os
+ import re
+@@ -173,6 +174,88 @@ FUEL_LAUNCH = os.path.join(REPO, 'catkin_ws', 'src', 'nidar_bringup', 'launch',
+ GUARD_YAML = os.path.join(REPO, 'catkin_ws', 'src', 'nidar_config', 'config', 'flight_envelope_guard.yaml')
+ WORLD = os.path.join(REPO, 'catkin_ws', 'src', 'nidar_sim', 'worlds', 'nidar_competition.world')
+ 
++# Vehicle profiles (2026-11-20, PLANNING_DOCS/patches/2026-11-20_f450/f450_notes.md): a second
++# simulated airframe whose values are nidar.vehicle_profiles.<name> deep-merged over mission_config.
++# Each profile is rendered into its OWN files (below), every run, so the default vehicle's files are
++# never touched and a run picks the vehicle at launch time (VEHICLE=<name> test_takeoff.sh).
++#   vehicle.model -> PX4 airframe file
++VEHICLE_PROFILES = {
++    'f450_mid360': '1029_gazebo-classic_f450_mid360',
++}
++PX4_OVERLAY = os.path.join(REPO, 'simulation', 'px4_1162_overlay')
++
++
++def deep_merge(base, over):
++    """Merge dict `over` into dict `base` in place (nested dicts merged, everything else replaced)."""
++    for k, v in over.items():
++        if isinstance(v, dict) and isinstance(base.get(k), dict):
++            deep_merge(base[k], v)
++        else:
++            base[k] = copy.deepcopy(v)
++    return base
++
++
++def profile_cfg(cfg, name):
++    """mission_config (the `nidar` dict) as the profile's vehicle sees it: profile merged over a
++    copy, vehicle.model set to the profile name, and the derived clearance band filled in."""
++    pc = deep_merge(copy.deepcopy(cfg), cfg['vehicle_profiles'][name])
++    pc['vehicle']['model'] = name
++    over = cfg['vehicle_profiles'][name].get('guard', {}).get('clearance', {})
++    lo, hi = clearance_band(cfg, pc)
++    if 'z_min_m' not in over:
++        pc['guard']['clearance']['z_min_m'] = lo
++    if 'z_max_m' not in over:
++        pc['guard']['clearance']['z_max_m'] = hi
++    return pc
++
++
++def clearance_band(cfg, pc):
++    """The guard's crop band is in the LiDAR body frame (FAST-LIO's IMU). Keep the default vehicle's
++    band at the same height around base_link: z_profile = z_default + bz_default - bz_profile."""
++    cl = cfg['guard']['clearance']
++    bz0 = mid360_body(cfg['lidar_mid360'])[2]
++    bz = mid360_body(pc['lidar_mid360'])[2]
++    return (round(float(cl['z_min_m']) + bz0 - bz, 3), round(float(cl['z_max_m']) + bz0 - bz, 3))
++
++
++def mid360_prop_margin(m3, veh):
++    """Smallest horizontal gap (m) between a prop disc's rim and the Mid-360's lowest rays where
++    they cross the prop-top plane: exact ray/disc test over the full azimuth, with the mount's
++    x/y/height and pitch. Negative = the lowest rays cut the props."""
++    R, _ = mid360_mount(m3)
++    L = (float(m3.get('mount_x', 0.0)), float(m3.get('mount_y', 0.0)), float(m3['mount_height']))
++    el = math.radians(float(m3['el_min_deg']))
++    h, rp, zt = float(veh['prop_hub_xy']), float(veh['prop_radius']), float(veh['prop_top_z'])
++    hubs = [(sx * h, sy * h) for sx in (1, -1) for sy in (1, -1)]
++    worst = float('inf')
++    for i in range(3600):
++        a = math.radians(i / 10.0)
++        b = rot(R, (math.cos(el) * math.cos(a), math.cos(el) * math.sin(a), math.sin(el)))
++        if b[2] >= 0.0:
++            continue
++        t = (zt - L[2]) / b[2]
++        x, y = L[0] + t * b[0], L[1] + t * b[1]
++        worst = min(worst, min(math.hypot(x - hx, y - hy) for hx, hy in hubs) - rp)
++    return worst
++
++
++def profile_paths(name):
++    px4 = os.path.join(REPO, 'simulation', PX4_TREE)
++    af = VEHICLE_PROFILES[name]
++    gz = os.path.join('Tools', 'simulation', 'gazebo-classic', 'sitl_gazebo-classic', 'models', name, name + '.sdf')
++    afr = os.path.join('ROMFS', 'px4fmu_common', 'init.d-posix', 'airframes', af)
++    return dict(
++        # the overlay holds the committed copy; setup.sh copies it into a fresh tree
++        sdf=[os.path.join(px4, gz), os.path.join(PX4_OVERLAY, gz)],
++        airframe=[os.path.join(px4, afr), os.path.join(PX4_OVERLAY, afr),
++                  os.path.join(px4, 'build', 'px4_sitl_default', 'etc', 'init.d-posix', 'airframes', af)],
++        fastlio=os.path.join(REPO, 'catkin_ws', 'src', 'nidar_slam', 'config', 'fast_lio', 'nidar_sim_%s.yaml' % name),
++        urdf=os.path.join(REPO, 'catkin_ws', 'src', 'nidar_slam', 'config', name + '.urdf'),
++        guard=os.path.join(REPO, 'catkin_ws', 'src', 'nidar_config', 'config',
++                           'flight_envelope_guard_%s.yaml' % name),
++        fuel_launch=os.path.join(REPO, 'catkin_ws', 'src', 'nidar_bringup', 'launch',
++                                 'nidar_fuel_upstream_%s.launch' % name))
++
+ 
+ def validate(cfg):
+     """Reject config values that mean something different from what they say.
+@@ -193,6 +276,21 @@ def validate(cfg):
+                           'props (needs > %.4f)' % (float(m3['mount_height']), low,
+                                                    float(m3.get('mount_pitch_deg', 0.0)), need))
+ 
++    # Vehicle profile (own frame, own prop geometry): exact lowest-ray / prop-disc test, and the
++    # rangefinder must read on the pad (the iris lost its height pin when it could not).
++    if cfg['vehicle']['model'] in VEHICLE_PROFILES:
++        veh, m3, rf = cfg['vehicle'], cfg['lidar_mid360'], cfg['rangefinder']
++        gap = mid360_prop_margin(m3, veh)
++        if gap <= 0.0:
++            errors.append('%s: the Mid-360\'s lowest rays (pitch %g, mount z %.3f) cut the prop discs '
++                          '(gap %.3f m)' % (veh['model'], float(m3.get('mount_pitch_deg', 0.0)),
++                                            float(m3['mount_height']), gap))
++        parked = float(veh['belly_clearance']) - float(rf['mount_offset'])
++        if parked < float(rf['range_min']) + 0.02:
++            errors.append('%s: the rangefinder is %.3f m above the ground when parked, under its '
++                          'range_min %.3f + 0.02: no height on the pad'
++                          % (veh['model'], parked, float(rf['range_min'])))
++
+     # Alternate LiDAR under the belly: its highest ray toward the props must pass below them, the
+     # housing must clear the ground when parked, and its standoff must hang from the plate.
+     if cfg['vehicle']['model'] in ALT_LIDARS:
+@@ -256,6 +354,8 @@ def validate(cfg):
+     # 2026-10-29: 0.08 was tried with a 0.35 m band and the vehicle struck a wall on its first
+     # flight (20261029_115410, centre 0.23 m from the wall). Back to 0.10.
+     MIN_CLEARANCE_MARGIN = 0.10          # the measured MEDIAN localisation error
++    # A vehicle profile may state its own margin (2026-11-20, f450_mid360: user to confirm).
++    MIN_CLEARANCE_MARGIN = float(cfg['vehicle'].get('min_inflation_margin', MIN_CLEARANCE_MARGIN))
+     rad = float(cfg['vehicle']['collision_radius'])
+     margin = infl - rad
+     if margin < MIN_CLEARANCE_MARGIN - 1e-9:
+@@ -307,7 +407,8 @@ def validate(cfg):
+     # FUEL's replan start point above its own map ceiling and stalled the kinodynamic search on
+     # 99.2% of attempts. The vehicle showed it as hovering for up to 125 s at a time.
+     rf = cfg.get('rangefinder')
+-    if rf is not None:
++    # (a)-(c) compare against the VLP-16 vehicle's files; a profile writes its own (generate_profile).
++    if rf is not None and cfg['vehicle']['model'] not in VEHICLE_PROFILES:
+         off = float(rf['mount_offset'])
+         # (a) the vehicle SDF's tfmini mount pose
+         veh = VEHICLE_SDF
+@@ -354,6 +455,8 @@ def validate(cfg):
+     _mount = float(lid['mount_height'])
+     if cfg['vehicle']['model'] in ALT_LIDARS:      # under the belly: below base_link
+         _mount = float(cfg[ALT_LIDARS[cfg['vehicle']['model']][0]]['mount_height'])
++    if cfg['vehicle']['model'] in VEHICLE_PROFILES:
++        _mount = float(cfg['lidar_mid360']['mount_height'])
+     _cru = float(cfg['vehicle']['cruise_altitude_world']) - (
+         float(cfg['launch_pad']['thickness']) + float(cfg['vehicle']['belly_clearance']))
+     _c = _cru + _mount / 2.0
+@@ -396,7 +499,7 @@ def validate(cfg):
+     # The vehicle this stack actually flies, plus the frame it includes. These are generated
+     # into, so a malformed edit here is exactly the failure that once presented as
+     # "MAVROS failed to connect to PX4".
+-    for name in ('x500', 'x500_vlp16') + tuple(ALT_LIDARS):
++    for name in ('x500', 'x500_vlp16') + tuple(ALT_LIDARS) + ('f450',) + tuple(VEHICLE_PROFILES):
+         xml_files.append(os.path.join(
+             REPO, 'simulation', PX4_TREE, 'Tools', 'simulation',
+             'gazebo-classic', 'sitl_gazebo-classic', 'models', name, name + '.sdf'))
+@@ -466,11 +569,222 @@ class Editor(object):
+         return len(applied)
+ 
+ 
++class DerivedEditor(Editor):
++    """Renders `path` from another file's text (a vehicle profile's copy of a default-vehicle file),
++    so the copy never drifts from its source. Changes are judged against what is on disk."""
++
++    def __init__(self, path, source_text):
++        Editor.__init__(self, path)
++        self.on_disk = None if self.missing else self.text
++        self.missing = False
++        self.text = source_text
++        self.original = source_text
++
++    def flush(self, check_only):
++        missed = [c for c in self.changes if c[0] == 'MISS']
++        if self.text == self.on_disk and not missed:
++            print('  [OK]   %s already matches' % self.name)
++            return 0
++        print('  %s' % self.name)
++        if self.on_disk is None:
++            print('     %-34s (new file, rendered from its source)' % 'created')
++        else:
++            print('     %-34s %d line(s) differ from the rendered copy' % (
++                're-rendered', sum(1 for a, b in zip(self.on_disk.splitlines(), self.text.splitlines())
++                                   if a != b) + abs(len(self.on_disk.splitlines()) - len(self.text.splitlines()))))
++        for _, label, _, _ in missed:
++            print('     %-34s PATTERN NOT FOUND (file changed shape?)' % label)
++        if not check_only:
++            open(self.path, 'w').write(self.text)
++        return 1
++
++
++def generate_profile(cfg, name, check):
++    """Render one vehicle profile into its own files. Mirrors the x500_mid360 path of main() with the
++    profile's merged values; never opens a default-vehicle file for writing."""
++    def num(v):
++        return ('%g' % v) if isinstance(v, float) else str(v)
++
++    def shifted(v, d):
++        return v if d == 0 else round(v + d, 5)
++
++    def mat(M):
++        return ('%s, %s, %s,\n                  %s, %s, %s,\n                  %s, %s, %s'
++                % tuple(num(round(M[r][c], 6) + 0.0) for r in range(3) for c in range(3)))
++
++    pc = profile_cfg(cfg, name)
++    paths = profile_paths(name)
++    veh, m3, rng, pad = pc['vehicle'], pc['lidar_mid360'], pc['rangefinder'], pc['launch_pad']
++    planner, guard, flight = pc['planner'], pc['guard'], pc['flight']
++    R3, _ = mid360_mount(m3)
++    pitch = math.radians(float(m3.get('mount_pitch_deg', 0.0)))
++    rio = rot(R3, [float(v) for v in m3['imu_offset']])
++    bx, by, bz = mid360_body(m3)
++    lidar_mount = float(m3['mount_height'])
++    mx, my = float(m3.get('mount_x', 0.0)), float(m3.get('mount_y', 0.0))
++    spawn_z = round(pad['thickness'] + veh['belly_clearance'], 3)
++    cruise_ci = round(float(veh['cruise_altitude_world']) - spawn_z, 3)
++    zhalf, vhalf = float(planner['box_z_halfspan']), float(planner['viewpoint_z_halfband'])
++    fm = pc['flow_sensor']['mount']
++    rx, ry, roff = float(rng.get('mount_x', 0.0)), float(rng.get('mount_y', 0.0)), float(rng['mount_offset'])
++    tag = 'GENERATED for vehicle %s by apply_mission_config.py (nidar.vehicle_profiles.%s)' % (name, name)
++    total = 0
++    print('  vehicle profile %s: odometry body at (%g, %g, %g) in base_link'
++          % (name, bx, by, bz))
++
++    # FAST-LIO: rendered from the default Mid-360 file (all tuning shared), mount values replaced.
++    src = open(FASTLIO_MID360_YAML).read()
++    e = DerivedEditor(paths['fastlio'], '# %s\n# from %s; do not edit, edit mission_config.yaml.\n%s'
++                      % (tag, os.path.basename(FASTLIO_MID360_YAML), src))
++    e.sub(r'^\s*blind:\s*([0-9.]+)', num(m3['blind']), 'preprocess.blind')
++    e.sub(r'^\s*det_range:\s*([0-9.]+)', num(m3['det_range']), 'mapping.det_range')
++    e.sub(r'extrinsic_T:\s*\[([^\]]*)\]',
++          ' %s ' % ', '.join(num(round(-v, 5) + 0.0) for v in rio), 'mapping.extrinsic_T')
++    e.sub(r'extrinsic_R:\s*\[([^\]]*)\]', mat(R3), 'mapping.extrinsic_R', re.M | re.S)
++    e.sub(r'imu_to_body_R:\s*\[([^\]]*)\]', mat(R3), 'mapping.imu_to_body_R', re.M | re.S)
++    e.sub(r'^\s*tfmini_mount_offset:\s*([0-9.]+)', num(round(roff + bz, 5)), 'mapping.tfmini_mount_offset')
++    e.sub(r'^\s*camera_init_world_z:\s*([0-9.]+)', shifted(spawn_z, bz), 'mapping.camera_init_world_z')
++    e.sub(r'^\s*tfmini_range_min:\s*([0-9.]+)', num(rng['range_min']), 'mapping.tfmini_range_min')
++    e.sub(r'^\s*tfmini_range_max:\s*([0-9.]+)', num(rng['range_max']), 'mapping.tfmini_range_max')
++    e.sub(r'^flow:\s*\n\s*enable:\s*(\w+)',
++          'true' if pc.get('flow_sensor', {}).get('enabled', False) else 'false', 'flow.enable')
++    total += e.flush(check)
++
++    # Vehicle SDF (hand-written frame; these poses generated), tree and overlay copies.
++    bottom = lidar_mount - float(m3['origin_above_bottom'])
++    plate_top = float(veh.get('plate_top', PLATE_TOP))
++    st_len = bottom - plate_top
++    sc = plate_top + st_len / 2.0 - lidar_mount
++    for path in paths['sdf']:
++        e = Editor(path)
++        e.sub(r'<link name="mid360_link">.*?<pose>([-0-9.eE ]+)</pose>',
++              '%s %s %s 0 %s 0' % (num(mx), num(my), num(lidar_mount), num(round(pitch, 6))),
++              'mid360_link pose', re.M | re.S)
++        e.sub(r'<visual name="mid360_standoff_visual">\s*.*?<pose>([-0-9.eE ]+)</pose>',
++              '%s 0 %s 0 %s 0' % (num(round(-math.sin(pitch) * sc, 6) + 0.0),
++                                  num(round(math.cos(pitch) * sc, 6)), num(round(-pitch, 6) + 0.0)),
++              'standoff pose', re.M | re.S)
++        e.sub(r'<visual name="mid360_standoff_visual">.*?<length>([0-9.]+)</length>',
++              num(round(st_len, 6)), 'standoff length', re.M | re.S)
++        e.sub(r'<name>px4flow</name>\s*<uri>model://nidar_flow</uri>\s*<pose>([-0-9.eE ]+)</pose>',
++              '%s %s %s 0 0 -1.5707963' % (num(float(fm['x'])), num(float(fm['y'])), num(float(fm['z']))),
++              'px4flow (flow lens) pose', re.M | re.S)
++        e.sub(r'<name>tfmini_lidar</name>\s*<uri>model://[a-z0-9_]+</uri>\s*<pose>([-0-9.eE ]+)</pose>',
++              '%s %s %s 0 0 0' % (num(rx), num(ry), num(-roff)), 'rangefinder pose', re.M | re.S)
++        total += e.flush(check)
++
++    # URDF: rendered from the default Mid-360 URDF.
++    src = open(MID360_URDF).read().replace('x500_mid360', name)
++    first, rest = src.split('\n', 1)
++    e = DerivedEditor(paths['urdf'], '%s\n<!-- %s; do not edit. -->\n%s' % (first, tag, rest))
++    e.sub(r'name="body_to_base_link_joint".*?<origin xyz="([^"]*)"',
++          '%s %s %s' % (num(-bx + 0.0), num(-by + 0.0), num(-bz + 0.0)), 'body->base_link', re.M | re.S)
++    e.sub(r'name="livox_joint".*?<origin xyz="([^"]*)"',
++          '%s %s %s' % (num(mx), num(my), num(lidar_mount)), 'base_link->livox_frame', re.M | re.S)
++    e.sub(r'name="livox_joint".*?<origin xyz="[^"]*" rpy="([^"]*)"',
++          '0 %s 0' % num(round(pitch, 6)), 'base_link->livox_frame rpy', re.M | re.S)
++    total += e.flush(check)
++
++    # PX4 airframe: EV lever arm (Mid-360 IMU), range beam origin and flow lens, body FRD.
++    for path in paths['airframe']:
++        e = Editor(path)
++        for key, val in (('EKF2_EV_POS_X', bx), ('EKF2_EV_POS_Y', round(-by, 5) + 0.0),
++                         ('EKF2_EV_POS_Z', round(-bz, 5)),
++                         ('EKF2_RNG_POS_X', rx), ('EKF2_RNG_POS_Y', round(-ry, 5) + 0.0),
++                         ('EKF2_RNG_POS_Z', roff),
++                         ('EKF2_OF_POS_X', float(fm['x'])), ('EKF2_OF_POS_Y', round(-float(fm['y']), 5) + 0.0),
++                         ('EKF2_OF_POS_Z', round(-float(fm['z']), 5) + 0.0)):
++            e.sub(r'^param set-default %s (-?[0-9.]+)' % key, num(val), key)
++        total += e.flush(check)
++
++    # Guard overlay: only the vehicle-dependent keys, loaded on top of flight_envelope_guard.yaml.
++    cl = guard['clearance']
++    keys = sorted(set(cfg['vehicle_profiles'][name].get('guard', {}).get('clearance', {}))
++                  | {'hard_m', 'z_min_m', 'z_max_m'})
++    lines = ['# %s.' % tag,
++             '# Loaded ON TOP of flight_envelope_guard.yaml when this vehicle flies (test_takeoff.sh,',
++             '# nidar_mapping.launch, %s). Holds only the keys that differ.'
++             % os.path.basename(paths['fuel_launch']),
++             'flight_envelope_guard:',
++             '  spawn_world_x: %s' % num(shifted(pad['center']['x'], -by)),
++             '  spawn_world_y: %s' % num(shifted(pad['center']['y'], bx)),
++             '  spawn_world_z: %s' % num(shifted(spawn_z, bz)),
++             '  body_offset_in_base: [%s, %s, %s]' % (num(bx), num(by), num(bz))]
++    for k in keys:
++        v = cl[k]
++        lines.append('  clearance_%s: %s' % (k, str(v).lower() if isinstance(v, bool) else num(v)))
++    e = DerivedEditor(paths['guard'], '\n'.join(lines) + '\n')
++    total += e.flush(check)
++
++    # FUEL launch: rendered from nidar_fuel_upstream.launch; box, TF and z_cruise for this vehicle,
++    # the guard overlay, and algorithm.xml's spawn-dependent values overridden after its include.
++    m = guard['boundary_margin']
++    ex = guard['explore']
++    off = pad['center']['y'] + bx
++    off_x = pad['center']['x'] - by
++    slab_c = round(cruise_ci + lidar_mount / 2.0, 3)
++    src = open(FUEL_LAUNCH).read()
++    load = '<rosparam command="load" file="$(find nidar_config)/config/flight_envelope_guard.yaml" />'
++    if load in src:
++        src = src.replace(load, load + '''
++  <rosparam command="load" file="$(find nidar_config)/config/%s" />
++  <!-- algorithm.xml values that depend on this vehicle's spawn height / size (later param wins) -->
++  <param name="exploration_node/optimization/z_cruise" value="%s" type="double"/>
++  <param name="exploration_node/frontier/min_candidate_z" value="%s" type="double"/>
++  <param name="exploration_node/frontier/max_candidate_z" value="%s" type="double"/>
++  <param name="exploration_node/sdf_map/obstacles_inflation" value="%s" type="double"/>'''
++                          % (os.path.basename(paths['guard']), num(round(cruise_ci, 3)),
++                             num(round(cruise_ci - vhalf, 3)), num(round(cruise_ci + vhalf, 3)),
++                             num(float(planner['obstacles_inflation'])))
++                          # optional per-vehicle A* escape clearances (algorithm.xml astar/escape_*)
++                          + ''.join('\n  <param name="exploration_node/astar/%s" value="%s" type="double"/>'
++                                    % (k, num(float(planner['astar_' + k])))
++                                    for k in ('escape_min_clearance', 'escape_max_clearance')
++                                    if 'astar_' + k in planner))
++    e = DerivedEditor(paths['fuel_launch'], '<!-- %s from %s; do not edit. -->\n%s'
++                      % (tag, os.path.basename(FUEL_LAUNCH), src))
++    if load not in src:
++        e.changes.append(('MISS', 'guard yaml load (overlay hook)', None, None))
++    e.sub(r'name="box_min_x"\s+value="(-?[0-9.]+)"', round(ex['y_min'] + m - off, 3), 'box_min_x (camera_init)')
++    e.sub(r'name="box_max_x"\s+value="(-?[0-9.]+)"', round(ex['y_max'] - m - off, 3), 'box_max_x (camera_init)')
++    e.sub(r'name="box_min_y"\s+value="(-?[0-9.]+)"', round(off_x - (ex['x_max'] - m), 3), 'box_min_y (camera_init)')
++    e.sub(r'name="box_max_y"\s+value="(-?[0-9.]+)"', round(off_x - (ex['x_min'] + m), 3), 'box_max_y (camera_init)')
++    e.sub(r'name="box_min_z"\s+value="([0-9.]+)"', round(slab_c - zhalf, 3), 'box_min_z (camera_init)')
++    e.sub(r'name="box_max_z"\s+value="([0-9.]+)"', round(slab_c + zhalf, 3), 'box_max_z (camera_init)')
++    e.sub(r'name="traj_server/z_cruise"\s+value="([0-9.]+)"', round(cruise_ci, 3), 'traj_server/z_cruise')
++    e.sub(r'name="max_vel"\s+value="([0-9.]+)"', flight['max_vel'], 'max_vel')
++    e.sub(r'name="max_acc"\s+value="([0-9.]+)"', flight['max_acc'], 'max_acc')
++    e.sub(r'(?s)name="world_to_map_tf"\s*\n\s*args="([^"]*)"',
++          '%s %s %s 1.5707963 0 0 world map' % (shifted(pad['center']['x'], -by),
++                                                 shifted(pad['center']['y'], bx), shifted(spawn_z, bz)),
++          'world_to_map_tf args')
++    total += e.flush(check)
++    return total
++
++
++def emit_profile_config(name, out):
++    """Write the merged mission config of vehicle `name` (for the launch scripts). Exit 2 = no such
++    profile (the default vehicle), so a caller can test for one."""
++    cfg = yaml.safe_load(open(CONFIG))['nidar']
++    if name not in (cfg.get('vehicle_profiles') or {}):
++        return 2
++    pc = profile_cfg(cfg, name)
++    with open(out, 'w') as f:
++        f.write('# GENERATED by apply_mission_config.py --emit-profile-config %s: mission_config.yaml with\n'
++                '# nidar.vehicle_profiles.%s merged over it. Do not edit.\n' % (name, name))
++        yaml.safe_dump({'nidar': pc}, f, default_flow_style=False, sort_keys=False)
++    return 0
++
++
+ def main():
+     ap = argparse.ArgumentParser()
+     ap.add_argument('--check', action='store_true',
+                     help='report what would change without writing')
++    ap.add_argument('--emit-profile-config', nargs=2, metavar=('VEHICLE', 'OUT'),
++                    help='write VEHICLE\'s merged mission config to OUT and exit (2 = no such profile)')
+     args = ap.parse_args()
++    if args.emit_profile_config:
++        return emit_profile_config(*args.emit_profile_config)
+ 
+     cfg = yaml.safe_load(open(CONFIG))['nidar']
+     arena_key = cfg['arena']['active']
+@@ -485,6 +799,13 @@ def main():
+     print('%s' % ('-' * 66))
+ 
+     errors, warnings = validate(cfg)
++    # Vehicle profiles are validated too (their errors only; their notes repeat the default's).
++    for name in sorted(cfg.get('vehicle_profiles') or {}):
++        if name not in VEHICLE_PROFILES:
++            errors.append('vehicle_profiles.%s: unknown vehicle (known: %s)'
++                          % (name, ', '.join(sorted(VEHICLE_PROFILES))))
++            continue
++        errors += ['[profile %s] %s' % (name, m) for m in validate(profile_cfg(cfg, name))[0]]
+     for w in warnings:
+         print('  [NOTE] %s' % w)
+     if errors:
+@@ -983,6 +1304,10 @@ def main():
+         if not args.check:
+             open(WORLD, 'w').write(world)
+ 
++    # --- vehicle profiles (own files only) ------------------------------------
++    for name in sorted(cfg.get('vehicle_profiles') or {}):
++        total += generate_profile(cfg, name, args.check)
++
+     print('%s' % ('-' * 66))
+     if args.check:
+         print('%d value(s) would change. Run without --check to apply.' % total)
+diff --git a/catkin_ws/src/nidar_slam/launch/nidar_mapping.launch b/catkin_ws/src/nidar_slam/launch/nidar_mapping.launch
+index 9a35b2b6..55b37980 100644
+--- a/catkin_ws/src/nidar_slam/launch/nidar_mapping.launch
++++ b/catkin_ws/src/nidar_slam/launch/nidar_mapping.launch
+@@ -10,7 +10,9 @@
+     <arg name="vehicle" default="x500_vlp16" />
+     <!-- Every vehicle but the VLP-16 one flies on its LiDAR's own IMU, with flow fusion. -->
+     <arg name="lidar_imu" value="$(eval vehicle != 'x500_vlp16')" />
+-    <arg name="lio_config" value="$(eval 'nidar_sim.yaml' if vehicle == 'x500_vlp16' else 'nidar_sim_' + vehicle[5:] + '.yaml')" />
++    <!-- 2026-11-20: a vehicle-profile vehicle (f450_mid360) has its own generated file,
++         nidar_sim_<vehicle>.yaml; the x500 names are unchanged. -->
++    <arg name="lio_config" value="$(eval 'nidar_sim.yaml' if vehicle == 'x500_vlp16' else ('nidar_sim_' + vehicle[5:] + '.yaml' if vehicle.startswith('x500_') else 'nidar_sim_' + vehicle + '.yaml'))" />
+     <!-- lio_config_override (2026-11-02): a file name in config/fast_lio/ loaded ON TOP of the one
+          above, so it holds only the keys that differ. hw_bringup.sh passes nidar_hw_mid360.yaml
+          for the real drone (publishers nobody reads switched off); the mount stays in the
+@@ -53,8 +55,14 @@
+          nidar.flow_sensor in mission_config.yaml; idles when that is disabled. -->
+     <!-- It reads nidar.flow_sensor and the guard's body offset, and this launch starts before the
+          ones that load them, so it loads both itself (the same files; loading twice is harmless). -->
+-    <rosparam command="load" file="$(find nidar_config)/config/mission_config.yaml" />
++    <!-- 2026-11-20 vehicle profiles: test_takeoff.sh passes the profile's merged mission config and
++         its guard overlay (flight_envelope_guard_<vehicle>.yaml) for a non-default vehicle. The
++         defaults load exactly what was loaded before. -->
++    <arg name="mission_config" default="$(find nidar_config)/config/mission_config.yaml" />
++    <arg name="guard_overlay" default="" />
++    <rosparam command="load" file="$(arg mission_config)" />
+     <rosparam command="load" file="$(find nidar_config)/config/flight_envelope_guard.yaml" />
++    <rosparam if="$(eval guard_overlay != '')" command="load" file="$(arg guard_overlay)" />
+     <node if="$(arg lidar_imu)" pkg="nidar_slam" type="flow_velocity.py" name="flow_velocity" output="screen" />
+ 
+     <!-- Publish actual drone trajectory path from FAST-LIO odometry -->
+diff --git a/simulation/px4_1162_overlay/ROMFS/px4fmu_common/init.d-posix/airframes/CMakeLists.txt b/simulation/px4_1162_overlay/ROMFS/px4fmu_common/init.d-posix/airframes/CMakeLists.txt
+index 8e8fc3d2..5173bf71 100644
+--- a/simulation/px4_1162_overlay/ROMFS/px4fmu_common/init.d-posix/airframes/CMakeLists.txt
++++ b/simulation/px4_1162_overlay/ROMFS/px4fmu_common/init.d-posix/airframes/CMakeLists.txt
+@@ -41,6 +41,7 @@ px4_add_romfs_files(
+ 	1026_gazebo-classic_x500_mid360
+ 	1027_gazebo-classic_x500_airy96
+ 	1028_gazebo-classic_x500_jt128
++	1029_gazebo-classic_f450_mid360
+ 	1013_gazebo-classic_iris_vision
+ 	1013_gazebo-classic_iris_vision.post
+ 	1015_gazebo-classic_iris_depth_camera

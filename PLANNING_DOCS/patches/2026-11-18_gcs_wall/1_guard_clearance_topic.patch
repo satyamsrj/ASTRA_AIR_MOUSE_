@@ -1,0 +1,201 @@
+--- a/catkin_ws/src/nidar_safety/scripts/flight_envelope_guard.py	2026-11-18 15:01:16.338859933 +0000
++++ b/catkin_ws/src/nidar_safety/scripts/flight_envelope_guard.py	2026-11-18 15:40:25.842465156 +0000
+@@ -29,6 +29,7 @@
+     sys.path.insert(0, catkin_py)
+ 
+ import csv
++import json
+ import math
+ import time
+ import numpy as np
+@@ -380,6 +381,13 @@
+         # ROS Publishers
+         self.pub_target = rospy.Publisher('/mavros/setpoint_raw/local', PositionTarget, queue_size=10)
+         self.pub_status = rospy.Publisher('/flight_envelope_guard/status', String, queue_size=10)
++        # 2026-11-18 GCS wall-closeness feed: small JSON String at 5 Hz, read-only view of the
++        # clearance state (never feeds back into any command). Separate timer, own try/except.
++        self.pub_clearance = rospy.Publisher('/nidar/guard/clearance', String, queue_size=1)
++        self.clearance_pub_rate = float(rospy.get_param(param_ns + 'clearance_pub_rate', 5.0))
++        if self.clearance_pub_rate > 0.0:
++            self.clearance_pub_timer = rospy.Timer(
++                rospy.Duration(1.0 / self.clearance_pub_rate), self._clearance_pub_cb)
+ 
+         # 20 Hz streaming timer for continuous PX4 OFFBOARD lock
+         timer_period = 1.0 / self.publish_rate if self.publish_rate > 0 else 0.05
+@@ -466,6 +474,71 @@
+         self._rear_mem_last = None        # (stamp_s, (x, y, yaw)) of the last memory update
+         self.clr_rear_mem_n = 0           # remembered points merged into the last scan (diag)
+         self.clr_rear_cap = False         # backward cap applied on the last filter call (diag)
++        self.clr_code_last = None         # raw clearance code of the last accepted command (GCS feed)
++        self.clr_code_time = None         # rospy.Time of that command
++
++    @staticmethod
++    def _sector_mins(pts, n=12):
++        """Min range per sector, n sectors of 360/n deg, sector 0 centred on the nose, index
++        increasing counter-clockwise (towards the left, +y body). inf where a sector is empty."""
++        out = np.full(n, np.inf)
++        if pts is None or pts.shape[0] == 0:
++            return out
++        d = np.hypot(pts[:, 0], pts[:, 1])
++        k = np.floor(((np.arctan2(pts[:, 1], pts[:, 0]) + math.pi / n) % (2 * math.pi))
++                     / (2 * math.pi) * n).astype(int) % n
++        np.minimum.at(out, k, d)
++        return out
++
++    def clearance_snapshot(self):
++        """Dict for /nidar/guard/clearance (JSON). Read-only view of the clearance state:
++        d (nearest wall m or None), bear (deg, body frame, 0 = nose, +90 = left, None),
++        age (scan age s or None), active (clearance enabled and scan fresh), state, hard/slow,
++        cap/push/clamp/urgent/rear_cap flags, brake (m/s^2 magnitude), rear_n (remembered points
++        merged into the scan), sec (12 min ranges, sector 0 at the nose, +30 deg each, None =
++        nothing seen), mem (12 flags: that sector's minimum comes from the rear memory)."""
++        now = rospy.Time.now()
++        t = getattr(self, 'clearance_scan_time', None)
++        age = None if t is None or t.to_sec() == 0.0 else round((now - t).to_sec(), 3)
++        d, nrm = getattr(self, 'clearance_near', (float('inf'), None))
++        finite = d is not None and math.isfinite(d)
++        bear = None
++        if finite and nrm is not None:
++            bear = round(math.degrees(math.atan2(-nrm[1], -nrm[0])), 1)   # n_away -> to the wall
++        enable = bool(getattr(self, 'clearance_enable', True))
++        state = getattr(self, 'clearance_state', 'OK')
++        active = bool(enable and age is not None and clr.scan_is_fresh(age, self.clearance_stale_s)
++                      and state == 'OK')
++        sec, mem = [None] * 12, [0] * 12
++        if active:
++            comb = self._sector_mins(self.clearance_pts)
++            live = self._sector_mins(getattr(self, 'clearance_live_pts', None))
++            sec = [round(float(v), 2) if math.isfinite(v) else None for v in comb]
++            mem = [int(math.isfinite(c) and c < l - 1e-3) for c, l in zip(comb, live)]
++        code, ct = getattr(self, 'clr_code_last', None), getattr(self, 'clr_code_time', None)
++        code_fresh = code is not None and ct is not None and (now - ct).to_sec() < 0.5
++        bw = getattr(self, 'clr_brake_w', (0.0, 0.0))
++        return {
++            'd': round(d, 3) if finite else None, 'bear': bear, 'age': age,
++            'active': active, 'enabled': enable, 'state': state,
++            'hard': float(self.clearance_hard_m), 'slow': float(self.clearance_slow_m),
++            'cap': bool(active and (self.clearance_sectors or getattr(self, 'clr_near_wall', False))),
++            'push': bool(getattr(self, 'clr_latched', False) or getattr(self, 'clr_hold_latched', False)
++                         or (code_fresh and code == 'CLEARANCE_PUSH')),
++            'clamp': bool(code_fresh and code == 'CLEARANCE_CLAMP'),
++            'urgent': bool(getattr(self, 'clr_brake_urgent', False)),
++            'brake': round(math.hypot(bw[0], bw[1]), 3),
++            'rear_n': int(getattr(self, 'clr_rear_mem_n', 0)),
++            'rear_cap': bool(getattr(self, 'clr_rear_cap', False)),
++            'sec': sec, 'mem': mem,
++        }
++
++    def _clearance_pub_cb(self, _event):
++        try:
++            self.pub_clearance.publish(String(data=json.dumps(self.clearance_snapshot(),
++                                                              separators=(',', ':'))))
++        except Exception as exc:   # never let a display feed disturb the guard
++            rospy.logwarn_throttle(30.0, f"[FlightEnvelopeGuard] clearance feed: {exc}")
+ 
+     _DIAG_BASE_COLS = 24     # columns before the clr_* ones; short REJECT rows are padded to it
+ 
+@@ -1378,6 +1451,7 @@
+             xw_clamped, yw_clamped, vx_w, vy_w, ax_w, ay_w, clr_code = self._clearance_filter(
+                 pose_w, xw_clamped, yw_clamped, vx_w, vy_w, ax_w, ay_w)
+             clr_code_raw = clr_code
++            self.clr_code_last, self.clr_code_time = clr_code, rospy.Time.now()   # GCS feed only
+             # 2026-11-17 smooth B: continuous sent position (PUSH passes at once).
+             xw_clamped, yw_clamped = self._smooth_position(
+                 pose_w, p_fuel, (xw_clamped, yw_clamped), clr_code)
+--- a/catkin_ws/src/nidar_safety/test/test_flight_envelope_guard.py	2026-11-18 15:03:44.893321858 +0000
++++ b/catkin_ws/src/nidar_safety/test/test_flight_envelope_guard.py	2026-11-18 15:40:39.546333039 +0000
+@@ -7,6 +7,7 @@
+     python3 -m unittest catkin_ws.src.nidar_safety.test.test_flight_envelope_guard
+ or just: python3 -m unittest (from this directory).
+ """
++import json
+ import math
+ import os
+ import sys
+@@ -31,6 +32,7 @@
+ from quadrotor_msgs.msg import PositionCommand  # noqa: E402
+ from std_msgs.msg import String  # noqa: E402
+ import flight_envelope_guard as feg  # noqa: E402
++import clearance as clr_mod  # noqa: E402
+ from flight_envelope_guard import limit_setpoint_step  # noqa: E402
+ 
+ 
+@@ -1778,6 +1780,78 @@
+             self.assertEqual(on['dmin'], off['dmin'])
+             self.assertGreater(on['dmin'], 0.40)
+ 
++    # ---- 2026-11-18 GCS wall-closeness feed (/nidar/guard/clearance) ----
++    def _feed_scan(self, live, mem=None, age=0.05):
++        g = self.g
++        g.clearance_enable = True
++        g.clearance_stale_s = 0.3
++        g.clearance_scan_time = rospy.Time.from_sec(self.t - age)
++        g.clearance_live_pts = live
++        g.clearance_pts = live if mem is None else np.concatenate([live, mem], axis=0)
++        g.clearance_near = clr_mod.nearest_obstacle(g.clearance_pts)
++        g.clr_rear_mem_n = 0 if mem is None else int(mem.shape[0])
++
++    def test_feed_no_scan_is_inactive_and_json_safe(self):
++        snap = self.g.clearance_snapshot()
++        self.assertIsNone(snap['d'])
++        self.assertIsNone(snap['age'])
++        self.assertFalse(snap['active'])
++        self.assertEqual(snap['sec'], [None] * 12)
++        json.dumps(snap)
++
++    def test_feed_nearest_distance_bearing_and_sectors(self):
++        # wall 0.6 m ahead (nose) and one 1.0 m to the left (+y)
++        ahead = np.stack([np.full(5, 0.6), np.linspace(-0.05, 0.05, 5)], axis=1)
++        left = np.stack([np.linspace(-0.05, 0.05, 5), np.full(5, 1.0)], axis=1)
++        self._feed_scan(np.concatenate([ahead, left]))
++        snap = self.g.clearance_snapshot()
++        self.assertTrue(snap['active'])
++        self.assertAlmostEqual(snap['d'], 0.6, delta=0.01)
++        self.assertAlmostEqual(snap['bear'], 0.0, delta=3.0)
++        self.assertAlmostEqual(snap['sec'][0], 0.6, delta=0.01)
++        self.assertAlmostEqual(snap['sec'][3], 1.0, delta=0.01)   # +90 deg = left
++        self.assertIsNone(snap['sec'][6])                           # nothing behind
++        self.assertEqual(sum(snap['mem']), 0)
++        self.assertEqual((snap['hard'], snap['slow']), (0.32, 0.60))
++        json.dumps(snap)
++
++    def test_feed_marks_rear_memory_sector_and_stale(self):
++        live = np.stack([np.full(5, 1.5), np.linspace(-0.05, 0.05, 5)], axis=1)
++        mem = np.stack([np.full(5, -0.7), np.linspace(-0.05, 0.05, 5)], axis=1)
++        self._feed_scan(live, mem)
++        snap = self.g.clearance_snapshot()
++        self.assertEqual(snap['rear_n'], 5)
++        self.assertEqual(snap['mem'][6], 1)
++        self.assertEqual(sum(snap['mem']), 1)
++        self.assertAlmostEqual(abs(snap['bear']), 180.0, delta=3.0)
++        self.t += 1.0                      # scan now 1.05 s old: stale
++        snap = self.g.clearance_snapshot()
++        self.assertFalse(snap['active'])
++        self.assertEqual(snap['sec'], [None] * 12)
++
++    def test_feed_flags(self):
++        self._feed_scan(np.stack([np.full(5, 0.3), np.linspace(-0.05, 0.05, 5)], axis=1))
++        g = self.g
++        g.clr_latched = True
++        g.clr_brake_urgent = True
++        g.clr_rear_cap = True
++        g.clr_brake_w = (0.3, 0.4)
++        g.clr_code_last, g.clr_code_time = 'CLEARANCE_CLAMP', rospy.Time.from_sec(self.t - 0.1)
++        snap = g.clearance_snapshot()
++        self.assertTrue(snap['push'] and snap['clamp'] and snap['urgent'] and snap['rear_cap'])
++        self.assertAlmostEqual(snap['brake'], 0.5, places=3)
++        g.clr_code_time = rospy.Time.from_sec(self.t - 2.0)         # old command: no CLAMP
++        self.assertFalse(g.clearance_snapshot()['clamp'])
++
++    def test_feed_publish_cb_never_raises(self):
++        out = []
++        self.g.pub_clearance = SimpleNamespace(publish=out.append)
++        self.g._clearance_pub_cb(None)
++        self.assertEqual(len(out), 1)
++        self.assertIn('"d":null', out[0].data)
++        self.g.pub_clearance = SimpleNamespace(publish=lambda m: 1 / 0)
++        self.g._clearance_pub_cb(None)     # swallowed
++
+ 
+ if __name__ == '__main__':
+     unittest.main()
