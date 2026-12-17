@@ -27,7 +27,11 @@ import threading
 import time
 from typing import Any, Generator
 
-import cv2
+try:
+    import cv2
+except ImportError:
+    cv2 = None
+
 import numpy as np
 
 from app.core.config import settings
@@ -39,9 +43,9 @@ except ImportError:
 
 
 class VisionService:
-    def __init__(self, weights_path: str = "weights/best.onnx") -> None:
-        self.weights_path = weights_path
-        self.session: ort.InferenceSession | None = None
+    def __init__(self, weights_path: str | None = None) -> None:
+        self.weights_path = weights_path or settings.WEIGHTS_PATH
+        self.session: Any = None
         self.model_loaded = False
         self.model_name = "YOLO26s-Person (Laptop)"
         self.input_size = (960, 960)
@@ -53,7 +57,7 @@ class VisionService:
         self.reconnect_interval: float = getattr(settings, "FC_RECONNECT_INTERVAL", 3.0)
 
         # Video Capture Client (Network Stream only — NEVER local webcam)
-        self.cap: cv2.VideoCapture | None = None
+        self.cap: Any = None
         self.is_running = False
         self.camera_status: str = "OFFLINE"  # OFFLINE | CONNECTING | CONNECTED | RECONNECTING
         self.receiving_frames = False
@@ -167,6 +171,9 @@ class VisionService:
 
     def _open_fc_stream(self) -> bool:
         """Attempt connection to FC/Jetson network camera stream (RTSP/HTTP/UDP)."""
+        if cv2 is None:
+            self.camera_status = "OFFLINE"
+            return False
         # Fast reachability check to prevent socket hanging when FC is offline
         if not self._is_stream_reachable():
             self.camera_status = "OFFLINE"
@@ -195,6 +202,12 @@ class VisionService:
         Continuous loop receiving frames exclusively from FC/Jetson stream,
         running laptop-side YOLO26s inference, and rendering dashboard HUD.
         """
+        if cv2 is None:
+            print("[Vision] OpenCV (cv2) not installed; FC camera receiver disabled.")
+            self.is_running = False
+            self.camera_status = "OFFLINE"
+            return
+
         prev_time = time.time()
 
         while self.is_running:

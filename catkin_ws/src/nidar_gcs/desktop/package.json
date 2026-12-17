@@ -1,0 +1,67 @@
+{
+  "name": "offgrid-gcs-desktop",
+  "version": "1.0.0",
+  "private": true,
+  "description": "OffGrid GCS — ASTRA AirMouse Ground Control Station Desktop Application",
+  "main": "main.js",
+  "scripts": {
+    "ensure-frontend": "node scripts/ensure-frontend.js",
+    "dev": "npm run ensure-frontend && node scripts/launch-electron.js",
+    "dist:linux": "cd ../frontend && npm run build && cd ../desktop && electron-builder --linux",
+    "dist:win": "cd ../frontend && npm run build && cd ../desktop && electron-builder --win"
+  },
+  "devDependencies": {
+    "electron": "^45.8.1",
+    "electron-builder": "^26.18.0"
+  },
+  "build": {
+    "appId": "com.astra.offgrid.gcs",
+    "productName": "OffGrid GCS",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "../frontend/dist",
+        "to": "frontend/dist"
+      },
+      {
+        "from": "../../nidar_config",
+        "to": "nidar_config"
+      },
+      {
+        "from": "../backend",
+        "to": "backend",
+        "filter": [
+          "**/*",
+          "!.venv/**",
+          "!__pycache__/**",
+          "!**/__pycache__/**",
+          "!tests/**"
+        ]
+      }
+    ],
+    "linux": {
+      "target": [
+        "AppImage",
+        "deb"
+      ],
+      "category": "Utility"
+    },
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    }
+  }
+}

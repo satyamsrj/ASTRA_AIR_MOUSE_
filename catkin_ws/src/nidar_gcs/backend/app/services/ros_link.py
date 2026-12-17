@@ -12,6 +12,7 @@ import asyncio
 import base64
 import json
 import os
+import shlex
 import sys
 import time
 from typing import Any, Callable, Dict, List, Optional
@@ -19,6 +20,21 @@ from typing import Any, Callable, Dict, List, Optional
 from app.core.config import settings
 
 BRIDGE_SCRIPT = os.path.join(settings.NIDAR_GCS_DIR, "scripts", "gcs_ros_bridge.py")
+
+
+def _detect_ros_setup_scripts(env: Dict[str, str]) -> List[str]:
+    """Return ROS setup.bash files to source when launching outside a sourced shell."""
+    custom = env.get("NIDAR_ROS_SETUP", "").strip()
+    if custom:
+        return [p for p in custom.split(os.pathsep) if os.path.isfile(p)]
+    scripts: List[str] = []
+    for candidate in (
+        "/opt/ros/noetic/setup.bash",
+        os.path.join(settings.NIDAR_ROOT, "catkin_ws", "devel", "setup.bash"),
+    ):
+        if os.path.isfile(candidate):
+            scripts.append(candidate)
+    return scripts
 
 
 class RosLink:
@@ -76,18 +92,45 @@ class RosLink:
         await self._kill()
 
     async def _supervise(self) -> None:
+        warned_no_ros = False
         while True:
             try:
-                # The bridge must run with the plain ROS environment: os.environ is the
-                # environment start_gcs.sh sourced (the backend's own extra packages are added to
-                # sys.path in run.py, not to PYTHONPATH, so they never leak into ROS processes).
+                env = self._bridge_env()
+                if sys.platform == "win32":
+                    if not warned_no_ros:
+                        print("[RosLink] ROS bridge skipped on Windows (hardware radio / vision remain active).", file=sys.stderr)
+                        warned_no_ros = True
+                    await asyncio.sleep(5.0)
+                    continue
+
+                if not os.path.isfile(BRIDGE_SCRIPT):
+                    if not warned_no_ros:
+                        print(f"[RosLink] Bridge script not found at {BRIDGE_SCRIPT}; ROS bridge disabled.", file=sys.stderr)
+                        warned_no_ros = True
+                    await asyncio.sleep(5.0)
+                    continue
+
+                if "ROS_DISTRO" in env:
+                    cmd = ["python3", "-u", BRIDGE_SCRIPT]
+                else:
+                    setups = _detect_ros_setup_scripts(env)
+                    if not setups:
+                        if not warned_no_ros:
+                            print("[RosLink] ROS_DISTRO not set and no setup.bash found; skipping ROS bridge.", file=sys.stderr)
+                            warned_no_ros = True
+                        await asyncio.sleep(5.0)
+                        continue
+                    source_chain = " && ".join(f"source {shlex.quote(s)}" for s in setups)
+                    cmd = ["bash", "-lc", f"{source_chain} && exec python3 -u {shlex.quote(BRIDGE_SCRIPT)}"]
+
+                # The bridge runs in a clean ROS environment (backend pydeps are on sys.path only).
                 self._proc = await asyncio.create_subprocess_exec(
-                    "python3", "-u", BRIDGE_SCRIPT,
+                    *cmd,
                     stdin=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.DEVNULL,
                     limit=16 * 1024 * 1024,
-                    env=self._bridge_env(),
+                    env=env,
                 )
                 await self._read(self._proc)
             except asyncio.CancelledError:

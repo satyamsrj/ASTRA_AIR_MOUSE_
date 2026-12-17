@@ -20,6 +20,7 @@ import os
 import re
 import signal
 import subprocess
+import sys
 import time
 from typing import Any, AsyncGenerator, Dict, List, Optional
 
@@ -258,6 +259,12 @@ class SimulationService:
         if self._sim_running_elsewhere():
             self._attach("ATTACHED TO A SIMULATION ALREADY RUNNING")
             return {"ok": True, "detail": "attached"}
+        if sys.platform == "win32" or not settings.SIM_AVAILABLE:
+            msg = ("Simulation scripts unavailable on Windows host — use Docker or Ubuntu ROS host"
+                   if sys.platform == "win32"
+                   else f"Simulation script not found at {settings.SIM_START_SCRIPT}")
+            self.add_event(msg, "WARN")
+            return {"ok": False, "detail": msg}
 
         self._reset_run()
         log_dir = os.path.join(settings.NIDAR_ROOT, "logs", "gcs")
@@ -298,26 +305,33 @@ class SimulationService:
         self.sim_state = "RESETTING"
         self.add_event("SIMULATION RESET — STOPPING ALL SIMULATION PROCESSES", "WARN")
         if self._proc_alive():
-            try:
-                os.killpg(self.proc.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
+            if hasattr(os, "killpg"):
+                try:
+                    os.killpg(self.proc.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+            else:
+                self.proc.terminate()
             for _ in range(50):
                 if self.proc.poll() is not None:
                     break
                 await asyncio.sleep(0.1)
             if self.proc.poll() is None:
-                try:
-                    os.killpg(self.proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-        try:
-            stopper = await asyncio.create_subprocess_exec(
-                "bash", settings.SIM_STOP_SCRIPT, stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL, env=dict(os.environ))
-            await asyncio.wait_for(stopper.wait(), 60.0)
-        except Exception as e:
-            self.add_event("STOP SCRIPT FAILED: %s" % e, "ERROR")
+                if hasattr(os, "killpg"):
+                    try:
+                        os.killpg(self.proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                else:
+                    self.proc.kill()
+        if sys.platform != "win32" and os.path.isfile(settings.SIM_STOP_SCRIPT):
+            try:
+                stopper = await asyncio.create_subprocess_exec(
+                    "bash", settings.SIM_STOP_SCRIPT, stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL, env=dict(os.environ))
+                await asyncio.wait_for(stopper.wait(), 60.0)
+            except Exception as e:
+                self.add_event("STOP SCRIPT FAILED: %s" % e, "ERROR")
         await self.link.restart()
         self.proc = None
         if self._log_fh:

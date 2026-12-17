@@ -121,6 +121,7 @@ async def system_status() -> dict[str, Any]:
     return {
         "hardware_connected": bool(hw_provider and hw_provider.link_status == "CONNECTED"),
         "simulation_running": sim_provider.get_state().get("sim_state") == "RUNNING",
+        "sim_available": settings.SIM_AVAILABLE,
         "timestamp": time.time(),
     }
 

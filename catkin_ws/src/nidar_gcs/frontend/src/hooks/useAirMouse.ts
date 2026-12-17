@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
+import { WS_BASE } from '@/services/apiBase';
 import type {
   AirMouseConnectionState,
   AirMouseGesture,
@@ -209,7 +210,7 @@ export function useAirMouse(autoStart = false) {
       return;
     }
 
-    const wsUrl = (import.meta.env.VITE_WS_URL || 'ws://localhost:8000/api/ws') + '/hardware';
+    const wsUrl = (import.meta.env.VITE_WS_URL || WS_BASE) + '/hardware';
     setConnectionState('CONNECTING');
     setConnectionError(null);
 

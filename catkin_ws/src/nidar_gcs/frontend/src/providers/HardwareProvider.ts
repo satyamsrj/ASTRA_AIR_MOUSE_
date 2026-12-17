@@ -19,6 +19,7 @@ import type {
   IHardwareProvider,
 } from './types';
 import { useHardwareStore } from '@/store';
+import { API_BASE } from '@/services/apiBase';
 
 export class HardwareProvider
   implements
@@ -34,7 +35,7 @@ export class HardwareProvider
   private baseUrl: string;
   private ws: WebSocket | null = null;
 
-  constructor(baseUrl: string = 'http://localhost:8000') {
+  constructor(baseUrl: string = API_BASE) {
     this.baseUrl = baseUrl;
   }
 
