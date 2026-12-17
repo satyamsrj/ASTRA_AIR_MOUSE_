@@ -51,7 +51,7 @@ find_package(catkin REQUIRED COMPONENTS
   std_msgs
   pcl_ros
   tf
-  livox_ros_driver
+  livox_ros_driver2
   message_generation
   eigen_conversions
 )
@@ -85,5 +85,13 @@ catkin_package(
 )
 
 add_executable(fastlio_mapping src/laserMapping.cpp include/ikd-Tree/ikd_Tree.cpp src/preprocess.cpp)
+# laserMapping.cpp includes the generated fast_lio/Pose6D.h: build the messages first (a parallel
+# build raced past them on the Jetson, 3 Dec 2026).
+add_dependencies(fastlio_mapping ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
 target_link_libraries(fastlio_mapping ${catkin_LIBRARIES} ${PCL_LIBRARIES} ${PYTHON_LIBRARIES})
 target_include_directories(fastlio_mapping PRIVATE ${PYTHON_INCLUDE_DIRS})
+# lidar_type 5 (XYZIRT_ABS, RoboSense Airy / Hesai JT128): catkin run_tests_fast_lio
+if(CATKIN_ENABLE_TESTING)
+  catkin_add_gtest(test_xyzirt_abs test/test_xyzirt_abs.cpp src/preprocess.cpp)
+  target_link_libraries(test_xyzirt_abs ${catkin_LIBRARIES} ${PCL_LIBRARIES})
+endif()

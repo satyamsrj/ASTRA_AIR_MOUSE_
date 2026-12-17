@@ -41,7 +41,7 @@ void Preprocess::set(bool feat_en, int lid_type, double bld, int pfilt_num)
   point_filter_num = pfilt_num;
 }
 
-void Preprocess::process(const livox_ros_driver::CustomMsg::ConstPtr &msg, PointCloudXYZI::Ptr &pcl_out)
+void Preprocess::process(const livox_ros_driver2::CustomMsg::ConstPtr &msg, PointCloudXYZI::Ptr &pcl_out)
 {  
   avia_handler(msg);
   *pcl_out = pl_surf;
@@ -81,7 +81,11 @@ void Preprocess::process(const sensor_msgs::PointCloud2::ConstPtr &msg, PointClo
   case MARSIM:
     sim_handler(msg);
     break;
-  
+
+  case XYZIRT_ABS:
+    xyzirt_abs_handler(msg);
+    break;
+
   default:
     printf("Error LiDAR Type");
     break;
@@ -89,7 +93,7 @@ void Preprocess::process(const sensor_msgs::PointCloud2::ConstPtr &msg, PointClo
   *pcl_out = pl_surf;
 }
 
-void Preprocess::avia_handler(const livox_ros_driver::CustomMsg::ConstPtr &msg)
+void Preprocess::avia_handler(const livox_ros_driver2::CustomMsg::ConstPtr &msg)
 {
   pl_surf.clear();
   pl_corn.clear();
@@ -428,6 +432,52 @@ void Preprocess::sim_handler(const sensor_msgs::PointCloud2::ConstPtr &msg) {
         added_pt.normal_y = 0;
         added_pt.normal_z = 0;
         added_pt.curvature = 0.0;
+        pl_surf.points.push_back(added_pt);
+    }
+}
+
+// lidar_type 5 (RoboSense Airy via rslidar_sdk XYZIRT, Hesai JT128 via HesaiLidar_ROS_2.0). Each
+// point carries its absolute time; FAST-LIO wants the time since the scan start in ms (curvature),
+// with the scan start pushed alongside the cloud (scan_t0, used by laserMapping's
+// standard_pcl_cbk). The scan start is the earliest point: the order points arrive in is not
+// relied on, and IMU_Processing sorts by curvature before de-skewing.
+void Preprocess::xyzirt_abs_handler(const sensor_msgs::PointCloud2::ConstPtr &msg)
+{
+    pl_surf.clear();
+    pl_corn.clear();
+    pl_full.clear();
+    scan_t0 = msg->header.stamp.toSec();
+
+    pcl::PointCloud<xyzirt_abs_ros::Point> pl_orig;
+    pcl::fromROSMsg(*msg, pl_orig);
+    const int plsize = pl_orig.points.size();
+    if (plsize == 0) return;
+
+    double t0 = std::numeric_limits<double>::max();
+    for (const auto &p : pl_orig.points)
+        if (std::isfinite(p.timestamp) && p.timestamp < t0) t0 = p.timestamp;
+    if (t0 == std::numeric_limits<double>::max()) return;
+    scan_t0 = t0;
+
+    pl_surf.reserve(plsize / std::max(1, point_filter_num) + 1);
+    const double blind2 = blind * blind;
+    for (int i = 0; i < plsize; i++)
+    {
+        // Decimate by index. Drivers emit column by column, so keep point_filter_num coprime with
+        // the ring count or the same rings are kept every column and whole elevation bands vanish.
+        if (i % point_filter_num != 0) continue;
+        const xyzirt_abs_ros::Point &p = pl_orig.points[i];
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) || !std::isfinite(p.timestamp)) continue;
+        if (double(p.x) * p.x + double(p.y) * p.y + double(p.z) * p.z < blind2) continue;
+        PointType added_pt;
+        added_pt.x = p.x;
+        added_pt.y = p.y;
+        added_pt.z = p.z;
+        added_pt.intensity = p.intensity;
+        added_pt.normal_x = 0;
+        added_pt.normal_y = 0;
+        added_pt.normal_z = 0;
+        added_pt.curvature = float((p.timestamp - t0) * 1000.0);  // ms after the scan start
         pl_surf.points.push_back(added_pt);
     }
 }
