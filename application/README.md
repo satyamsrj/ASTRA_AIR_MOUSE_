@@ -1,4 +1,4 @@
-# OffGrid GCS v1.0.0 — Standalone Desktop Application
+# OffGrid GCS v1.1.0 — Standalone Desktop Application
 
 Self-contained Electron desktop application folder for **Windows 10/11** and **Ubuntu 20.04/22.04**.
 
