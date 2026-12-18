@@ -5,10 +5,10 @@ import type { MissionEvent } from '@/types';
 type Level = MissionEvent['level'];
 
 const LEVELS: { id: Level; label: string; color: string }[] = [
-  { id: 'INFO',    label: 'INFO',  color: '#A1A1AA' },
-  { id: 'SUCCESS', label: 'OK',    color: '#00FF41' },
-  { id: 'WARN',    label: 'WARN',  color: '#FFB000' },
-  { id: 'ERROR',   label: 'ERROR', color: '#FF003C' },
+  { id: 'INFO',    label: 'INFO',  color: '#475569' },
+  { id: 'SUCCESS', label: 'OK',    color: '#059669' },
+  { id: 'WARN',    label: 'WARN',  color: '#D97706' },
+  { id: 'ERROR',   label: 'ERROR', color: '#DC2626' },
 ];
 const LEVEL_COLOR: Record<string, string> = Object.fromEntries(LEVELS.map(l => [l.id, l.color]));
 const LEVEL_RANK: Record<string, number> = { INFO: 0, SUCCESS: 1, WARN: 2, ERROR: 3 };
@@ -62,18 +62,18 @@ const hms = (t: number) => {
 };
 
 const EventRow = memo(function EventRow({ row }: { row: Row }) {
-  const color = LEVEL_COLOR[row.level] ?? '#A1A1AA';
+  const color = LEVEL_COLOR[row.level] ?? '#475569';
   return (
-    <div className="flex items-start gap-2 py-1 px-1 border-b" style={{ borderColor: '#1c1c1f' }}
+    <div className="flex items-start gap-2 py-1 px-1 border-b" style={{ borderColor: '#E2E8F0' }}
          title={row.count > 1 ? `${row.count} similar messages, ${hms(row.firstTs)} to ${hms(row.last.timestamp)}` : undefined}>
       <span className="w-[3px] self-stretch rounded-sm flex-shrink-0" style={{ background: color, opacity: row.level === 'INFO' ? 0.35 : 0.9 }} />
-      <span className="text-[10px] font-mono text-disabled flex-shrink-0 pt-px tabular-nums">{hms(row.last.timestamp)}</span>
+      <span className="text-[10px] font-mono text-muted flex-shrink-0 pt-px tabular-nums">{hms(row.last.timestamp)}</span>
       <span className="text-[11px] font-mono leading-snug flex-1 min-w-0 break-words" style={{ color }}>
         {row.last.message}
       </span>
       {row.count > 1 && (
         <span className="text-[10px] font-mono font-semibold flex-shrink-0 px-1.5 rounded tabular-nums"
-              style={{ color, background: `${color}22` }}>
+              style={{ color, background: `${color}1A` }}>
           ×{row.count}
         </span>
       )}
@@ -115,24 +115,24 @@ export function EventTimeline({ events, maxHeight = '200px' }: EventTimelineProp
 
   return (
     <div className="flex flex-col h-full min-h-0" style={{ maxHeight }}>
-      <div className="flex items-center gap-1.5 px-1 py-1.5 border-b flex-shrink-0 flex-wrap" style={{ borderColor: '#27272A' }}>
+      <div className="flex items-center gap-1.5 px-1 py-1.5 border-b flex-shrink-0 flex-wrap" style={{ borderColor: '#E2E8F0' }}>
         {LEVELS.map(l => (
           <button key={l.id} type="button"
                   onClick={() => setEnabled(s => ({ ...s, [l.id]: !s[l.id] }))}
                   className="text-[9px] font-mono tracking-wider px-1.5 py-0.5 rounded border transition-colors tabular-nums"
                   style={enabled[l.id]
-                    ? { color: l.color, borderColor: `${l.color}66`, background: `${l.color}14` }
-                    : { color: '#52525B', borderColor: '#27272A', background: 'transparent' }}
+                    ? { color: l.color, borderColor: `${l.color}55`, background: `${l.color}14` }
+                    : { color: '#64748B', borderColor: '#E2E8F0', background: 'transparent' }}
                   aria-pressed={enabled[l.id]}>
             {l.label} {counts[l.id] ?? 0}
           </button>
         ))}
-        <div className="flex items-center gap-1 flex-1 min-w-[90px] max-w-[220px] ml-1 px-1.5 rounded border" style={{ borderColor: '#27272A', background: '#0c0c0e' }}>
-          <Search size={10} className="text-disabled flex-shrink-0" />
+        <div className="flex items-center gap-1 flex-1 min-w-[90px] max-w-[220px] ml-1 px-1.5 rounded border" style={{ borderColor: '#CBD5E1', background: '#F8FAFC' }}>
+          <Search size={10} className="text-muted flex-shrink-0" />
           <input value={query} onChange={e => setQuery(e.target.value)} placeholder="search"
                  className="bg-transparent outline-none text-[10px] font-mono text-text py-0.5 w-full min-w-0" />
           {query && (
-            <button type="button" onClick={() => setQuery('')} aria-label="clear search" className="text-disabled hover:text-text">
+            <button type="button" onClick={() => setQuery('')} aria-label="clear search" className="text-muted hover:text-text">
               <X size={10} />
             </button>
           )}
@@ -140,8 +140,8 @@ export function EventTimeline({ events, maxHeight = '200px' }: EventTimelineProp
         <button type="button" onClick={() => setPaused(p => !p)}
                 className="ml-auto flex items-center gap-1 text-[9px] font-mono tracking-wider px-1.5 py-0.5 rounded border"
                 style={paused
-                  ? { color: '#FFB000', borderColor: '#FFB00066', background: '#FFB00014' }
-                  : { color: '#A1A1AA', borderColor: '#27272A' }}
+                  ? { color: '#D97706', borderColor: 'rgba(217,119,6,0.45)', background: 'rgba(217,119,6,0.10)' }
+                  : { color: '#475569', borderColor: '#E2E8F0', background: '#F8FAFC' }}
                 title={paused ? 'Resume following the newest events' : 'Stop jumping to the newest events'}>
           {paused ? <Play size={9} /> : <Pause size={9} />}
           {paused ? 'PAUSED' : 'LIVE'}
