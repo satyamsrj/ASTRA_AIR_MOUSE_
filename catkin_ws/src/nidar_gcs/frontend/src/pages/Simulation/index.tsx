@@ -2,15 +2,18 @@ import { memo, useEffect, useState, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   ChevronLeft, Play, Pause, RotateCcw, FastForward, Layers, Monitor, ShieldAlert,
+  Box, Activity, Info,
 } from 'lucide-react';
 import { useSimulationStore } from '@/store';
 import { useSimulationBackend, SIM_API_BASE } from '@/hooks/useSimulationBackend';
 import { SimulationProvider } from '@/providers/SimulationProvider';
 import { OccupancyGridMap } from '@/components/map/OccupancyGridMap';
+import { Sim3DView } from '@/components/simulation/Sim3DView';
 import { CameraView } from '@/components/camera/CameraView';
 import {
   SystemHealthRow, TelemetryValue, PanelHeader,
   MissionStateTracker, EventTimeline, BatteryBar, TopBarBadge,
+  AttitudeHUD, TelemetryCharts,
 } from '@/components/shared';
 import { ResizeDivider } from '@/components/shared/ResizeDivider';
 import { WallClearancePanel } from '@/components/shared/WallClearancePanel';
@@ -18,20 +21,25 @@ import { useResizableLayout } from '@/hooks/useResizableLayout';
 
 // ─── Simulation Controls ──────────────────────────────────────
 
-const SCENARIOS = ['scenario_01', 'scenario_02', 'scenario_03', 'scenario_04'];
-
 // START / PAUSE / RESET go to the GCS backend, which runs the real simulation
 // (scripts/test_takeoff.sh), pauses Gazebo physics, or stops every simulation process.
 const simProvider = new SimulationProvider(SIM_API_BASE);
 
-const SimControls = memo(function SimControls() {
+const SimControls = memo(function SimControls({ simAvailable }: { simAvailable: boolean }) {
   const scenario    = useSimulationStore(s => s.simConfig.scenario);
   const simState    = useSimulationStore(s => s.simConfig.state);
+  const arenaName   = useSimulationStore(s => s.arena?.name);
   const setSimConfig = useSimulationStore(s => s.setSimConfig);
 
   const [speed, setSpeed] = useState(1);
+  const [showSimHelp, setShowSimHelp] = useState(false);
 
-  const handleStart = () => { void simProvider.sendSimControl('start', { scenario }); };
+  const handleStart = () => {
+    if (!simAvailable) {
+      setShowSimHelp(true);
+    }
+    void simProvider.sendSimControl('start', { scenario });
+  };
   const handlePause = () => { void simProvider.sendSimControl('pause'); };
   const handleStop = () => { void simProvider.sendSimControl('reset'); };
 
@@ -86,9 +94,29 @@ const SimControls = memo(function SimControls() {
   };
 
   const btnBase = 'flex items-center gap-1.5 px-3 py-1.5 text-[10px] font-mono tracking-wider uppercase border transition-all duration-150';
+  const scenarioLabel = arenaName ? `SCENARIO_01 (${arenaName.toUpperCase()})` : 'SCENARIO_01';
 
   return (
-    <div className="flex items-center" style={{ borderTop: '1px solid #27272A', background: '#111113' }}>
+    <div className="relative flex items-center" style={{ borderTop: '1px solid #27272A', background: '#111113' }}>
+      {showSimHelp && (
+        <div
+          className="absolute bottom-11 left-3 z-30 max-w-lg p-3 border text-[10px] font-mono shadow-xl"
+          style={{ background: '#111113', borderColor: '#FFB000', color: '#E4E4E7' }}
+        >
+          <div className="flex items-center justify-between mb-1.5">
+            <span className="font-bold uppercase tracking-wider" style={{ color: '#FFB000' }}>
+              SIMULATION RUNTIME NOT AVAILABLE ON THIS HOST
+            </span>
+            <button type="button" onClick={() => setShowSimHelp(false)} className="text-muted hover:text-text px-1">✕</button>
+          </div>
+          <p className="text-muted leading-relaxed">
+            Gazebo Classic, PX4 SITL, FAST-LIO2, and FUEL require Linux + ROS Noetic.
+            Launch via Docker (<span className="text-cyan">python run.py gcs</span>) or on Ubuntu (<span className="text-cyan">./application/launch_gcs.sh</span>).
+            Meanwhile, you can explore the interactive 2D Grid, 3D Tactical View, Live Charts, or switch to <span className="text-amber">REAL HARDWARE</span> for Radio/RTSP links.
+          </p>
+        </div>
+      )}
+
       <div className="flex items-center border-r" style={{ borderColor: '#27272A' }}>
         <div className="flex items-center gap-2 px-3 py-1.5 border-r" style={{ borderColor: '#27272A' }}>
           <Layers size={10} color="#A1A1AA" />
@@ -97,19 +125,31 @@ const SimControls = memo(function SimControls() {
             value={scenario}
             onChange={e => setSimConfig({ scenario: e.target.value })}
             className="text-[10px] font-mono border px-2 py-0.5 outline-none"
-            style={{ background: '#18181B', color: '#00F0FF', borderColor: '#27272A', minWidth: 100 }}
+            style={{ background: '#18181B', color: '#00F0FF', borderColor: '#27272A', minWidth: 130 }}
           >
-            {SCENARIOS.map(s => <option key={s} value={s}>{s.toUpperCase()}</option>)}
+            <option value="scenario_01">{scenarioLabel}</option>
           </select>
         </div>
         <button
           onClick={cycleSpeed}
+          title="UI display speed multiplier"
           className={`${btnBase} text-muted hover:text-text`}
           style={{ borderColor: 'transparent', background: 'transparent' }}
         >
           <FastForward size={10} />
           SPEED {speed}x
         </button>
+        {!simAvailable && (
+          <button
+            type="button"
+            onClick={() => setShowSimHelp(v => !v)}
+            className="flex items-center gap-1 px-2.5 py-1.5 text-[9px] font-mono uppercase tracking-wider border-l hover:opacity-90"
+            style={{ borderColor: '#27272A', color: '#FFB000', background: 'rgba(255,176,0,0.08)' }}
+          >
+            <Info size={10} />
+            ROS/DOCKER INFO
+          </button>
+        )}
       </div>
 
       <div className="flex items-center flex-1 justify-center">
@@ -378,9 +418,17 @@ const HealthPanel = memo(function HealthPanel() {
   );
 });
 
+const SimHudPanel = memo(function SimHudPanel() {
+  const attitude = useSimulationStore(s => s.drone.attitude);
+  const position = useSimulationStore(s => s.drone.position);
+  const velocity = useSimulationStore(s => s.drone.velocity);
+  return <AttitudeHUD attitude={attitude} position={position} velocity={velocity} accent="#00F0FF" />;
+});
+
 const SimTelemetry = memo(function SimTelemetry() {
   return (
     <div className="flex flex-col h-full overflow-y-auto" style={{ scrollbarWidth: 'thin' }}>
+      <SimHudPanel />
       <MissionPanel />
       <SurvivorsPanel />
       <PositionPanel />
@@ -492,6 +540,30 @@ const SimMap = memo(function SimMap() {
   );
 });
 
+const Sim3DStage = memo(function Sim3DStage() {
+  const drone = useSimulationStore(s => s.drone);
+  const trajectory = useSimulationStore(s => s.trajectory);
+  const arena = useSimulationStore(s => s.arena);
+  const survivors = useSimulationStore(s => s.survivors);
+  const nextWaypoint = useSimulationStore(s => s.nextWaypoint);
+  return (
+    <Sim3DView
+      drone={drone}
+      trajectory={trajectory}
+      arena={arena}
+      survivors={survivors}
+      nextWaypoint={nextWaypoint}
+      className="w-full h-full"
+    />
+  );
+});
+
+const SimChartsStage = memo(function SimChartsStage() {
+  const drone = useSimulationStore(s => s.drone);
+  const clearance = useSimulationStore(s => s.clearance);
+  return <TelemetryCharts drone={drone} clearance={clearance} accent="#00F0FF" />;
+});
+
 const SimTimeline = memo(function SimTimeline() {
   const events = useSimulationStore(s => s.events);
   return <EventTimeline events={events} maxHeight="100%" />;
@@ -499,6 +571,15 @@ const SimTimeline = memo(function SimTimeline() {
 
 export default function SimulationDashboard() {
   useSimulationBackend();
+  const [stageTab, setStageTab] = useState<'map2d' | 'view3d' | 'charts'>('map2d');
+  const [simAvailable, setSimAvailable] = useState(true);
+
+  useEffect(() => {
+    fetch(`${SIM_API_BASE}/api/system/status`)
+      .then(r => (r.ok ? r.json() : null))
+      .then(d => { if (d && typeof d.sim_available === 'boolean') setSimAvailable(d.sim_available); })
+      .catch(() => {});
+  }, []);
 
   // VS Code style resizable layout for Simulation
   const {
@@ -538,19 +619,38 @@ export default function SimulationDashboard() {
         {/* LEFT: map | camera on top (layout A, as the Hardware page), event timeline below */}
         <div className="flex flex-col flex-1 overflow-hidden" style={{ minWidth: 0 }}>
           <div className="flex flex-1 overflow-hidden" style={{ minHeight: 0 }}>
-            {/* Live 2D map (brief §1, §5): the team's 2D map component, fed from the simulation */}
+            {/* Interactive Center Stage: 2D Grid Map / 3D Tactical / Live Charts */}
             <div className="flex-1 relative overflow-hidden"
               style={{ border: '1px solid #27272A', borderTop: 'none', borderLeft: 'none', minWidth: '200px' }}>
               <div
-                className="absolute top-0 left-0 z-10 px-3 py-1.5 flex items-center gap-2"
-                style={{ background: 'rgba(17,17,19,0.92)', borderBottom: '1px solid #27272A', borderRight: '1px solid #27272A' }}
+                className="absolute top-0 left-0 z-10 flex items-center"
+                style={{ background: 'rgba(17,17,19,0.94)', borderBottom: '1px solid #27272A', borderRight: '1px solid #27272A' }}
               >
-                <Layers size={9} color="#00F0FF" />
-                <span className="text-[9px] font-mono tracking-[0.18em] uppercase text-muted">
-                  LOCAL 2D OCCUPANCY GRID  —  FAST-LIO2  —  GAZEBO + PX4 SITL
-                </span>
+                {[
+                  { id: 'map2d' as const,  label: '2D GRID MAP',  icon: <Layers size={10} /> },
+                  { id: 'view3d' as const, label: '3D TACTICAL',  icon: <Box size={10} /> },
+                  { id: 'charts' as const, label: 'LIVE CHARTS',  icon: <Activity size={10} /> },
+                ].map(t => {
+                  const active = stageTab === t.id;
+                  return (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => setStageTab(t.id)}
+                      className="flex items-center gap-1.5 px-3 py-1.5 text-[9px] font-mono tracking-[0.15em] uppercase border-r transition-colors"
+                      style={{
+                        borderColor: '#27272A',
+                        color: active ? '#00F0FF' : '#A1A1AA',
+                        background: active ? 'rgba(0,240,255,0.12)' : 'transparent',
+                      }}
+                    >
+                      {t.icon}
+                      {t.label}
+                    </button>
+                  );
+                })}
               </div>
-              <SimMap />
+              {stageTab === 'map2d' ? <SimMap /> : stageTab === 'view3d' ? <Sim3DStage /> : <SimChartsStage />}
             </div>
 
             {/* Draggable Vertical Divider between Map and Camera */}
@@ -607,7 +707,7 @@ export default function SimulationDashboard() {
         </div>
       </div>
 
-      <SimControls />
+      <SimControls simAvailable={simAvailable} />
     </div>
   );
 }

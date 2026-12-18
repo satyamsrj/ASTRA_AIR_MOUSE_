@@ -1,17 +1,20 @@
 import { useState, useRef, useEffect, type ReactNode } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
-  ChevronLeft, Radio, Cpu, Activity, ShieldAlert, Wifi,
+  ChevronLeft, Radio, Activity, ShieldAlert, Wifi,
   AlertOctagon, Loader2, PowerOff, MousePointer, RotateCcw,
   PlaneTakeoff, PlaneLanding, CheckCircle2, XCircle, Radio as RadioIcon,
+  Layers, Box,
 } from 'lucide-react';
 import { useHardwareStore, type OnboardAction } from '@/store';
 import { useHardwareBackend } from '@/hooks/useHardwareBackend';
 import { OccupancyGridMap } from '@/components/map/OccupancyGridMap';
+import { Sim3DView } from '@/components/simulation/Sim3DView';
 import { CameraView, type CameraStatus } from '@/components/camera/CameraView';
 import {
   SystemHealthRow, TelemetryValue, PanelHeader,
   MissionStateTracker, EventTimeline, BatteryBar, TopBarBadge,
+  AttitudeHUD, TelemetryCharts,
 } from '@/components/shared';
 import { ResizeDivider } from '@/components/shared/ResizeDivider';
 import { WallClearancePanel } from '@/components/shared/WallClearancePanel';
@@ -419,6 +422,12 @@ function HardwareTelemetryPanel() {
 
   return (
     <div className="flex flex-col h-full overflow-y-auto" style={{ scrollbarWidth: 'thin' }}>
+      <AttitudeHUD
+        attitude={isConnected ? { roll, pitch, yaw } : { roll: null, pitch: null, yaw: null }}
+        position={isConnected ? { x: px, y: py, z: pz } : { x: null, y: null, z: null }}
+        velocity={isConnected ? { x: vx, y: vy, z: vz } : { x: null, y: null, z: null }}
+        accent="#FFB000"
+      />
       <PreflightChecklist />
 
       {/* Mission State */}
@@ -651,9 +660,11 @@ export default function HardwareDashboard() {
   const droneY      = useHardwareStore(s => s.drone.position.y);
   const arena       = useHardwareStore(s => s.arena);
 
-  // AirMouse integration
-  const airMouse = useAirMouse(false);
+  const drone       = useHardwareStore(s => s.drone);
+  const clearance   = useHardwareStore(s => s.clearance);
+  const airMouse    = useAirMouse(false);
   const [rightPanelTab, setRightPanelTab] = useState<'airmouse' | 'telemetry'>('telemetry');
+  const [stageTab, setStageTab] = useState<'map2d' | 'view3d' | 'charts'>('map2d');
 
   // VS Code style resizable layout. timelineWidth is the camera's width (beside the map);
   // bottomHeight the event timeline's height. New key prefix: old saved sizes meant other panels.
@@ -703,29 +714,60 @@ export default function HardwareDashboard() {
         {/* LEFT: Map | Camera on top, Event Timeline below */}
         <div className="flex flex-col flex-1 overflow-hidden" style={{ minWidth: 0 }}>
           <div className="flex flex-1 overflow-hidden" style={{ minHeight: 0 }}>
-            {/* 2D Local Map: takes the rest of the row; the square arena fits a near-square panel */}
+            {/* Interactive Center Stage: 2D Grid Map / 3D Tactical / Live Charts */}
             <div className="flex-1 relative overflow-hidden"
               style={{ border: '1px solid #27272A', borderTop: 'none', borderLeft: 'none', minWidth: '200px' }}>
-              <div className="absolute top-0 left-0 z-10 px-3 py-1.5 flex items-center gap-2"
-                style={{ background: 'rgba(17,17,19,0.92)', borderBottom: '1px solid #27272A', borderRight: '1px solid #27272A' }}>
-                <Cpu size={9} color="#FFB000" />
-                <span className="text-[9px] font-mono tracking-[0.18em] uppercase text-muted">
-                  LOCAL 2D OCCUPANCY GRID — FAST-LIO2 — GPS-DENIED
-                </span>
+              <div className="absolute top-0 left-0 z-10 flex items-center"
+                style={{ background: 'rgba(17,17,19,0.94)', borderBottom: '1px solid #27272A', borderRight: '1px solid #27272A' }}>
+                {[
+                  { id: 'map2d' as const,  label: '2D GRID MAP',  icon: <Layers size={10} /> },
+                  { id: 'view3d' as const, label: '3D TACTICAL',  icon: <Box size={10} /> },
+                  { id: 'charts' as const, label: 'LIVE CHARTS',  icon: <Activity size={10} /> },
+                ].map(t => {
+                  const active = stageTab === t.id;
+                  return (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => setStageTab(t.id)}
+                      className="flex items-center gap-1.5 px-3 py-1.5 text-[9px] font-mono tracking-[0.15em] uppercase border-r transition-colors"
+                      style={{
+                        borderColor: '#27272A',
+                        color: active ? '#FFB000' : '#A1A1AA',
+                        background: active ? 'rgba(255,176,0,0.12)' : 'transparent',
+                      }}
+                    >
+                      {t.icon}
+                      {t.label}
+                    </button>
+                  );
+                })}
               </div>
-              <OccupancyGridMap
-                map={map}
-                droneX={droneX}
-                droneY={droneY}
-                droneYaw={droneYaw}
-                trajectory={trajectory}
-                survivors={survivors}
-                grid={arena?.grid ?? null}
-                startPoint={arena?.entry}
-                startLabel="ENTRY / EXIT"
-                emptyHint="Live 2D map appears once the drone is connected and FAST-LIO is running."
-                className="w-full h-full"
-              />
+              {stageTab === 'map2d' ? (
+                <OccupancyGridMap
+                  map={map}
+                  droneX={droneX}
+                  droneY={droneY}
+                  droneYaw={droneYaw}
+                  trajectory={trajectory}
+                  survivors={survivors}
+                  grid={arena?.grid ?? null}
+                  startPoint={arena?.entry}
+                  startLabel="ENTRY / EXIT"
+                  emptyHint="Live 2D map appears once the drone is connected and FAST-LIO is running."
+                  className="w-full h-full"
+                />
+              ) : stageTab === 'view3d' ? (
+                <Sim3DView
+                  drone={drone}
+                  trajectory={trajectory}
+                  arena={arena}
+                  survivors={survivors}
+                  className="w-full h-full"
+                />
+              ) : (
+                <TelemetryCharts drone={drone} clearance={clearance} accent="#FFB000" />
+              )}
             </div>
             {/* Draggable Vertical Divider between Map and Camera */}
             <ResizeDivider

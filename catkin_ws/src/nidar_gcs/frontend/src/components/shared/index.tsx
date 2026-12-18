@@ -165,6 +165,8 @@ export function MissionStateTracker({ phases, current: _current }: MissionStateT
 // ─── EventTimeline ─────────────────────────────────────────────
 // Lives in ./EventTimeline.tsx (collapse of repeats, severity filter, search, live/pause).
 export { EventTimeline } from './EventTimeline';
+export { AttitudeHUD } from './AttitudeHUD';
+export { TelemetryCharts } from './TelemetryCharts';
 
 // ─── BatteryBar ───────────────────────────────────────────────
 

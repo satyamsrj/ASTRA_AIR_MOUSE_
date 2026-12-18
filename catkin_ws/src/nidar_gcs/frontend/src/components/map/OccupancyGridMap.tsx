@@ -672,29 +672,94 @@ function OccupancyGridMapImpl({
     };
   }, [hasMap, setZoom, resetView]);
 
+  const [hoverCell, setHoverCell] = useState<{ label: string; x: number; y: number } | null>(null);
+
   if (!map) {
+    const g = grid ?? { originX: -7.0, originY: -7.0, cellSize: 2.0, cellsX: 7, cellsY: 7 };
+    const cols = Array.from({ length: g.cellsX }, (_, i) => i);
+    const rows = Array.from({ length: g.cellsY }, (_, i) => g.cellsY - 1 - i); // top = north
+
     return (
       <div
-        className={`relative flex flex-col items-center justify-center h-full w-full select-none ${className}`}
+        className={`relative flex flex-col items-center justify-center h-full w-full select-none p-6 pt-12 ${className}`}
         style={{
           background: '#09090B',
           backgroundImage: `
-            linear-gradient(rgba(39,39,42,0.3) 1px, transparent 1px),
-            linear-gradient(90deg, rgba(39,39,42,0.3) 1px, transparent 1px)
+            linear-gradient(rgba(39,39,42,0.25) 1px, transparent 1px),
+            linear-gradient(90deg, rgba(39,39,42,0.25) 1px, transparent 1px)
           `,
-          backgroundSize: '40px 40px',
+          backgroundSize: '36px 36px',
         }}
       >
-        <div className="flex flex-col items-center gap-2 text-center p-6 z-10">
-          <span className="text-[13px] font-mono tracking-[0.25em] text-muted uppercase font-bold">
-            LOCAL MAP
-          </span>
-          <span className="text-[11px] font-mono tracking-widest text-disabled uppercase" style={{ color: '#FF003C' }}>
-            NO DRONE DATA
-          </span>
-          <p className="text-[9px] font-mono text-disabled max-w-sm mt-1 leading-relaxed">
-            {emptyHint}
-          </p>
+        {/* Interactive Arena Blueprint Grid */}
+        <div className="relative w-full max-w-[440px] aspect-square flex flex-col border" style={{ borderColor: '#27272A', background: 'rgba(17,17,19,0.82)' }}>
+          <div className="flex items-center justify-between px-3 py-1.5 border-b text-[9px] font-mono tracking-widest uppercase" style={{ borderColor: '#27272A' }}>
+            <span className="text-muted">ARENA GRID ({g.cellsX}×{g.cellsY} · {g.cellSize}M CELLS)</span>
+            <span style={{ color: '#FFB000' }}>AWAITING /MAP_2D</span>
+          </div>
+
+          <div
+            className="flex-1 grid gap-px p-2"
+            style={{
+              gridTemplateColumns: `repeat(${g.cellsX}, minmax(0, 1fr))`,
+              background: '#18181B',
+            }}
+            onMouseLeave={() => setHoverCell(null)}
+          >
+            {rows.map((gy) =>
+              cols.map((gx) => {
+                const label = cellLabel(gx, gy);
+                const cx = g.originX + (gx + 0.5) * g.cellSize;
+                const cy = g.originY + (gy + 0.5) * g.cellSize;
+                const isEntry = startPoint
+                  && Math.abs(startPoint.x - cx) <= g.cellSize * 0.65
+                  && Math.abs(startPoint.y - cy) <= g.cellSize * 0.65;
+                const isHovered = hoverCell?.label === label;
+                const hasDrone = droneX !== null && droneY !== null
+                  && Math.abs(droneX - cx) <= g.cellSize * 0.5
+                  && Math.abs(droneY - cy) <= g.cellSize * 0.5;
+                const hasSurv = survivors.some(
+                  (s) => s.position.x !== null && s.position.y !== null
+                    && Math.abs(s.position.x - cx) <= g.cellSize * 0.5
+                    && Math.abs(s.position.y - cy) <= g.cellSize * 0.5
+                );
+
+                return (
+                  <div
+                    key={label}
+                    onMouseEnter={() => setHoverCell({ label, x: cx, y: cy })}
+                    className="relative flex items-center justify-center text-[9px] font-mono transition-colors cursor-crosshair"
+                    style={{
+                      background: isHovered
+                        ? 'rgba(0,240,255,0.16)'
+                        : hasSurv
+                        ? 'rgba(0,255,65,0.14)'
+                        : isEntry
+                        ? 'rgba(255,176,0,0.14)'
+                        : '#0c0c0f',
+                      border: isHovered
+                        ? '1px solid rgba(0,240,255,0.6)'
+                        : hasDrone
+                        ? '1px solid #00F0FF'
+                        : '1px solid #1f1f24',
+                      color: isHovered ? '#00F0FF' : isEntry ? '#FFB000' : '#52525B',
+                    }}
+                  >
+                    {label}
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          <div className="flex items-center justify-between px-3 py-1.5 border-t text-[9px] font-mono" style={{ borderColor: '#27272A', background: '#111113' }}>
+            <span className="text-muted">
+              {hoverCell
+                ? `CELL ${hoverCell.label}  ·  CENTER (${hoverCell.x.toFixed(1)}, ${hoverCell.y.toFixed(1)}) m`
+                : emptyHint}
+            </span>
+            <span style={{ color: '#FFB000' }}>{startLabel}</span>
+          </div>
         </div>
       </div>
     );
