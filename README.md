@@ -1,6 +1,6 @@
-# ASTRA AIR MOUSE 2026: Autonomous GPS-Denied Exploration & Mapping
+# OffGrid GCS (`offgrid-gcs`): Autonomous GPS-Denied Exploration & Mapping
 
-This repository contains the complete autonomous exploration, volumetric mapping, and flight simulation stack for the **NIDAR AirMouse** competition. It is designed for **zero-friction team deployment** using Docker, ROS Noetic, Gazebo Classic, FAST-LIO2, FUEL, and PX4 Autopilot SITL.
+This repository contains **OffGrid GCS** alongside the complete autonomous exploration, volumetric mapping, flight simulation, and companion-computer deployment stack. It is designed for **zero-friction team deployment** using Docker, ROS Noetic, Gazebo Classic, FAST-LIO2, FUEL, PX4 Autopilot SITL, and the standalone cross-platform Electron desktop application (`OffGrid GCS`).
 
 ---
 
@@ -55,8 +55,8 @@ The compilation, container lifecycle, simulation, Web GCS, and hardware verifica
 
 ```bash
 # Clone the repository with all submodules
-git clone --recurse-submodules https://github.com/singhayush5062-star/ASTRA_AIR_MOUSE_.git
-cd ASTRA_AIR_MOUSE_
+git clone --recurse-submodules https://github.com/satyamsrj/offgrid-gcs.git
+cd offgrid-gcs
 
 # Single command to build and run the full autonomous mission:
 ./run.sh
@@ -129,7 +129,7 @@ detections, survivors and health are live in the UI. See [`catkin_ws/src/nidar_g
 
 ---
 
-## OffGrid GCS (`v1.0.0`) — Desktop App Setup & Installation (Windows & Linux)
+## OffGrid GCS (`v1.1.0`) — Desktop App Setup & Installation (Windows & Linux)
 
 The GCS is packaged as the **OffGrid GCS** Electron desktop application in [`application/`](application/README.md) (and [`catkin_ws/src/nidar_gcs/desktop/`](catkin_ws/src/nidar_gcs/desktop/package.json)). It spawns the FastAPI backend on an ephemeral loopback port (`127.0.0.1:<port>`), serves the offline React UI, and connects directly to telemetry radios (`pymavlink`), RTSP cameras (`best.onnx`), and—on Ubuntu/ROS hosts—the ROS bridge & simulation stack.
 
@@ -199,7 +199,7 @@ See [`catkin_ws/src/nidar_hardware/README.md`](catkin_ws/src/nidar_hardware/READ
 Split into one catkin package per subsystem (see [`PLANNING_DOCS/package_split_production_ready_2026-09-11.md`](PLANNING_DOCS/package_split_production_ready_2026-09-11.md)). Every path below is loaded or executed by a live `scripts/test_takeoff.sh` or Jetson bringup run; [`catkin_ws/src/nidar_bringup/README.md`](catkin_ws/src/nidar_bringup/README.md) lists the bring-up order.
 
 ```directory
-ASTRA_AIR_MOUSE_/
+offgrid-gcs/
 ├── run.sh                         # Master single-command runner (Host Docker + Simulation + GCS + Checks)
 ├── run.py                         # Cross-platform single-command runner (Linux, WSL, macOS, Windows)
 ├── TASK_STATUS.md                 # Active integration & flight-readiness tracker
@@ -244,7 +244,7 @@ ASTRA_AIR_MOUSE_/
 │   ├── ikd-Tree/                  # Incremental k-d tree used by FAST-LIO
 │   ├── livox_ros_driver2/         # Livox Mid-360 ROS driver (SDK2)
 │   └── velodyne_simulator/        # Gazebo VLP-16 plugin + meshes
-├── application/                   # Standalone OffGrid GCS v1.0.0 desktop app bundle (Win & Linux)
+├── application/                   # Standalone OffGrid GCS v1.1.0 desktop app bundle (Win & Linux)
 ├── simulation/
 │   ├── *.STL                      # CAD sources for the arena, pad, camera and TFmini meshes
 │   ├── PX4-Autopilot-v1.16.2/     # Default SITL tree, same firmware as the FC. Not committed: created by
