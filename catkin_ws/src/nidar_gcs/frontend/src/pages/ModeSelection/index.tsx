@@ -47,39 +47,23 @@ interface EnvCardProps {
 
 function EnvironmentCard({
   title, subtitle, description, tags, statusItems,
-  buttonLabel, buttonColor, icon, route, accentColor, borderColor, shortcut,
+  buttonLabel, buttonColor, icon, route, accentColor, shortcut,
 }: EnvCardProps) {
   const navigate = useNavigate();
   const isCyan = buttonColor === 'cyan';
 
   return (
     <div
-      className="relative flex flex-col h-full cursor-pointer group transition-transform duration-200 hover:-translate-y-0.5"
-      style={{ border: `1px solid ${borderColor}`, background: '#111113' }}
+      className="relative flex flex-col h-full cursor-pointer group rounded-xl bg-white border border-[#E2E8F0] transition-all duration-200 hover:-translate-y-0.5 hover:border-[#0D9488]"
+      style={{ boxShadow: '0 1px 3px rgba(15, 23, 42, 0.06)' }}
       onClick={() => navigate(route)}
     >
-      {/* Corner accent */}
-      <div
-        className="absolute top-0 left-0 w-7 h-7"
-        style={{ borderTop: `2px solid ${accentColor}`, borderLeft: `2px solid ${accentColor}`, opacity: 0.75 }}
-      />
-      <div
-        className="absolute bottom-0 right-0 w-7 h-7"
-        style={{ borderBottom: `2px solid ${accentColor}`, borderRight: `2px solid ${accentColor}`, opacity: 0.75 }}
-      />
-
-      {/* Hover glow overlay */}
-      <div
-        className="absolute inset-0 opacity-0 group-hover:opacity-100 transition-opacity duration-300 pointer-events-none"
-        style={{ background: `radial-gradient(ellipse at 50% 0%, ${accentColor}12 0%, transparent 70%)` }}
-      />
-
       {/* Content */}
       <div className="flex flex-col flex-1 p-6 gap-4">
         <div className="flex items-start justify-between">
           <div
-            className="p-2.5 rounded"
-            style={{ background: `${accentColor}15`, border: `1px solid ${accentColor}30` }}
+            className="p-2.5 rounded-lg"
+            style={{ background: `${accentColor}14`, border: `1px solid ${accentColor}30` }}
           >
             {icon}
           </div>
@@ -90,17 +74,17 @@ function EnvironmentCard({
 
         <div>
           <div className="flex items-center justify-between mb-1">
-            <p className="text-[10px] font-mono tracking-[0.2em] uppercase" style={{ color: accentColor }}>
+            <p className="text-[10px] font-mono font-semibold tracking-[0.18em] uppercase" style={{ color: accentColor }}>
               {subtitle}
             </p>
-            <span className="text-[9px] font-mono text-disabled border px-1.5 py-0.5" style={{ borderColor: '#27272A' }}>
+            <span className="text-[9px] font-mono text-muted rounded border border-[#E2E8F0] bg-[#F8FAFC] px-1.5 py-0.5">
               KEY [{shortcut}]
             </span>
           </div>
-          <h2 className="text-2xl font-bold tracking-tight text-text uppercase" style={{ fontFamily: 'IBM Plex Sans, sans-serif' }}>
+          <h2 className="text-2xl font-bold tracking-tight text-[#0F172A] uppercase" style={{ fontFamily: 'IBM Plex Sans, sans-serif' }}>
             {title}
           </h2>
-          <p className="text-xs text-muted mt-1.5 leading-relaxed" style={{ fontFamily: 'IBM Plex Sans, sans-serif' }}>
+          <p className="text-xs text-[#475569] mt-1.5 leading-relaxed" style={{ fontFamily: 'IBM Plex Sans, sans-serif' }}>
             {description}
           </p>
         </div>
@@ -109,7 +93,7 @@ function EnvironmentCard({
           {tags.map(tag => (
             <span
               key={tag}
-              className="text-[9px] font-mono tracking-wider uppercase px-2 py-0.5"
+              className="text-[9px] font-mono font-semibold tracking-wider uppercase px-2 py-0.5 rounded"
               style={{
                 border: `1px solid ${accentColor}30`,
                 color: accentColor,
@@ -121,7 +105,7 @@ function EnvironmentCard({
           ))}
         </div>
 
-        <div className="border-t" style={{ borderColor: '#27272A' }} />
+        <div className="border-t border-[#E2E8F0]" />
 
         <div className="flex flex-col gap-1.5 flex-1">
           {[
@@ -130,21 +114,17 @@ function EnvironmentCard({
             isCyan ? 'Live time-series telemetry & YOLO survivor detection' : 'RTSP camera + laptop YOLO26s ONNX inference',
             isCyan ? 'START / PAUSE / RESET & Emergency AUTO.LAND' : 'Two-step pre-flight & emergency abort controls',
           ].map(f => (
-            <div key={f} className="flex items-center gap-2 text-xs text-muted">
-              <span className="w-1 h-1 rounded-full flex-shrink-0" style={{ background: accentColor }} />
+            <div key={f} className="flex items-center gap-2 text-xs text-[#475569]">
+              <span className="w-1.5 h-1.5 rounded-full flex-shrink-0" style={{ background: accentColor }} />
               {f}
             </div>
           ))}
         </div>
 
         <button
-          className="w-full flex items-center justify-center gap-3 py-3.5 text-sm font-semibold tracking-[0.12em] uppercase transition-all duration-200 group-hover:opacity-95"
+          className="w-full flex items-center justify-center gap-3 py-3 rounded-lg text-sm font-semibold tracking-[0.12em] uppercase transition-all duration-200 text-white"
           style={{
-            background: isCyan
-              ? 'linear-gradient(135deg, #00F0FF18, #00F0FF2C)'
-              : 'linear-gradient(135deg, #FFB00018, #FFB0002C)',
-            border: `1px solid ${accentColor}70`,
-            color: accentColor,
+            background: accentColor,
             fontFamily: 'IBM Plex Sans, sans-serif',
           }}
           onClick={(e) => { e.stopPropagation(); navigate(route); }}
@@ -212,25 +192,18 @@ export default function ModeSelection() {
   return (
     <div
       className="relative h-screen overflow-y-auto flex flex-col items-center justify-center px-6 py-6"
-      style={{ background: '#09090B', fontFamily: 'IBM Plex Sans, sans-serif' }}
+      style={{ background: '#F4F6F8', fontFamily: 'IBM Plex Sans, sans-serif' }}
     >
       {/* Background grid */}
       <div
         className="fixed inset-0 pointer-events-none"
         style={{
           backgroundImage: `
-            linear-gradient(rgba(39,39,42,0.4) 1px, transparent 1px),
-            linear-gradient(90deg, rgba(39,39,42,0.4) 1px, transparent 1px)
+            linear-gradient(#CBD5E1 1px, transparent 1px),
+            linear-gradient(90deg, #CBD5E1 1px, transparent 1px)
           `,
           backgroundSize: '40px 40px',
-        }}
-      />
-
-      {/* Center gradient glow */}
-      <div
-        className="fixed inset-0 pointer-events-none"
-        style={{
-          background: 'radial-gradient(ellipse 80% 60% at 50% 50%, rgba(0,240,255,0.04) 0%, transparent 70%)',
+          opacity: 0.4,
         }}
       />
 
@@ -238,28 +211,23 @@ export default function ModeSelection() {
         {/* ── Header ── */}
         <div className="flex flex-col items-center gap-2 text-center">
           <div className="flex items-center gap-3">
-            <div className="w-8 h-px" style={{ background: 'linear-gradient(90deg, transparent, #00F0FF)' }} />
-            <span className="text-[10px] font-mono tracking-[0.3em] uppercase text-muted">
-              OFFGRID GCS v1.0 · ASTRA AIRMOUSE
+            <div className="w-8 h-px" style={{ background: 'linear-gradient(90deg, transparent, #0D9488)' }} />
+            <span className="text-[10px] font-mono font-semibold tracking-[0.26em] uppercase text-muted">
+              OFFGRID GCS V1.1
             </span>
-            <div className="w-8 h-px" style={{ background: 'linear-gradient(90deg, #00F0FF, transparent)' }} />
+            <div className="w-8 h-px" style={{ background: 'linear-gradient(90deg, #0D9488, transparent)' }} />
           </div>
 
           <h1
-            className="text-4xl font-bold tracking-tight uppercase"
-            style={{
-              background: 'linear-gradient(135deg, #E4E4E7 30%, #A1A1AA 100%)',
-              WebkitBackgroundClip: 'text',
-              WebkitTextFillColor: 'transparent',
-              letterSpacing: '-0.02em',
-            }}
+            className="text-4xl font-bold tracking-tight uppercase text-[#0F172A]"
+            style={{ letterSpacing: '-0.02em' }}
           >
             OFFGRID GCS
           </h1>
 
           <p
-            className="text-xs font-mono tracking-[0.2em] uppercase"
-            style={{ color: '#00F0FF', textShadow: '0 0 12px rgba(0,240,255,0.4)' }}
+            className="text-xs font-mono font-semibold tracking-[0.18em] uppercase"
+            style={{ color: '#0D9488' }}
           >
             AUTONOMOUS GPS-DENIED SEARCH &amp; RESCUE MISSION CONTROL
           </p>
@@ -282,17 +250,17 @@ export default function ModeSelection() {
             ]}
             buttonLabel="OPEN SIMULATION GCS"
             buttonColor="cyan"
-            icon={<Monitor size={22} color="#00F0FF" />}
+            icon={<Monitor size={22} color="#0D9488" />}
             route="/simulation"
-            accentColor="#00F0FF"
-            borderColor="#27272A"
+            accentColor="#0D9488"
+            borderColor="#E2E8F0"
             shortcut="1"
           />
 
           <EnvironmentCard
             title="REAL HARDWARE"
             subtitle="Operating Environment"
-            description="Connect to the physical ASTRA AirMouse drone over Wi-Fi ROS and/or MAVLink telemetry radio with live RTSP + YOLO26s vision."
+            description="Connect to the physical autonomous SAR drone over Wi-Fi ROS and/or MAVLink telemetry radio with live RTSP + YOLO26s vision."
             tags={['PX4', 'JETSON ORIN', 'MAVLINK RADIO', 'RTSP + YOLO', 'NO GPS']}
             statusItems={[
               { ok: hwConnected, label: hwConnected ? 'DRONE CONNECTED' : 'DRONE STANDBY' },
@@ -300,39 +268,39 @@ export default function ModeSelection() {
             ]}
             buttonLabel="OPEN HARDWARE GCS"
             buttonColor="amber"
-            icon={<Radio size={22} color="#FFB000" />}
+            icon={<Radio size={22} color="#D97706" />}
             route="/hardware"
-            accentColor="#FFB000"
-            borderColor="#27272A"
+            accentColor="#D97706"
+            borderColor="#E2E8F0"
             shortcut="2"
           />
         </div>
 
         {/* ── Footer info bar ── */}
         <div
-          className="w-full flex flex-wrap items-center justify-between gap-3 px-5 py-2.5"
-          style={{ border: '1px solid #27272A', background: '#111113' }}
+          className="w-full flex flex-wrap items-center justify-between gap-3 px-5 py-2.5 rounded-xl bg-white border border-[#E2E8F0]"
+          style={{ boxShadow: '0 1px 3px rgba(15, 23, 42, 0.06)' }}
         >
           <div className="flex flex-wrap items-center gap-5">
-            <div className="flex items-center gap-2 text-[10px] font-mono text-muted uppercase tracking-wider">
+            <div className="flex items-center gap-2 text-[10px] font-mono text-[#475569] uppercase tracking-wider">
               <span className={`status-dot ${backendUp ? 'online' : 'offline'}`} />
               API {backendUp ? API_BASE.replace(/^https?:\/\//, '') : 'DISCONNECTED'}
             </div>
-            <div className="flex items-center gap-2 text-[10px] font-mono text-muted uppercase tracking-wider">
+            <div className="flex items-center gap-2 text-[10px] font-mono text-[#475569] uppercase tracking-wider">
               <Activity size={10} />
               GPS-DENIED NAVIGATION
             </div>
-            <div className="flex items-center gap-2 text-[10px] font-mono text-muted uppercase tracking-wider">
+            <div className="flex items-center gap-2 text-[10px] font-mono text-[#475569] uppercase tracking-wider">
               <Cpu size={10} />
               JETSON ORIN + PX4
             </div>
-            <div className="flex items-center gap-2 text-[10px] font-mono text-muted uppercase tracking-wider">
+            <div className="flex items-center gap-2 text-[10px] font-mono text-[#475569] uppercase tracking-wider">
               <Wifi size={10} />
               5 GHZ WI-FI + RADIO
             </div>
           </div>
-          <div className="text-[10px] font-mono text-disabled tracking-wider uppercase">
-            OFFGRID GCS v1.0.0
+          <div className="text-[10px] font-mono text-muted tracking-wider uppercase">
+            OFFGRID GCS v1.1.0
           </div>
         </div>
       </div>
