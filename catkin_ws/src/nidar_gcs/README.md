@@ -1,9 +1,6 @@
-# nidar_gcs — Ground Control Station
+# OffGrid GCS (`nidar_gcs`) — Ground Control Station
 
-The team's AirMouse GCS web UI (imported from `P07awan/Airmouse@68ba3c2`, see
-`UPSTREAM_UI_COMMIT`) wired to the real NIDAR simulation. Open the UI, press **START**, and the
-full stack (Gazebo + PX4 SITL + FAST-LIO2 + FUEL + guard + mission layer) is started; every panel
-of the Simulation dashboard shows the live run.
+The OffGrid GCS desktop & web cockpit UI wired to the autonomous exploration and real hardware stack. Open **OffGrid GCS**, press **Start**, and the full simulation or hardware mission telemetry stack goes live.
 
 ## Setup (once per machine)
 
