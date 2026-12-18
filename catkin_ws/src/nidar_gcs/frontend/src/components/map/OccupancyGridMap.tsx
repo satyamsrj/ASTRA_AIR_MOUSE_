@@ -5,19 +5,31 @@ import type { ArenaGrid } from '@/store';
 
 // ─── Map renderer ─────────────────────────────────────────────
 
-// Cells use RViz's "map" colour scheme (white floor, grey unknown, black walls), at the team's
-// request (2026-10-03): the original near-black greys made the same map hard to read.
-const CELL_COLORS = {
+// Crisp Daylight Studio default vs optional RViz high-contrast mode.
+const CELL_COLORS_STUDIO = {
+  unknown:    '#E2E8F0',
+  free:       '#FFFFFF',
+  occupied:   '#334155',
+  explored:   '#F8FAFC',
+  frontier:   '#D97706',
+  drone:      '#0D9488',
+  trajectory: 'rgba(13, 148, 136, 0.35)',
+  survivor:   '#059669',
+  start:      '#64748B',
+  waypoint:   '#0D9488',
+};
+
+const CELL_COLORS_RVIZ = {
   unknown:    '#808080',
   free:       '#FFFFFF',
   occupied:   '#000000',
   explored:   '#E0E0E0',
-  frontier:   '#332800',
-  drone:      '#00F0FF',
-  trajectory: '#00F0FF',
-  survivor:   '#00FF41',
-  start:      '#FFB000',
-  waypoint:   '#E040FB',   // next waypoint: magenta, distinct from drone/survivor/start/frontier
+  frontier:   '#FFD27A',
+  drone:      '#0D9488',
+  trajectory: 'rgba(13, 148, 136, 0.55)',
+  survivor:   '#059669',
+  start:      '#D97706',
+  waypoint:   '#0D9488',
 };
 
 // ─── Build a demo procedural map ─────────────────────────────
@@ -108,6 +120,21 @@ export interface MapWaypoint {
   source?: string;
 }
 
+export interface PlannedWaypointPin {
+  id: number;
+  x: number;
+  y: number;
+  z?: number;
+}
+
+export interface MapCoordEvent {
+  x: number;
+  y: number;
+  cellLabel?: string;
+  screenX: number;
+  screenY: number;
+}
+
 interface OccupancyGridMapProps {
   map: OccupancyGrid | null;
   droneX: number | null;
@@ -122,6 +149,14 @@ interface OccupancyGridMapProps {
   startLabel?: string;
   /** Next waypoint (world frame): marker, line from the drone and distance label. */
   nextWaypoint?: MapWaypoint | null;
+  /** User-placed local planned waypoints / custom origin shown on the Fly / Plan canvas. */
+  plannedWaypoints?: PlannedWaypointPin[];
+  customOrigin?: { x: number; y: number } | null;
+  onCursorMove?: (coords: { x: number; y: number; cellLabel?: string } | null) => void;
+  onMapClick?: (coords: MapCoordEvent) => void;
+  onClearTrail?: () => void;
+  compactControls?: boolean;
+  toolbarTopClass?: string;
   /** Text under "NO DRONE DATA" while there is no map. */
   emptyHint?: string;
   className?: string;
@@ -134,7 +169,7 @@ const HOTSPOT_RADIUS_M = 1.0;
 const MONO = 'JetBrains Mono, monospace';
 const ZOOM_MIN = 0.5;
 const ZOOM_MAX = 14;
-const PREFS_KEY = 'nidar_map_view_v1';
+const PREFS_KEY = 'nidar_map_view_v2';
 
 function cellLabel(gx: number, gy: number) {
   // Same convention as nidar_map2d/grid_visualizer.py: row letter from y (south to north),
@@ -158,11 +193,12 @@ interface ViewPrefs {
   rot: number;         // view rotation in quarter turns, clockwise: 0 = north up (today's view)
   mirror: boolean;     // mirror left-right (applied before rotation)
   follow: boolean;     // keep the drone centred
+  palette: 'studio' | 'rviz';
 }
 
 const DEFAULT_PREFS: ViewPrefs = {
   layers: { grid: true, survivors: true, trail: true, waypoint: true, frontier: true, axes: true },
-  rot: 0, mirror: false, follow: false,
+  rot: 0, mirror: false, follow: false, palette: 'studio',
 };
 
 function loadPrefs(): ViewPrefs {
@@ -175,6 +211,7 @@ function loadPrefs(): ViewPrefs {
       rot: typeof p.rot === 'number' ? ((Math.round(p.rot) % 4) + 4) % 4 : 0,
       mirror: !!p.mirror,
       follow: !!p.follow,
+      palette: p.palette === 'rviz' ? 'rviz' : 'studio',
     };
   } catch {
     return DEFAULT_PREFS;
@@ -186,16 +223,14 @@ const LAYER_LABELS: [keyof Layers, string][] = [
   ['waypoint', 'Next waypoint'], ['frontier', 'Frontier'], ['axes', 'World axes'],
 ];
 
-const LEGEND: [string, string][] = [
-  [CELL_COLORS.occupied, 'WALL'], [CELL_COLORS.free, 'FREE'], [CELL_COLORS.unknown, 'UNKNOWN'],
-  ['#FFD27A', 'FRONTIER'], [CELL_COLORS.survivor, 'SURVIVOR'], ['#FF5500', 'HOTSPOT'],
-  [CELL_COLORS.drone, 'DRONE'], [CELL_COLORS.waypoint, 'NEXT WP'],
-];
+function getPalette(mode: 'studio' | 'rviz') {
+  return mode === 'rviz' ? CELL_COLORS_RVIZ : CELL_COLORS_STUDIO;
+}
 
 /** One ImageData pixel per map cell, rows flipped so north (+Y) is up, built once per map
  *  update. It is drawn scaled with smoothing off, so zoom and pan never touch the cells again
  *  (a 0.05 m arena map has ~118k cells). */
-function buildCellLayer(map: OccupancyGrid, showFrontier: boolean): HTMLCanvasElement {
+function buildCellLayer(map: OccupancyGrid, showFrontier: boolean, paletteMode: 'studio' | 'rviz'): HTMLCanvasElement {
   const { width: mW, height: mH } = map.meta;
   const off = document.createElement('canvas');
   off.width = mW;
@@ -207,8 +242,12 @@ function buildCellLayer(map: OccupancyGrid, showFrontier: boolean): HTMLCanvasEl
   const little = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
   const pack = (r: number, g: number, b: number) =>
     little ? (255 << 24) | (b << 16) | (g << 8) | r : (r << 24) | (g << 16) | (b << 8) | 255;
-  const cUnknown = pack(0x80, 0x80, 0x80), cWall = pack(0, 0, 0), cFree = pack(255, 255, 255);
-  const cExplored = pack(0xE0, 0xE0, 0xE0), cFrontier = pack(0xFF, 0xD2, 0x7A);
+  const isRviz = paletteMode === 'rviz';
+  const cUnknown = isRviz ? pack(0x80, 0x80, 0x80) : pack(0xe2, 0xe8, 0xf0);
+  const cWall = isRviz ? pack(0, 0, 0) : pack(0x33, 0x41, 0x55);
+  const cFree = isRviz ? pack(255, 255, 255) : pack(255, 255, 255);
+  const cExplored = isRviz ? pack(0xe0, 0xe0, 0xe0) : pack(0xf8, 0xfa, 0xfc);
+  const cFrontier = isRviz ? pack(0xff, 0xd2, 0x7a) : pack(0xfd, 0xe6, 0x8a);
   const data = map.data;
   for (let y = 0; y < mH; y++) {
     const dst = (mH - 1 - y) * mW;
@@ -232,7 +271,9 @@ const niceLength = (m: number) => {
 function OccupancyGridMapImpl({
   map, droneX, droneY, droneYaw, trajectory, survivors, grid = null,
   startPoint = { x: 0, y: 0 }, startLabel = 'START', nextWaypoint = null,
-  emptyHint = 'FAST-LIO2 local occupancy grid offline. Connect physical drone to begin GPS-denied 2D mapping.',
+  plannedWaypoints = [], customOrigin = null, onCursorMove, onMapClick, onClearTrail,
+  compactControls = false, toolbarTopClass = 'top-3 right-3',
+  emptyHint = 'FAST-LIO2 local occupancy grid offline. Awaiting telemetry or ROS/MAVLink link.',
   className = '',
 }: OccupancyGridMapProps) {
   const wrapRef = useRef<HTMLDivElement>(null);
@@ -240,12 +281,18 @@ function OccupancyGridMapImpl({
   const [prefs, setPrefs] = useState<ViewPrefs>(loadPrefs);
   const [zoomPct, setZoomPct] = useState(100);
   const [layersOpen, setLayersOpen] = useState(false);
-  const [legendOpen, setLegendOpen] = useState(true);
+  const [legendOpen, setLegendOpen] = useState(!compactControls);
 
   // Everything the draw loop reads lives in refs: the loop is set up once per map presence and
   // never re-created by the 10 Hz telemetry re-renders, which only mark the view dirty.
-  const propsRef = useRef({ map, droneX, droneY, droneYaw, trajectory, survivors, grid, startPoint, startLabel, nextWaypoint });
-  propsRef.current = { map, droneX, droneY, droneYaw, trajectory, survivors, grid, startPoint, startLabel, nextWaypoint };
+  const propsRef = useRef({
+    map, droneX, droneY, droneYaw, trajectory, survivors, grid, startPoint, startLabel, nextWaypoint,
+    plannedWaypoints, customOrigin, onCursorMove, onMapClick,
+  });
+  propsRef.current = {
+    map, droneX, droneY, droneYaw, trajectory, survivors, grid, startPoint, startLabel, nextWaypoint,
+    plannedWaypoints, customOrigin, onCursorMove, onMapClick,
+  };
   const prefsRef = useRef(prefs);
   prefsRef.current = prefs;
   const view = useRef({ zoom: 1, panX: 0, panY: 0 });
@@ -287,7 +334,7 @@ function OccupancyGridMapImpl({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
     let raf = 0;
-    let layer: { src: OccupancyGrid; frontier: boolean; canvas: HTMLCanvasElement } | null = null;
+    let layer: { src: OccupancyGrid; frontier: boolean; palette: 'studio' | 'rviz'; canvas: HTMLCanvasElement } | null = null;
     let lastAnim = 0;
 
     const resize = () => {
@@ -303,15 +350,65 @@ function OccupancyGridMapImpl({
     const ro = new ResizeObserver(resize);
     ro.observe(wrap);
 
+    const screenToWorld = (clientX: number, clientY: number) => {
+      const P = propsRef.current;
+      const pf = prefsRef.current;
+      const m = P.map;
+      if (!m) return null;
+      const rect = canvas.getBoundingClientRect();
+      const cx = clientX - rect.left;
+      const cy = clientY - rect.top;
+      const W = rect.width;
+      const H = rect.height;
+      const mW = m.meta.width;
+      const mH = m.meta.height;
+      const pad = 20;
+      const scale = Math.min((W - pad * 2) / mW, (H - pad * 2) / mH);
+      if (scale <= 0) return null;
+      const offX = (W - mW * scale) / 2;
+      const offY = (H - mH * scale) / 2;
+      const v = view.current;
+      const ang = (pf.rot * Math.PI) / 2;
+      const c = Math.round(Math.cos(ang));
+      const s = Math.round(Math.sin(ang));
+      const mir = pf.mirror ? -1 : 1;
+      const a = v.zoom * c * mir;
+      const b = v.zoom * s * mir;
+      const c2 = -v.zoom * s;
+      const d = v.zoom * c;
+      const det = a * d - b * c2;
+      if (!det) return null;
+      const Cx = W / 2;
+      const Cy = H / 2;
+      const tx = cx - Cx - v.panX;
+      const ty = cy - Cy - v.panY;
+      const qx = Cx + (d * tx - c2 * ty) / det;
+      const qy = Cy + (-b * tx + a * ty) / det;
+      const wx = m.meta.originX + ((qx - offX) / scale) * m.meta.resolution;
+      const wy = m.meta.originY + (mH - (qy - offY) / scale) * m.meta.resolution;
+      let label: string | undefined;
+      if (P.grid) {
+        const g = P.grid;
+        const gx = Math.floor((wx - g.originX) / g.cellSize);
+        const gy = Math.floor((wy - g.originY) / g.cellSize);
+        if (gx >= 0 && gy >= 0 && gx < g.cellsX && gy < g.cellsY) {
+          label = cellLabel(gx, gy);
+        }
+      }
+      return { x: wx, y: wy, cellLabel: label, screenX: cx, screenY: cy };
+    };
+
     // ── Pointer: drag = pan (turns follow off), wheel = zoom at the cursor, double click = reset
-    let drag: { id: number; x: number; y: number } | null = null;
+    let drag: { id: number; x: number; y: number; downX: number; downY: number } | null = null;
     const onDown = (e: PointerEvent) => {
       if (e.button !== 0) return;
-      drag = { id: e.pointerId, x: e.clientX, y: e.clientY };
+      drag = { id: e.pointerId, x: e.clientX, y: e.clientY, downX: e.clientX, downY: e.clientY };
       canvas.setPointerCapture(e.pointerId);
       canvas.style.cursor = 'grabbing';
     };
     const onMove = (e: PointerEvent) => {
+      const world = screenToWorld(e.clientX, e.clientY);
+      propsRef.current.onCursorMove?.(world ? { x: world.x, y: world.y, cellLabel: world.cellLabel } : null);
       if (!drag || drag.id !== e.pointerId) return;
       const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
       drag.x = e.clientX; drag.y = e.clientY;
@@ -321,18 +418,28 @@ function OccupancyGridMapImpl({
       dirty.current = true;
     };
     const onUp = (e: PointerEvent) => {
-      if (drag && drag.id === e.pointerId) { drag = null; canvas.style.cursor = 'grab'; }
+      if (drag && drag.id === e.pointerId) {
+        const dist = Math.hypot(e.clientX - drag.downX, e.clientY - drag.downY);
+        drag = null;
+        canvas.style.cursor = 'crosshair';
+        if (dist < 5) {
+          const world = screenToWorld(e.clientX, e.clientY);
+          if (world) propsRef.current.onMapClick?.(world);
+        }
+      }
     };
+    const onLeave = () => propsRef.current.onCursorMove?.(null);
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
       const r = canvas.getBoundingClientRect();
       setZoom(view.current.zoom * Math.exp(-e.deltaY * 0.0015), { x: e.clientX - r.left, y: e.clientY - r.top });
     };
-    canvas.style.cursor = 'grab';
+    canvas.style.cursor = 'crosshair';
     canvas.addEventListener('pointerdown', onDown);
     canvas.addEventListener('pointermove', onMove);
     canvas.addEventListener('pointerup', onUp);
     canvas.addEventListener('pointercancel', onUp);
+    canvas.addEventListener('pointerleave', onLeave);
     canvas.addEventListener('wheel', onWheel, { passive: false });
     canvas.addEventListener('dblclick', resetView);
 
@@ -379,13 +486,14 @@ function OccupancyGridMapImpl({
       };
       const dirVec = (vx: number, vy: number) => lin(vx, -vy);   // world direction -> screen
 
+      const pal = getPalette(pf.palette);
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      ctx.fillStyle = '#09090B';
+      ctx.fillStyle = pf.palette === 'rviz' ? '#E5E7EB' : '#F4F6F8';
       ctx.fillRect(0, 0, W, H);
 
       // ── Cells ── (cached per map update; zoom, pan and rotation only change the transform)
-      if (!layer || layer.src !== m || layer.frontier !== pf.layers.frontier) {
-        layer = { src: m, frontier: pf.layers.frontier, canvas: buildCellLayer(m, pf.layers.frontier) };
+      if (!layer || layer.src !== m || layer.frontier !== pf.layers.frontier || layer.palette !== pf.palette) {
+        layer = { src: m, frontier: pf.layers.frontier, palette: pf.palette, canvas: buildCellLayer(m, pf.layers.frontier, pf.palette) };
       }
       const e = Cx + v.panX - (a * Cx + c2 * Cy), f = Cy + v.panY - (b * Cx + d * Cy);
       ctx.save();
@@ -418,19 +526,19 @@ function OccupancyGridMapImpl({
             if (x0 > W || y0 > H || x0 + w < 0 || y0 + h < 0) continue;
             const isTagged = tagged.has(label);
             if (isTagged) {
-              ctx.fillStyle = 'rgba(0,255,65,0.09)';
+              ctx.fillStyle = 'rgba(5,150,105,0.10)';
               ctx.fillRect(x0, y0, w, h);
-              ctx.strokeStyle = 'rgba(0,255,65,0.8)';
+              ctx.strokeStyle = '#059669';
               ctx.lineWidth = 1.5;
               ctx.setLineDash([4, 3]);
             } else {
-              ctx.strokeStyle = 'rgba(82,82,91,0.55)';
-              ctx.lineWidth = 0.75;
+              ctx.strokeStyle = '#CBD5E1';
+              ctx.lineWidth = 0.8;
             }
             ctx.strokeRect(x0, y0, w, h);
             ctx.setLineDash([]);
             ctx.font = `${isTagged ? 'bold ' : ''}${fs}px ${MONO}`;
-            ctx.fillStyle = isTagged ? '#00FF41' : 'rgba(113,113,122,0.9)';
+            ctx.fillStyle = isTagged ? '#059669' : '#64748B';
             ctx.textAlign = 'left';
             ctx.fillText(label, x0 + 3, y0 + fs + 2);
           }
@@ -445,11 +553,40 @@ function OccupancyGridMapImpl({
           if (i === 0) ctx.moveTo(cx, cy);
           else ctx.lineTo(cx, cy);
         });
-        ctx.strokeStyle = 'rgba(0,240,255,0.45)';
-        ctx.lineWidth = 1.5;
-        ctx.setLineDash([3, 4]);
+        ctx.strokeStyle = pal.trajectory;
+        ctx.lineWidth = 1.6;
+        ctx.setLineDash([4, 4]);
         ctx.stroke();
         ctx.setLineDash([]);
+      }
+
+      // ── Planned local waypoints ──
+      if (P.plannedWaypoints.length > 0) {
+        ctx.beginPath();
+        P.plannedWaypoints.forEach((wp, idx) => {
+          const { cx, cy } = tf(wp.x, wp.y);
+          if (idx === 0) ctx.moveTo(cx, cy);
+          else ctx.lineTo(cx, cy);
+        });
+        ctx.strokeStyle = 'rgba(45, 212, 191, 0.7)';
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([5, 4]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        P.plannedWaypoints.forEach((wp, idx) => {
+          const { cx, cy } = tf(wp.x, wp.y);
+          ctx.beginPath();
+          ctx.arc(cx, cy, 6, 0, Math.PI * 2);
+          ctx.fillStyle = '#2DD4BF';
+          ctx.fill();
+          ctx.strokeStyle = '#090D12';
+          ctx.lineWidth = 1.2;
+          ctx.stroke();
+          ctx.font = `bold 9px ${MONO}`;
+          ctx.fillStyle = '#2DD4BF';
+          ctx.textAlign = 'center';
+          ctx.fillText(`W${idx + 1}`, cx, cy - 9);
+        });
       }
 
       // ── Survivors ── (hotspot area, then the marker)
@@ -460,67 +597,68 @@ function OccupancyGridMapImpl({
           const pulse = 0.7 + 0.3 * Math.sin(ts * 0.0035 + surv.id);
           const r = HOTSPOT_RADIUS_M * pxPerM;
           const heat = ctx.createRadialGradient(cx, cy, 0, cx, cy, r);
-          heat.addColorStop(0, `rgba(255,0,60,${0.55 * pulse})`);
-          heat.addColorStop(0.45, `rgba(255,85,0,${0.3 * pulse})`);
-          heat.addColorStop(1, 'rgba(255,176,0,0)');
+          heat.addColorStop(0, `rgba(239,68,68,${0.48 * pulse})`);
+          heat.addColorStop(0.45, `rgba(245,158,11,${0.26 * pulse})`);
+          heat.addColorStop(1, 'rgba(245,158,11,0)');
           ctx.beginPath();
           ctx.arc(cx, cy, r, 0, Math.PI * 2);
           ctx.fillStyle = heat;
           ctx.fill();
           ctx.beginPath();
           ctx.arc(cx, cy, 8 * pulse, 0, Math.PI * 2);
-          ctx.fillStyle = `rgba(0,255,65,${0.14 * pulse})`;
+          ctx.fillStyle = `rgba(52,211,153,${0.16 * pulse})`;
           ctx.fill();
           ctx.beginPath();
           ctx.arc(cx, cy, 5, 0, Math.PI * 2);
-          ctx.fillStyle = '#00FF41';
+          ctx.fillStyle = pal.survivor;
           ctx.fill();
           ctx.strokeStyle = 'rgba(0,0,0,0.6)';
           ctx.lineWidth = 1;
           ctx.stroke();
           ctx.font = `bold 9px ${MONO}`;
-          ctx.fillStyle = '#00FF41';
+          ctx.fillStyle = pal.survivor;
           ctx.textAlign = 'center';
           ctx.fillText(surv.gridLabel ? `S${surv.id} · ${surv.gridLabel}` : `S${surv.id}`, cx, cy - 10);
         });
       }
 
-      // ── Start/Exit marker ──
+      // ── Origin / Start/Exit marker ──
       {
-        const { cx, cy } = tf(P.startPoint.x, P.startPoint.y);
+        const org = P.customOrigin ?? P.startPoint;
+        const { cx, cy } = tf(org.x, org.y);
         const pulse = 0.6 + 0.4 * Math.sin(ts * 0.003);
         ctx.beginPath();
-        ctx.arc(cx, cy, 10 * pulse, 0, Math.PI * 2);
-        ctx.fillStyle = `rgba(255,176,0,${0.12 * pulse})`;
+        ctx.arc(cx, cy, 9 * pulse, 0, Math.PI * 2);
+        ctx.fillStyle = `rgba(148,163,184,${0.14 * pulse})`;
         ctx.fill();
         ctx.beginPath();
-        ctx.arc(cx, cy, 5, 0, Math.PI * 2);
-        ctx.fillStyle = '#FFB000';
+        ctx.arc(cx, cy, 4.5, 0, Math.PI * 2);
+        ctx.fillStyle = pal.start;
         ctx.fill();
         ctx.font = `8px ${MONO}`;
-        ctx.fillStyle = '#FFB000';
+        ctx.fillStyle = pal.start;
         ctx.textAlign = 'center';
-        ctx.fillText(P.startLabel, cx, cy - 12);
+        ctx.fillText(P.customOrigin ? 'SET ORIGIN' : P.startLabel, cx, cy - 11);
       }
 
       // ── Next waypoint ── ring + diamond, thin line from the drone, label with distance
       const wp = P.nextWaypoint;
       if (pf.layers.waypoint && wp && Number.isFinite(wp.x) && Number.isFinite(wp.y)) {
         const w = tf(wp.x, wp.y);
-        const col = CELL_COLORS.waypoint;
+        const col = pal.waypoint;
         if (P.droneX !== null && P.droneY !== null) {
           const dp = tf(P.droneX, P.droneY);
           ctx.beginPath();
           ctx.moveTo(dp.cx, dp.cy);
           ctx.lineTo(w.cx, w.cy);
-          ctx.strokeStyle = 'rgba(224,64,251,0.85)';
-          ctx.lineWidth = 1;
+          ctx.strokeStyle = 'rgba(45,212,191,0.85)';
+          ctx.lineWidth = 1.2;
           ctx.stroke();
         }
         const pulse = 0.5 + 0.5 * Math.sin(ts * 0.005);
         ctx.beginPath();
         ctx.arc(w.cx, w.cy, 9 + 4 * pulse, 0, Math.PI * 2);
-        ctx.strokeStyle = `rgba(224,64,251,${0.55 - 0.3 * pulse})`;
+        ctx.strokeStyle = `rgba(45,212,191,${0.55 - 0.3 * pulse})`;
         ctx.lineWidth = 1.5;
         ctx.stroke();
         ctx.beginPath();
@@ -528,7 +666,7 @@ function OccupancyGridMapImpl({
         ctx.closePath();
         ctx.fillStyle = col;
         ctx.fill();
-        ctx.strokeStyle = '#09090B';
+        ctx.strokeStyle = '#090D12';
         ctx.lineWidth = 1.25;
         ctx.stroke();
         const dist = P.droneX !== null && P.droneY !== null ? Math.hypot(wp.x - P.droneX, wp.y - P.droneY) : null;
@@ -536,9 +674,9 @@ function OccupancyGridMapImpl({
         ctx.font = `bold 10px ${MONO}`;
         const tw = ctx.measureText(text).width;
         const lx = Math.min(Math.max(w.cx + 12, 4), W - tw - 12), ly = Math.min(Math.max(w.cy - 12, 14), H - 8);
-        ctx.fillStyle = 'rgba(9,9,11,0.82)';
+        ctx.fillStyle = 'rgba(9,13,18,0.86)';
         ctx.fillRect(lx - 3, ly - 11, tw + 6, 14);
-        ctx.strokeStyle = 'rgba(224,64,251,0.7)';
+        ctx.strokeStyle = 'rgba(45,212,191,0.7)';
         ctx.lineWidth = 0.75;
         ctx.strokeRect(lx - 3 + 0.5, ly - 11 + 0.5, tw + 5, 13);
         ctx.fillStyle = col;
@@ -554,38 +692,39 @@ function OccupancyGridMapImpl({
         const armL = Math.max(8, scale * 0.6);
         const angles = [yaw, yaw + Math.PI, yaw + Math.PI / 2, yaw - Math.PI / 2];
 
+        // Heading FOV Cone (Alpine Teal)
         ctx.beginPath();
-        ctx.arc(cx, cy, armL * 1.3, 0, Math.PI * 2);
-        ctx.fillStyle = 'rgba(0,240,255,0.08)';
+        ctx.moveTo(cx, cy);
+        ctx.arc(cx, cy, Math.max(26, armL * 2.5), yaw - 0.38, yaw + 0.38);
+        ctx.closePath();
+        ctx.fillStyle = 'rgba(13, 148, 136, 0.14)';
         ctx.fill();
+
         angles.forEach(an => {
           ctx.beginPath();
           ctx.moveTo(cx, cy);
           ctx.lineTo(cx + Math.cos(an) * armL, cy + Math.sin(an) * armL);
-          ctx.strokeStyle = '#00F0FF';
+          ctx.strokeStyle = pal.drone;
           ctx.lineWidth = 2;
           ctx.stroke();
         });
         angles.forEach(an => {
           ctx.beginPath();
           ctx.arc(cx + Math.cos(an) * armL, cy + Math.sin(an) * armL, armL * 0.35, 0, Math.PI * 2);
-          ctx.strokeStyle = 'rgba(0,240,255,0.55)';
+          ctx.strokeStyle = 'rgba(13,148,136,0.55)';
           ctx.lineWidth = 1.5;
           ctx.stroke();
         });
         ctx.beginPath();
         ctx.arc(cx, cy, 4, 0, Math.PI * 2);
-        ctx.fillStyle = '#00F0FF';
-        ctx.shadowColor = '#00F0FF';
-        ctx.shadowBlur = 8;
+        ctx.fillStyle = pal.drone;
         ctx.fill();
-        ctx.shadowBlur = 0;
         ctx.beginPath();
         ctx.moveTo(cx + Math.cos(yaw) * 14, cy + Math.sin(yaw) * 14);
         ctx.lineTo(cx + Math.cos(yaw + 2.6) * 8, cy + Math.sin(yaw + 2.6) * 8);
         ctx.lineTo(cx + Math.cos(yaw - 2.6) * 8, cy + Math.sin(yaw - 2.6) * 8);
         ctx.closePath();
-        ctx.fillStyle = '#00F0FF';
+        ctx.fillStyle = pal.drone;
         ctx.fill();
       }
 
@@ -594,13 +733,13 @@ function OccupancyGridMapImpl({
         const org = tf(0, 0), xe = tf(1.5, 0), ye = tf(0, 1.5);
         ctx.lineWidth = 1.5;
         ctx.beginPath(); ctx.moveTo(org.cx, org.cy); ctx.lineTo(xe.cx, xe.cy);
-        ctx.strokeStyle = '#FF003C'; ctx.stroke();
+        ctx.strokeStyle = '#DC2626'; ctx.stroke();
         ctx.beginPath(); ctx.moveTo(org.cx, org.cy); ctx.lineTo(ye.cx, ye.cy);
-        ctx.strokeStyle = '#00FF41'; ctx.stroke();
+        ctx.strokeStyle = '#059669'; ctx.stroke();
         ctx.font = `8px ${MONO}`;
         ctx.textAlign = 'left';
-        ctx.fillStyle = '#FF003C'; ctx.fillText('+X', xe.cx + 2, xe.cy + 4);
-        ctx.fillStyle = '#00FF41'; ctx.fillText('+Y', ye.cx + 2, ye.cy + 4);
+        ctx.fillStyle = '#DC2626'; ctx.fillText('+X', xe.cx + 2, xe.cy + 4);
+        ctx.fillStyle = '#059669'; ctx.fillText('+Y', ye.cx + 2, ye.cy + 4);
       }
 
       // ── Scale bar (bottom-left) ──
@@ -610,9 +749,9 @@ function OccupancyGridMapImpl({
         const bx = 14, by = H - 16;
         ctx.beginPath();
         ctx.moveTo(bx, by - 3); ctx.lineTo(bx, by); ctx.lineTo(bx + barPx, by); ctx.lineTo(bx + barPx, by - 3);
-        ctx.strokeStyle = '#D4D4D8'; ctx.lineWidth = 1.5; ctx.stroke();
+        ctx.strokeStyle = '#475569'; ctx.lineWidth = 1.5; ctx.stroke();
         ctx.font = `9px ${MONO}`;
-        ctx.fillStyle = '#D4D4D8'; ctx.textAlign = 'left';
+        ctx.fillStyle = '#0F172A'; ctx.textAlign = 'left';
         ctx.fillText(`${meters} m`, bx + barPx + 5, by);
       }
 
@@ -624,10 +763,10 @@ function OccupancyGridMapImpl({
         const nx0 = W - 26, ny0 = 112, r = 13;
         ctx.beginPath();
         ctx.arc(nx0, ny0, r + 3, 0, Math.PI * 2);
-        ctx.fillStyle = 'rgba(9,9,11,0.72)';
+        ctx.fillStyle = '#FFFFFF';
         ctx.fill();
-        ctx.strokeStyle = 'rgba(63,63,70,0.9)';
-        ctx.lineWidth = 0.75;
+        ctx.strokeStyle = '#CBD5E1';
+        ctx.lineWidth = 1;
         ctx.stroke();
         ctx.beginPath();
         ctx.moveTo(nx0 + ux * r, ny0 + uy * r);
@@ -635,10 +774,10 @@ function OccupancyGridMapImpl({
         ctx.lineTo(nx0 - ux * r * 0.2, ny0 - uy * r * 0.2);
         ctx.lineTo(nx0 - ux * r * 0.55 + uy * 5, ny0 - uy * r * 0.55 - ux * 5);
         ctx.closePath();
-        ctx.fillStyle = '#FF003C';
+        ctx.fillStyle = '#DC2626';
         ctx.fill();
         ctx.font = `bold 9px ${MONO}`;
-        ctx.fillStyle = '#E4E4E7';
+        ctx.fillStyle = '#0F172A';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         ctx.fillText('N', nx0 + ux * (r + 10), ny0 + uy * (r + 10));
@@ -667,6 +806,7 @@ function OccupancyGridMapImpl({
       canvas.removeEventListener('pointermove', onMove);
       canvas.removeEventListener('pointerup', onUp);
       canvas.removeEventListener('pointercancel', onUp);
+      canvas.removeEventListener('pointerleave', onLeave);
       canvas.removeEventListener('wheel', onWheel);
       canvas.removeEventListener('dblclick', resetView);
     };
@@ -681,39 +821,46 @@ function OccupancyGridMapImpl({
 
     return (
       <div
-        className={`relative flex flex-col items-center justify-center h-full w-full select-none p-6 pt-12 ${className}`}
+        className={`relative flex flex-col items-center justify-center h-full w-full select-none p-6 ${className}`}
         style={{
-          background: '#09090B',
+          background: '#F4F6F8',
           backgroundImage: `
-            linear-gradient(rgba(39,39,42,0.25) 1px, transparent 1px),
-            linear-gradient(90deg, rgba(39,39,42,0.25) 1px, transparent 1px)
+            linear-gradient(#CBD5E1 1px, transparent 1px),
+            linear-gradient(90deg, #CBD5E1 1px, transparent 1px)
           `,
-          backgroundSize: '36px 36px',
+          backgroundSize: '32px 32px',
         }}
       >
-        {/* Interactive Arena Blueprint Grid */}
-        <div className="relative w-full max-w-[440px] aspect-square flex flex-col border" style={{ borderColor: '#27272A', background: 'rgba(17,17,19,0.82)' }}>
-          <div className="flex items-center justify-between px-3 py-1.5 border-b text-[9px] font-mono tracking-widest uppercase" style={{ borderColor: '#27272A' }}>
-            <span className="text-muted">ARENA GRID ({g.cellsX}×{g.cellsY} · {g.cellSize}M CELLS)</span>
-            <span style={{ color: '#FFB000' }}>AWAITING /MAP_2D</span>
+        {/* Interactive Daylight Studio Arena Blueprint Grid */}
+        <div
+          className="relative w-full max-w-[520px] aspect-square flex flex-col rounded-lg overflow-hidden border"
+          style={{ borderColor: '#E2E8F0', background: '#FFFFFF', boxShadow: '0 1px 3px rgba(15, 23, 42, 0.06)' }}
+        >
+          <div className="flex items-center justify-between px-3 py-1.5 border-b text-[9px] font-mono tracking-widest uppercase" style={{ borderColor: '#E2E8F0', background: '#F8FAFC' }}>
+            <span className="text-[#475569] font-semibold">LOCAL NED ARENA ({g.cellsX}×{g.cellsY} · {g.cellSize}M)</span>
+            <span className="font-semibold" style={{ color: '#D97706' }}>AWAITING /MAP_2D</span>
           </div>
 
           <div
-            className="flex-1 grid gap-px p-2"
+            className="flex-1 grid gap-1 p-2.5"
             style={{
               gridTemplateColumns: `repeat(${g.cellsX}, minmax(0, 1fr))`,
-              background: '#18181B',
+              background: '#F4F6F8',
             }}
-            onMouseLeave={() => setHoverCell(null)}
+            onMouseLeave={() => {
+              setHoverCell(null);
+              onCursorMove?.(null);
+            }}
           >
             {rows.map((gy) =>
               cols.map((gx) => {
                 const label = cellLabel(gx, gy);
                 const cx = g.originX + (gx + 0.5) * g.cellSize;
                 const cy = g.originY + (gy + 0.5) * g.cellSize;
-                const isEntry = startPoint
-                  && Math.abs(startPoint.x - cx) <= g.cellSize * 0.65
-                  && Math.abs(startPoint.y - cy) <= g.cellSize * 0.65;
+                const originPt = customOrigin ?? startPoint;
+                const isEntry = originPt
+                  && Math.abs(originPt.x - cx) <= g.cellSize * 0.65
+                  && Math.abs(originPt.y - cy) <= g.cellSize * 0.65;
                 const isHovered = hoverCell?.label === label;
                 const hasDrone = droneX !== null && droneY !== null
                   && Math.abs(droneX - cx) <= g.cellSize * 0.5
@@ -723,109 +870,169 @@ function OccupancyGridMapImpl({
                     && Math.abs(s.position.x - cx) <= g.cellSize * 0.5
                     && Math.abs(s.position.y - cy) <= g.cellSize * 0.5
                 );
+                const wpIdx = plannedWaypoints.findIndex(
+                  (w) => Math.abs(w.x - cx) <= g.cellSize * 0.5 && Math.abs(w.y - cy) <= g.cellSize * 0.5
+                );
 
                 return (
-                  <div
+                  <button
                     key={label}
-                    onMouseEnter={() => setHoverCell({ label, x: cx, y: cy })}
-                    className="relative flex items-center justify-center text-[9px] font-mono transition-colors cursor-crosshair"
+                    type="button"
+                    onMouseEnter={() => {
+                      setHoverCell({ label, x: cx, y: cy });
+                      onCursorMove?.({ x: cx, y: cy, cellLabel: label });
+                    }}
+                    onClick={(e) => {
+                      const r = wrapRef.current?.getBoundingClientRect();
+                      onMapClick?.({
+                        x: cx,
+                        y: cy,
+                        cellLabel: label,
+                        screenX: r ? e.clientX - r.left : e.clientX,
+                        screenY: r ? e.clientY - r.top : e.clientY,
+                      });
+                    }}
+                    className="relative flex flex-col items-center justify-center rounded text-[9px] font-mono transition-all cursor-crosshair"
                     style={{
                       background: isHovered
-                        ? 'rgba(0,240,255,0.16)'
+                        ? 'rgba(13, 148, 136, 0.12)'
+                        : wpIdx >= 0
+                        ? 'rgba(13, 148, 136, 0.10)'
                         : hasSurv
-                        ? 'rgba(0,255,65,0.14)'
+                        ? 'rgba(5, 150, 105, 0.12)'
                         : isEntry
-                        ? 'rgba(255,176,0,0.14)'
-                        : '#0c0c0f',
-                      border: isHovered
-                        ? '1px solid rgba(0,240,255,0.6)'
-                        : hasDrone
-                        ? '1px solid #00F0FF'
-                        : '1px solid #1f1f24',
-                      color: isHovered ? '#00F0FF' : isEntry ? '#FFB000' : '#52525B',
+                        ? '#EEF2F6'
+                        : '#FFFFFF',
+                      border: isHovered || hasDrone || wpIdx >= 0
+                        ? '1px solid #0D9488'
+                        : hasSurv
+                        ? '1px solid #059669'
+                        : isEntry
+                        ? '1px solid #94A3B8'
+                        : '1px solid #CBD5E1',
+                      color: isHovered || wpIdx >= 0 || hasDrone ? '#0D9488' : isEntry ? '#0F172A' : '#64748B',
+                      fontWeight: isEntry || wpIdx >= 0 || isHovered ? 700 : 500,
                     }}
                   >
-                    {label}
-                  </div>
+                    <span>{label}</span>
+                    {wpIdx >= 0 && (
+                      <span className="text-[7px] font-bold" style={{ color: '#0D9488' }}>
+                        W{wpIdx + 1}
+                      </span>
+                    )}
+                    {hasDrone && (
+                      <span className="w-1.5 h-1.5 rounded-full mt-0.5" style={{ background: '#0D9488' }} />
+                    )}
+                  </button>
                 );
               })
             )}
           </div>
 
-          <div className="flex items-center justify-between px-3 py-1.5 border-t text-[9px] font-mono" style={{ borderColor: '#27272A', background: '#111113' }}>
-            <span className="text-muted">
+          <div className="flex items-center justify-between px-3 py-1.5 border-t text-[9px] font-mono" style={{ borderColor: '#E2E8F0', background: '#F8FAFC' }}>
+            <span className="text-muted truncate pr-2">
               {hoverCell
-                ? `CELL ${hoverCell.label}  ·  CENTER (${hoverCell.x.toFixed(1)}, ${hoverCell.y.toFixed(1)}) m`
+                ? `CELL ${hoverCell.label} · (${hoverCell.x.toFixed(1)}, ${hoverCell.y.toFixed(1)}) m · CLICK TO PIN TARGET`
                 : emptyHint}
             </span>
-            <span style={{ color: '#FFB000' }}>{startLabel}</span>
+            <span className="shrink-0 font-semibold text-[#475569]">
+              {customOrigin ? 'CUSTOM ORIGIN' : startLabel}
+            </span>
           </div>
         </div>
       </div>
     );
   }
 
-  const btn = 'flex items-center justify-center h-6 min-w-[24px] px-1 rounded border text-[10px] font-mono transition-colors';
-  const idle = { color: '#A1A1AA', borderColor: '#27272A', background: 'rgba(17,17,19,0.85)' };
-  const on = { color: '#00F0FF', borderColor: 'rgba(0,240,255,0.5)', background: 'rgba(0,240,255,0.1)' };
+  const pal = getPalette(prefs.palette);
+  const legendEntries: [string, string][] = [
+    [pal.occupied, 'WALL'], [pal.free, 'FREE'], [pal.unknown, 'UNKNOWN'],
+    [pal.frontier, 'FRONTIER'], [pal.survivor, 'SURVIVOR'], [pal.drone, 'DRONE'], [pal.waypoint, 'WAYPOINT'],
+  ];
+
+  const btn = 'flex items-center justify-center h-7 min-w-[26px] px-1.5 rounded border text-[10px] font-mono transition-colors';
+  const idle = { color: '#475569', borderColor: '#E2E8F0', background: '#FFFFFF' };
+  const on = { color: '#0D9488', borderColor: '#0D9488', background: 'rgba(13,148,136,0.10)' };
 
   return (
     <div ref={wrapRef} className={`relative w-full h-full overflow-hidden ${className}`}>
       <canvas ref={canvasRef} className="absolute inset-0 w-full h-full touch-none" style={{ display: 'block' }} />
 
-      <div className="absolute top-9 right-2 left-2 flex flex-wrap items-center justify-end gap-1 z-10 pointer-events-none [&>*]:pointer-events-auto">
+      <div className={`absolute ${toolbarTopClass} flex flex-wrap items-center justify-end gap-1 z-10 pointer-events-none [&>*]:pointer-events-auto`}>
         <button type="button" className={btn} style={idle} title="Zoom out" onClick={() => setZoom(view.current.zoom / 1.4)}><Minus size={12} /></button>
-        <span className="text-[10px] font-mono text-muted w-9 text-center tabular-nums select-none">{zoomPct}%</span>
+        {!compactControls && (
+          <span className="text-[10px] font-mono text-[#475569] w-9 text-center tabular-nums select-none">{zoomPct}%</span>
+        )}
         <button type="button" className={btn} style={idle} title="Zoom in" onClick={() => setZoom(view.current.zoom * 1.4)}><Plus size={12} /></button>
-        <button type="button" className={btn} style={idle} title="Reset view: zoom, pan, orientation (double-click the map)" onClick={resetView}><Maximize size={12} /></button>
-        <button type="button" className={btn} style={prefs.follow ? on : idle} title="Follow the drone"
+        <button type="button" className={btn} style={idle} title="Reset view (double-click map)" onClick={resetView}><Maximize size={12} /></button>
+        <button type="button" className={btn} style={prefs.follow ? on : idle} title="Center & follow drone"
                 onClick={() => { setPrefs(p => ({ ...p, follow: !p.follow })); dirty.current = true; }}>
           <LocateFixed size={12} />
         </button>
-        <button type="button" className={btn} style={prefs.rot ? on : idle}
-                title="Rotate the view 90 degrees (north arrow shows where north is)"
-                onClick={() => { setPrefs(p => ({ ...p, rot: (p.rot + 1) % 4 })); dirty.current = true; }}>
-          <RotateCw size={12} /><span className="ml-0.5 tabular-nums">{prefs.rot * 90}</span>
-        </button>
-        <button type="button" className={btn} style={prefs.mirror ? on : idle} title="Mirror the view left-right"
-                onClick={() => { setPrefs(p => ({ ...p, mirror: !p.mirror })); dirty.current = true; }}>
-          MIR
-        </button>
-        <button type="button" className={btn} style={layersOpen ? on : idle} title="Layers" onClick={() => setLayersOpen(o => !o)}>
-          <Layers size={12} />
-        </button>
+        {!compactControls && (
+          <>
+            <button type="button" className={btn} style={prefs.rot ? on : idle}
+                    title="Rotate 90 deg"
+                    onClick={() => { setPrefs(p => ({ ...p, rot: (p.rot + 1) % 4 })); dirty.current = true; }}>
+              <RotateCw size={12} /><span className="ml-0.5 tabular-nums">{prefs.rot * 90}</span>
+            </button>
+            <button type="button" className={btn} style={prefs.mirror ? on : idle} title="Mirror L/R"
+                    onClick={() => { setPrefs(p => ({ ...p, mirror: !p.mirror })); dirty.current = true; }}>
+              MIR
+            </button>
+            {onClearTrail && (
+              <button type="button" className={btn} style={idle} title="Clear flight trail" onClick={onClearTrail}>
+                CLR TRAIL
+              </button>
+            )}
+            <button type="button" className={btn} style={layersOpen ? on : idle} title="Map Layers" onClick={() => setLayersOpen(o => !o)}>
+              <Layers size={12} />
+            </button>
+          </>
+        )}
       </div>
 
-      {layersOpen && (
-        <div className="absolute top-[68px] right-2 z-20 rounded border p-2 flex flex-col gap-1"
-             style={{ background: 'rgba(17,17,19,0.96)', borderColor: '#3f3f46' }}>
+      {layersOpen && !compactControls && (
+        <div className="glass-panel absolute top-11 right-3 z-20 rounded-md p-2.5 flex flex-col gap-1.5">
           {LAYER_LABELS.map(([k, label]) => (
-            <label key={k} className="flex items-center gap-2 text-[10px] font-mono text-muted cursor-pointer select-none">
+            <label key={k} className="flex items-center gap-2 text-[10px] font-mono text-[#475569] cursor-pointer select-none hover:text-text">
               <input type="checkbox" checked={prefs.layers[k]}
                      onChange={() => { setPrefs(p => ({ ...p, layers: { ...p.layers, [k]: !p.layers[k] } })); dirty.current = true; }} />
               {label}
             </label>
           ))}
+          <div className="border-t pt-1.5 mt-0.5 flex items-center justify-between gap-2 text-[10px] font-mono text-muted" style={{ borderColor: '#E2E8F0' }}>
+            <span>THEME</span>
+            <button
+              type="button"
+              onClick={() => { setPrefs(p => ({ ...p, palette: p.palette === 'studio' ? 'rviz' : 'studio' })); dirty.current = true; }}
+              className="px-1.5 py-0.5 rounded border text-[9px] uppercase font-semibold"
+              style={{ borderColor: '#0D9488', color: '#0D9488', background: 'rgba(13,148,136,0.10)' }}
+            >
+              {prefs.palette === 'studio' ? 'Daylight Studio' : 'RViz Contrast'}
+            </button>
+          </div>
         </div>
       )}
 
-      <div className="absolute bottom-2 right-2 z-10 rounded border select-none"
-           style={{ background: 'rgba(9,9,11,0.82)', borderColor: '#27272A' }}>
-        <button type="button" onClick={() => setLegendOpen(o => !o)}
-                className="flex items-center gap-1 w-full px-1.5 py-0.5 text-[9px] font-mono tracking-widest text-disabled hover:text-muted">
-          <Crosshair size={9} /> LEGEND {legendOpen ? '–' : '+'}
-        </button>
-        {legendOpen && (
-          <div className="grid grid-cols-2 gap-x-3 gap-y-0.5 px-1.5 pb-1.5">
-            {LEGEND.map(([color, label]) => (
-              <span key={label} className="flex items-center gap-1 text-[9px] font-mono text-muted">
-                <span className="inline-block w-2 h-2 rounded-[2px]" style={{ background: color, border: '1px solid #71717A' }} />
-                {label}
-              </span>
-            ))}
-          </div>
-        )}
-      </div>
+      {!compactControls && (
+        <div className="glass-panel absolute bottom-3 right-3 z-10 rounded-md select-none">
+          <button type="button" onClick={() => setLegendOpen(o => !o)}
+                  className="flex items-center gap-1 w-full px-2 py-1 text-[9px] font-mono tracking-widest text-muted hover:text-text">
+            <Crosshair size={9} /> LEGEND {legendOpen ? '–' : '+'}
+          </button>
+          {legendOpen && (
+            <div className="grid grid-cols-2 gap-x-3 gap-y-0.5 px-2 pb-1.5">
+              {legendEntries.map(([color, label]) => (
+                <span key={label} className="flex items-center gap-1 text-[9px] font-mono text-[#475569]">
+                  <span className="inline-block w-2 h-2 rounded-[2px]" style={{ background: color, border: '1px solid #CBD5E1' }} />
+                  {label}
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }
