@@ -1,6 +1,6 @@
 """
-NIDAR AirMouse GCS — FastAPI Backend
-=====================================
+OffGrid GCS — FastAPI Backend
+=============================
 Provides strictly separated REST endpoints and WebSocket streams
 for both Simulation and Real Hardware operating modes.
 """
@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import struct
 import time
 from contextlib import asynccontextmanager
 from typing import Any, Optional
@@ -16,6 +17,12 @@ from typing import Any, Optional
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+try:
+    import orjson
+    from fastapi.responses import ORJSONResponse
+except ImportError:
+    orjson = None
+    ORJSONResponse = JSONResponse
 from pydantic import BaseModel
 
 from app.core.config import settings
@@ -94,9 +101,10 @@ async def lifespan(app: FastAPI):
 # ─── App Setup ───────────────────────────────────────────────
 
 app = FastAPI(
-    title="NIDAR AirMouse GCS API",
-    description="Ground Control Station for NIDAR 2026 autonomous indoor SAR drone",
-    version="2.1.0",
+    title="OffGrid GCS API",
+    description="OffGrid GCS — Autonomous GPS-Denied Search & Rescue Ground Control Station",
+    version="1.1.0",
+    default_response_class=ORJSONResponse,
     lifespan=lifespan,
 )
 
@@ -113,7 +121,7 @@ app.add_middleware(
 
 @app.get("/api/health")
 async def health() -> dict[str, Any]:
-    return {"status": "ok", "timestamp": time.time(), "version": "2.1.0"}
+    return {"status": "ok", "timestamp": time.time(), "version": "1.1.0", "name": "OffGrid GCS"}
 
 
 @app.get("/api/system/status")
@@ -327,6 +335,48 @@ async def get_map() -> dict[str, Any]:
 
 # ─── WebSocket Connection Manager ────────────────────────────
 
+_MAP_HDR_STRUCT = struct.Struct("<4sIIfffd")
+
+
+async def _ws_send_json(ws: WebSocket, data: Any) -> None:
+    if orjson is not None:
+        await ws.send_text(orjson.dumps(data).decode("utf-8"))
+    else:
+        await ws.send_json(data)
+
+
+def encode_binary_map_frame(m: dict[str, Any]) -> bytes:
+    """Pack an occupancy grid into a compact 32-byte NMAP header + Int8 cell bytes."""
+    meta = m["meta"]
+    w = int(meta["width"])
+    h = int(meta["height"])
+    expected = w * h
+    if m.get("encoding") == "rle" and m.get("rle") is not None:
+        rle = m["rle"]
+        chunks = [
+            bytes((int(rle[k]) & 0xFF,)) * int(rle[k + 1])
+            for k in range(0, len(rle) - 1, 2)
+        ]
+        raw = b"".join(chunks)
+    else:
+        data = m.get("data") or []
+        raw = bytes(int(v) & 0xFF for v in data)
+    if len(raw) < expected:
+        raw = raw + b"\xff" * (expected - len(raw))
+    elif len(raw) > expected:
+        raw = raw[:expected]
+    header = _MAP_HDR_STRUCT.pack(
+        b"NMAP",
+        w,
+        h,
+        float(meta.get("resolution", 0.05)),
+        float(meta.get("originX", 0.0)),
+        float(meta.get("originY", 0.0)),
+        float(m.get("timestamp") or time.time() * 1000.0),
+    )
+    return header + raw
+
+
 class ConnectionManager:
     def __init__(self) -> None:
         self.active: dict[str, list[WebSocket]] = {
@@ -351,7 +401,7 @@ class ConnectionManager:
         dead: list[WebSocket] = []
         for ws in list(self.active.get(channel, [])):
             try:
-                await ws.send_json(data)
+                await _ws_send_json(ws, data)
             except Exception:
                 dead.append(ws)
         for ws in dead:
@@ -375,7 +425,7 @@ async def ws_simulation(ws: WebSocket):
     try:
         while True:
             state = sim_provider.get_state()
-            await ws.send_json({
+            await _ws_send_json(ws, {
                 "type": "telemetry",
                 "mode": "SIMULATION",
                 "payload": {
@@ -409,12 +459,12 @@ async def ws_hardware(ws: WebSocket):
     try:
         while True:
             if hw_provider is None:
-                await ws.send_json({"type": "status", "connected": False,
-                                    "payload": {"status": "DISCONNECTED"}, "timestamp": time.time()})
+                await _ws_send_json(ws, {"type": "status", "connected": False,
+                                         "payload": {"status": "DISCONNECTED"}, "timestamp": time.time()})
                 await asyncio.sleep(1.0)
                 continue
-            await ws.send_json({"type": "telemetry", "mode": "HARDWARE", "payload": _hw_payload(),
-                                "timestamp": time.time()})
+            await _ws_send_json(ws, {"type": "telemetry", "mode": "HARDWARE", "payload": _hw_payload(),
+                                     "timestamp": time.time()})
             await asyncio.sleep(0.1)  # 10 Hz: the bridge snapshots the stack at 10 Hz
     except WebSocketDisconnect:
         manager.disconnect(ws, "hardware")
@@ -432,19 +482,21 @@ async def ws_hardware_map(ws: WebSocket):
 
 async def _ws_map(ws: WebSocket, provider: Any, mock: bool) -> None:
     await manager.connect(ws, "map")
+    use_binary = ws.query_params.get("format") == "binary"
     try:
         last_sent = None
         last_write = time.time()
         while True:
             if mock:
-                await ws.send_json({
-                    "type": "map",
-                    "payload": {
-                        "meta": {"width": 80, "height": 80, "resolution": 0.2, "originX": -8.0, "originY": -8.0},
-                        "data": provider.get_map_data(),
-                    },
-                    "timestamp": time.time(),
-                })
+                payload = {
+                    "meta": {"width": 80, "height": 80, "resolution": 0.2, "originX": -8.0, "originY": -8.0},
+                    "data": provider.get_map_data(),
+                    "timestamp": time.time() * 1000.0,
+                }
+                if use_binary:
+                    await ws.send_bytes(encode_binary_map_frame(payload))
+                else:
+                    await _ws_send_json(ws, {"type": "map", "payload": payload, "timestamp": time.time()})
                 await asyncio.sleep(0.2)  # 5 Hz
                 continue
             m = provider.get_map() if provider is not None else None
@@ -454,10 +506,13 @@ async def _ws_map(ws: WebSocket, provider: Any, mock: bool) -> None:
                 # A null payload tells the UI the run's map is gone (simulation reset).
                 last_sent = stamp
                 last_write = time.time()
-                await ws.send_json({"type": "map", "payload": m, "timestamp": time.time()})
+                if use_binary and m is not None and m.get("meta"):
+                    await ws.send_bytes(encode_binary_map_frame(m))
+                else:
+                    await _ws_send_json(ws, {"type": "map", "payload": m, "timestamp": time.time()})
             elif time.time() - last_write > WS_HEARTBEAT_S:
                 last_write = time.time()
-                await ws.send_json({"type": "ping", "timestamp": time.time()})
+                await _ws_send_json(ws, {"type": "ping", "timestamp": time.time()})
             await asyncio.sleep(0.5)
     except WebSocketDisconnect:
         manager.disconnect(ws, "map")
@@ -486,11 +541,11 @@ async def _ws_events(ws: WebSocket, provider: Any, mock: bool) -> None:
                 for evt in (provider.events_since(last_seq) if provider is not None else []):
                     last_seq = int(evt.id.split("-")[1])
                     last_write = time.time()
-                    await ws.send_json({"type": "event", "payload": evt.model_dump(),
-                                        "timestamp": time.time()})
+                    await _ws_send_json(ws, {"type": "event", "payload": evt.model_dump(),
+                                             "timestamp": time.time()})
                 if time.time() - last_write > WS_HEARTBEAT_S:
                     last_write = time.time()
-                    await ws.send_json({"type": "ping", "timestamp": time.time()})
+                    await _ws_send_json(ws, {"type": "ping", "timestamp": time.time()})
                 await asyncio.sleep(0.1)
                 continue
             state = provider.get_state()
@@ -499,7 +554,7 @@ async def _ws_events(ws: WebSocket, provider: Any, mock: bool) -> None:
                 new_events = events[: len(events) - last_event_count]
                 last_event_count = len(events)
                 for evt in reversed(new_events):
-                    await ws.send_json({
+                    await _ws_send_json(ws, {
                         "type": "event",
                         "payload": evt.model_dump(),
                         "timestamp": time.time(),
@@ -529,7 +584,7 @@ async def ws_camera(ws: WebSocket):
                 for i, d in enumerate(vision_service.latest_detections)
             ] if vision_service.latest_detections else sim_provider.get_bboxes()
 
-            await ws.send_json({
+            await _ws_send_json(ws, {
                 "type": "camera",
                 "payload": {
                     "connected": vision_service.receiving_frames,
