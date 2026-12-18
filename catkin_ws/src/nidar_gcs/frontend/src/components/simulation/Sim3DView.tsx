@@ -131,7 +131,7 @@ export function Sim3DView({
       }
 
       ctx.clearRect(0, 0, W, H);
-      ctx.fillStyle = '#09090B';
+      ctx.fillStyle = '#F4F6F8';
       ctx.fillRect(0, 0, W, H);
 
       const bounds = ar?.bounds ?? { x_min: -7.5, x_max: 7.5, y_min: -7.5, y_max: 7.5 };
@@ -161,16 +161,16 @@ export function Sim3DView({
             ctx.moveTo(c0.x, c0.y); ctx.lineTo(c1.x, c1.y);
             ctx.lineTo(c2.x, c2.y); ctx.lineTo(c3.x, c3.y);
             ctx.closePath();
-            ctx.fillStyle = (gx + gy) % 2 === 0 ? '#101014' : '#0d0d11';
+            ctx.fillStyle = (gx + gy) % 2 === 0 ? '#FFFFFF' : '#F8FAFC';
             ctx.fill();
-            ctx.strokeStyle = 'rgba(63,63,70,0.4)';
-            ctx.lineWidth = 0.6;
+            ctx.strokeStyle = '#CBD5E1';
+            ctx.lineWidth = 0.7;
             ctx.stroke();
 
             if (scale * cam.zoom > 16) {
               const center = p3(x0 + g.cellSize * 0.5, y0 + g.cellSize * 0.5);
               ctx.font = `9px JetBrains Mono, monospace`;
-              ctx.fillStyle = 'rgba(113,113,122,0.55)';
+              ctx.fillStyle = '#64748B';
               ctx.textAlign = 'center';
               ctx.fillText(`${String.fromCharCode(65 + gy)}${gx + 1}`, center.x, center.y + 3);
             }
@@ -180,12 +180,12 @@ export function Sim3DView({
         for (let x = Math.floor(bounds.x_min); x <= Math.ceil(bounds.x_max); x++) {
           const a = p3(x, bounds.y_min), b = p3(x, bounds.y_max);
           ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y);
-          ctx.strokeStyle = 'rgba(39,39,42,0.6)'; ctx.lineWidth = 0.6; ctx.stroke();
+          ctx.strokeStyle = '#CBD5E1'; ctx.lineWidth = 0.6; ctx.stroke();
         }
         for (let y = Math.floor(bounds.y_min); y <= Math.ceil(bounds.y_max); y++) {
           const a = p3(bounds.x_min, y), b = p3(bounds.x_max, y);
           ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y);
-          ctx.strokeStyle = 'rgba(39,39,42,0.6)'; ctx.lineWidth = 0.6; ctx.stroke();
+          ctx.strokeStyle = '#CBD5E1'; ctx.lineWidth = 0.6; ctx.stroke();
         }
       }
 
@@ -206,9 +206,9 @@ export function Sim3DView({
         ctx.moveTo(b1.x, b1.y); ctx.lineTo(b2.x, b2.y);
         ctx.lineTo(t2.x, t2.y); ctx.lineTo(t1.x, t1.y);
         ctx.closePath();
-        ctx.fillStyle = 'rgba(0, 240, 255, 0.025)';
+        ctx.fillStyle = 'rgba(13, 148, 136, 0.04)';
         ctx.fill();
-        ctx.strokeStyle = 'rgba(113, 113, 122, 0.65)';
+        ctx.strokeStyle = '#64748B';
         ctx.lineWidth = 1;
         ctx.stroke();
       }
@@ -218,13 +218,13 @@ export function Sim3DView({
         const lp = p3(ar.launch_pad.x, ar.launch_pad.y, 0.05);
         ctx.beginPath();
         ctx.arc(lp.x, lp.y, 7, 0, Math.PI * 2);
-        ctx.fillStyle = 'rgba(0, 240, 255, 0.18)';
+        ctx.fillStyle = 'rgba(13, 148, 136, 0.14)';
         ctx.fill();
-        ctx.strokeStyle = '#00F0FF';
+        ctx.strokeStyle = '#0D9488';
         ctx.lineWidth = 1.2;
         ctx.stroke();
         ctx.font = 'bold 9px JetBrains Mono, monospace';
-        ctx.fillStyle = '#00F0FF';
+        ctx.fillStyle = '#0D9488';
         ctx.textAlign = 'center';
         ctx.fillText('PAD', lp.x, lp.y - 10);
       }
@@ -235,14 +235,14 @@ export function Sim3DView({
         const pulse = 0.65 + 0.35 * Math.sin(frame * 0.06);
         ctx.beginPath();
         ctx.arc(ep.x, ep.y, 9 * pulse, 0, Math.PI * 2);
-        ctx.fillStyle = `rgba(255,176,0,${0.18 * pulse})`;
+        ctx.fillStyle = `rgba(217,119,6,${0.16 * pulse})`;
         ctx.fill();
         ctx.beginPath();
         ctx.arc(ep.x, ep.y, 4, 0, Math.PI * 2);
-        ctx.fillStyle = '#FFB000';
+        ctx.fillStyle = '#D97706';
         ctx.fill();
         ctx.font = 'bold 9px JetBrains Mono, monospace';
-        ctx.fillStyle = '#FFB000';
+        ctx.fillStyle = '#B45309';
         ctx.textAlign = 'center';
         ctx.fillText('ENTRY / EXIT', ep.x, ep.y - 12);
       }
@@ -255,7 +255,7 @@ export function Sim3DView({
           if (i === 0) ctx.moveTo(p.x, p.y);
           else ctx.lineTo(p.x, p.y);
         });
-        ctx.strokeStyle = 'rgba(0,240,255,0.65)';
+        ctx.strokeStyle = 'rgba(13,148,136,0.65)';
         ctx.lineWidth = 1.7;
         ctx.stroke();
       }
@@ -266,10 +266,10 @@ export function Sim3DView({
         const wFloor = p3(wp.x, wp.y, 0);
         const wPt = p3(wp.x, wp.y, wz);
         ctx.beginPath(); ctx.moveTo(wFloor.x, wFloor.y); ctx.lineTo(wPt.x, wPt.y);
-        ctx.strokeStyle = 'rgba(224,64,251,0.45)'; ctx.setLineDash([3, 3]); ctx.stroke(); ctx.setLineDash([]);
+        ctx.strokeStyle = 'rgba(13,148,136,0.45)'; ctx.setLineDash([3, 3]); ctx.stroke(); ctx.setLineDash([]);
         ctx.beginPath(); ctx.arc(wPt.x, wPt.y, 5, 0, Math.PI * 2);
-        ctx.fillStyle = '#E040FB'; ctx.fill();
-        ctx.font = 'bold 9px JetBrains Mono, monospace'; ctx.fillStyle = '#E040FB'; ctx.textAlign = 'center';
+        ctx.fillStyle = '#0D9488'; ctx.fill();
+        ctx.font = 'bold 9px JetBrains Mono, monospace'; ctx.fillStyle = '#0D9488'; ctx.textAlign = 'center';
         ctx.fillText(wp.source || 'WP', wPt.x, wPt.y - 9);
       }
 
@@ -280,10 +280,10 @@ export function Sim3DView({
         const sp = p3(s.position.x, s.position.y, sz);
         const pulse = 0.7 + 0.3 * Math.sin(frame * 0.08 + s.id);
         ctx.beginPath(); ctx.arc(sp.x, sp.y, 11 * pulse, 0, Math.PI * 2);
-        ctx.fillStyle = 'rgba(0,255,65,0.14)'; ctx.fill();
+        ctx.fillStyle = 'rgba(5,150,105,0.14)'; ctx.fill();
         ctx.beginPath(); ctx.arc(sp.x, sp.y, 4.5, 0, Math.PI * 2);
-        ctx.fillStyle = '#00FF41'; ctx.fill();
-        ctx.font = 'bold 9px JetBrains Mono, monospace'; ctx.fillStyle = '#00FF41'; ctx.textAlign = 'center';
+        ctx.fillStyle = '#059669'; ctx.fill();
+        ctx.font = 'bold 9px JetBrains Mono, monospace'; ctx.fillStyle = '#059669'; ctx.textAlign = 'center';
         ctx.fillText(`SV#${s.id} [${s.gridLabel}]`, sp.x, sp.y - 12);
       });
 
@@ -297,17 +297,17 @@ export function Sim3DView({
 
       ctx.beginPath();
       ctx.ellipse(dFloor.x, dFloor.y, 9, 4.5, 0, 0, Math.PI * 2);
-      ctx.fillStyle = hasPos ? 'rgba(0,240,255,0.14)' : 'rgba(113,113,122,0.12)';
+      ctx.fillStyle = hasPos ? 'rgba(13,148,136,0.16)' : 'rgba(100,116,139,0.14)';
       ctx.fill();
 
       ctx.beginPath(); ctx.moveTo(dFloor.x, dFloor.y); ctx.lineTo(dBody.x, dBody.y);
-      ctx.strokeStyle = hasPos ? 'rgba(0,240,255,0.35)' : 'rgba(113,113,122,0.25)';
+      ctx.strokeStyle = hasPos ? 'rgba(13,148,136,0.45)' : 'rgba(100,116,139,0.35)';
       ctx.lineWidth = 1; ctx.stroke();
 
       const yaw = (dr.attitude.yaw ?? 0) + cam.az;
       const armL = Math.max(10, scale * 0.42 * cam.zoom);
       const armAngles = [yaw + Math.PI / 4, yaw + 3 * Math.PI / 4, yaw - Math.PI / 4, yaw - 3 * Math.PI / 4];
-      const droneColor = hasPos ? '#00F0FF' : '#71717A';
+      const droneColor = hasPos ? '#0D9488' : '#334155';
 
       armAngles.forEach((an) => {
         const rx = dBody.x + Math.cos(an) * armL;
@@ -315,7 +315,7 @@ export function Sim3DView({
         ctx.beginPath(); ctx.moveTo(dBody.x, dBody.y); ctx.lineTo(rx, ry);
         ctx.strokeStyle = droneColor; ctx.lineWidth = 1.6; ctx.stroke();
         ctx.beginPath(); ctx.ellipse(rx, ry, armL * 0.35, armL * 0.18, 0, 0, Math.PI * 2);
-        ctx.strokeStyle = hasPos ? 'rgba(0,240,255,0.65)' : 'rgba(113,113,122,0.45)';
+        ctx.strokeStyle = hasPos ? 'rgba(13,148,136,0.65)' : 'rgba(51,65,85,0.45)';
         ctx.lineWidth = 1; ctx.stroke();
       });
 
@@ -326,13 +326,13 @@ export function Sim3DView({
       ctx.beginPath();
       ctx.moveTo(dBody.x, dBody.y);
       ctx.lineTo(dBody.x + Math.cos(yaw) * armL * 1.4, dBody.y - Math.sin(yaw) * armL * 1.4 * cam.tilt);
-      ctx.strokeStyle = '#FFB000'; ctx.lineWidth = 1.8; ctx.stroke();
+      ctx.strokeStyle = '#D97706'; ctx.lineWidth = 1.8; ctx.stroke();
 
       if (hasPos) {
         const scanAngle = (frame * 0.05) % (Math.PI * 2);
         ctx.beginPath();
         ctx.arc(dBody.x, dBody.y, armL * 1.8, scanAngle, scanAngle + Math.PI * 0.65);
-        ctx.strokeStyle = 'rgba(0,240,255,0.22)'; ctx.lineWidth = 2; ctx.stroke();
+        ctx.strokeStyle = 'rgba(13,148,136,0.25)'; ctx.lineWidth = 2; ctx.stroke();
       }
 
       // ── Coordinate axes ──
@@ -341,16 +341,16 @@ export function Sim3DView({
       const yEnd = p3(0, 1.8, 0);
       ctx.lineWidth = 1.5;
       ctx.beginPath(); ctx.moveTo(orig.x, orig.y); ctx.lineTo(xEnd.x, xEnd.y);
-      ctx.strokeStyle = '#FF003C'; ctx.stroke();
+      ctx.strokeStyle = '#DC2626'; ctx.stroke();
       ctx.beginPath(); ctx.moveTo(orig.x, orig.y); ctx.lineTo(yEnd.x, yEnd.y);
-      ctx.strokeStyle = '#00FF41'; ctx.stroke();
+      ctx.strokeStyle = '#059669'; ctx.stroke();
       ctx.font = '9px JetBrains Mono, monospace'; ctx.textAlign = 'left';
-      ctx.fillStyle = '#FF003C'; ctx.fillText('+X', xEnd.x + 3, xEnd.y);
-      ctx.fillStyle = '#00FF41'; ctx.fillText('+Y', yEnd.x + 3, yEnd.y);
+      ctx.fillStyle = '#DC2626'; ctx.fillText('+X', xEnd.x + 3, xEnd.y);
+      ctx.fillStyle = '#059669'; ctx.fillText('+Y', yEnd.x + 3, yEnd.y);
 
       // ── Bottom Status Strip ──
       ctx.font = '10px JetBrains Mono, monospace';
-      ctx.fillStyle = '#71717A';
+      ctx.fillStyle = '#475569';
       ctx.textAlign = 'left';
       ctx.fillText(
         `3D TACTICAL ARENA (${(ar?.name || 'ARENA').toUpperCase()})  ·  DRAG TO ORBIT  ·  SCROLL TO ZOOM`,
@@ -358,7 +358,7 @@ export function Sim3DView({
         H - 12
       );
       ctx.textAlign = 'right';
-      ctx.fillStyle = hasPos ? '#00F0FF' : '#71717A';
+      ctx.fillStyle = hasPos ? '#0D9488' : '#64748B';
       ctx.fillText(
         hasPos
           ? `X:${dr.position.x!.toFixed(2)}  Y:${dr.position.y!.toFixed(2)}  Z:${dzW.toFixed(2)} m`
@@ -382,8 +382,8 @@ export function Sim3DView({
     };
   }, []);
 
-  const btn = 'flex items-center justify-center h-6 min-w-[24px] px-1.5 rounded border text-[10px] font-mono transition-colors';
-  const style = { color: '#A1A1AA', borderColor: '#27272A', background: 'rgba(17,17,19,0.88)' };
+  const btn = 'flex items-center justify-center h-7 min-w-[26px] px-1.5 rounded border text-[10px] font-mono transition-colors';
+  const style = { color: '#475569', borderColor: '#E2E8F0', background: '#FFFFFF' };
 
   return (
     <div className={`relative w-full h-full overflow-hidden ${className}`}>
@@ -393,7 +393,7 @@ export function Sim3DView({
         className="w-full h-full cursor-grab active:cursor-grabbing touch-none"
         style={{ display: 'block' }}
       />
-      <div className="absolute top-9 right-2 flex items-center gap-1 z-10">
+      <div className="absolute top-3 right-3 flex items-center gap-1 z-10">
         <button type="button" className={btn} style={style} title="Zoom out" onClick={() => adjustZoom(0.85)}>
           <ZoomOut size={12} />
         </button>
