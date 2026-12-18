@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# ASTRA AIR MOUSE 2026 - Master Single-Command Project Runner
+# OffGrid GCS - Master Single-Command Project Runner
 # ==============================================================================
 # Single command entrypoint to build, configure, and run the autonomous drone
 # exploration stack, Web GCS, and hardware verification suite.
@@ -24,7 +24,7 @@ PX4_SIM_VERSION="${PX4_SIM_VERSION:-1.16.2}"
 
 print_header() {
     echo "================================================================================"
-    echo "       ASTRA AIR MOUSE 2026 — MASTER AUTONOMOUS DRONE RUNNER"
+    echo "       OFFGRID GCS — MASTER AUTONOMOUS DRONE & GCS RUNNER"
     echo "================================================================================"
 }
 
@@ -216,7 +216,7 @@ print_header
 if ! command -v docker >/dev/null 2>&1; then
     echo "[ERROR] Docker is not installed or not available in PATH on this host."
     echo ""
-    echo "The ASTRA autonomous flight simulation requires Docker with ROS Noetic."
+    echo "The OffGrid GCS autonomous flight simulation requires Docker with ROS Noetic."
     echo "Please install Docker Engine or Docker Desktop: https://docs.docker.com/get-docker/"
     echo ""
     echo "Alternatively, to run offline hardware node unit tests on this machine:"
