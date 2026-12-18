@@ -4,26 +4,27 @@ export default {
   theme: {
     extend: {
       colors: {
-        // ── Base backgrounds ──
-        bg:        '#09090B',
-        surface:   '#111113',
-        surface2:  '#18181B',
-        border:    '#27272A',
+        // ── Crisp Daylight Studio Surfaces ──
+        bg:        '#F4F6F8',
+        surface:   '#FFFFFF',
+        surface2:  '#F8FAFC',
+        border:    '#E2E8F0',
 
-        // ── Text ──
-        text:      '#E4E4E7',
-        muted:     '#A1A1AA',
-        disabled:  '#71717A',   // was #52525B: 2.5:1 on the panel colour, now ~4:1
-        warn:      '#FFB000',
-        ok:        '#00FF41',
-        critical:  '#FF003C',
+        // ── Ink Typography ──
+        text:      '#0F172A',
+        muted:     '#64748B',
+        disabled:  '#64748B',
+        warn:      '#D97706',
+        ok:        '#059669',
+        critical:  '#DC2626',
 
-        // ── Semantic accent ──
-        cyan:   '#00F0FF',
-        amber:  '#FFB000',
-        green:  '#00FF41',
-        red:    '#FF003C',
-        orange: '#FF5500',
+        // ── Semantic Accents ──
+        cyan:   '#0D9488',
+        teal:   '#0D9488',
+        amber:  '#D97706',
+        green:  '#059669',
+        red:    '#DC2626',
+        orange: '#D97706',
       },
       fontFamily: {
         ui:   ['IBM Plex Sans', 'system-ui', 'sans-serif'],
@@ -33,7 +34,7 @@ export default {
         '2xs': ['0.625rem', { lineHeight: '0.875rem' }],
       },
       borderColor: {
-        DEFAULT: '#27272A',
+        DEFAULT: '#E2E8F0',
       },
       keyframes: {
         pulse_slow: {
