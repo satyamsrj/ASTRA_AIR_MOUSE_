@@ -33,16 +33,21 @@ export class ManagedWebSocket {
     if (this.stopped) return;
     try {
       this.ws = new WebSocket(this.url);
+      this.ws.binaryType = 'arraybuffer';
       this.ws.onopen = () => {
         console.debug(`[WS] ${this.name} connected`);
         this.reconnectDelay = 500;
       };
       this.ws.onmessage = (ev) => {
+        if (ev.data instanceof ArrayBuffer) {
+          this.handlers.forEach(h => h(ev.data));
+          return;
+        }
         try {
           const data = JSON.parse(ev.data);
           this.handlers.forEach(h => h(data));
         } catch {
-          // Non-JSON frame — ignore
+          // Non-JSON text frame — ignore
         }
       };
       this.ws.onclose = () => {
