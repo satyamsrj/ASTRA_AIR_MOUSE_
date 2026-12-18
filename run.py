@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-ASTRA AIR MOUSE 2026 - Master Cross-Platform Project Runner
+OffGrid GCS - Master Cross-Platform Project Runner
 Single-command entrypoint for running simulation, Web GCS, and hardware checks.
 
 Usage:
@@ -24,7 +24,7 @@ REPO_ROOT = os.path.dirname(os.path.abspath(__file__))
 
 def print_help():
     print("=" * 80)
-    print("       ASTRA AIR MOUSE 2026 — MASTER AUTONOMOUS DRONE RUNNER")
+    print("       OFFGRID GCS — MASTER AUTONOMOUS DRONE & GCS RUNNER")
     print("=" * 80)
     print("Usage: python run.py [COMMAND / OPTION]")
     print("")
@@ -71,7 +71,7 @@ def main():
 
     if docker_cmd:
         print("=" * 80)
-        print(" ASTRA AIR MOUSE 2026 — DOCKER SIMULATION RUNNER (WINDOWS HOST)")
+        print(" OFFGRID GCS — DOCKER SIMULATION RUNNER (WINDOWS HOST)")
         print("=" * 80)
         container_name = "ros_workspace"
         image_name = "ros-noetic-workspace"
@@ -100,7 +100,7 @@ def main():
         sys.exit(subprocess.call(cmd))
     else:
         print("=" * 80)
-        print(" ASTRA AIR MOUSE 2026 — SINGLE COMMAND MASTER RUNNER")
+        print(" OFFGRID GCS — SINGLE COMMAND MASTER RUNNER")
         print("=" * 80)
         print(" Host Environment: Windows (Native)")
         print(" Docker was not detected in system PATH.")
