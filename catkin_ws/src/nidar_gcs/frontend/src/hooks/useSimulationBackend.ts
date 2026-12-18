@@ -45,7 +45,26 @@ export interface MapPayload {
   timestamp: number;
 }
 
-/** /map_2d arrives run-length encoded: [value, count, value, count, ...]. */
+/** /map_2d arrives run-length encoded OR as a 32-byte binary NMAP header + Int8 cells. */
+export function decodeBinaryMap(buf: ArrayBuffer): { meta: OccupancyGridMeta; data: Int8Array; timestamp: number } | null {
+  if (buf.byteLength < 32) return null;
+  const view = new DataView(buf);
+  if (view.getUint8(0) !== 0x4e || view.getUint8(1) !== 0x4d
+      || view.getUint8(2) !== 0x41 || view.getUint8(3) !== 0x50) {
+    return null;
+  }
+  const width = view.getUint32(4, true);
+  const height = view.getUint32(8, true);
+  const resolution = view.getFloat32(12, true);
+  const originX = view.getFloat32(16, true);
+  const originY = view.getFloat32(20, true);
+  const timestamp = view.getFloat64(24, true);
+  const expected = width * height;
+  if (expected <= 0 || buf.byteLength < 32 + expected) return null;
+  const data = new Int8Array(buf, 32, expected);
+  return { meta: { width, height, resolution, originX, originY }, data, timestamp };
+}
+
 export function decodeMap(p: MapPayload): Int8Array | number[] | null {
   if (!p.meta) return null;
   if (p.encoding !== 'rle' || !p.rle) return p.data ?? null;
@@ -80,7 +99,7 @@ export function useSimulationBackend() {
 
     const telemetry = new ManagedWebSocket(`${WS_BASE}/simulation`, 'Simulation');
     const events = new ManagedWebSocket(`${WS_BASE}/events`, 'Events');
-    const mapWs = new ManagedWebSocket(`${WS_BASE}/map`, 'Map');
+    const mapWs = new ManagedWebSocket(`${WS_BASE}/map?format=binary`, 'Map');
 
     const unsubTelemetry = telemetry.subscribe((raw) => {
       const msg = raw as WsEnvelope<TelemetryPayload>;
@@ -138,6 +157,11 @@ export function useSimulationBackend() {
     });
 
     const unsubMap = mapWs.subscribe((raw) => {
+      if (raw instanceof ArrayBuffer) {
+        const decoded = decodeBinaryMap(raw);
+        if (decoded) sim().setMap(decoded);
+        return;
+      }
       const msg = raw as WsEnvelope<MapPayload | null>;
       if (msg.type !== 'map') return;
       const data = msg.payload ? decodeMap(msg.payload) : null;
