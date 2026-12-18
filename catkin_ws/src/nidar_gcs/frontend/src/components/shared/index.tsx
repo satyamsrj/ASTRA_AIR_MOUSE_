@@ -1,6 +1,6 @@
-import type { SubsystemHealth, SubsystemStatus } from '@/types';
+import type { SubsystemHealth, SubsystemStatus, MissionPhase, MissionState } from '@/types';
 
-// ─── Status color map ─────────────────────────────────────────
+// ─── Status color map (Crisp Daylight Studio) ─────────────────
 
 export function statusColor(status: SubsystemStatus): string {
   switch (status) {
@@ -9,14 +9,14 @@ export function statusColor(status: SubsystemStatus): string {
     case 'TRACKING':
     case 'RUNNING':
     case 'READY':
-      return '#00FF41';
+      return '#059669';
     case 'DEGRADED':
-      return '#FFB000';       // warn
+      return '#D97706';
     case 'OFFLINE':
     case 'UNKNOWN':
-      return '#FF003C';       // critical
+      return '#DC2626';
     default:
-      return '#A1A1AA';
+      return '#64748B';
   }
 }
 
@@ -47,11 +47,11 @@ interface SystemHealthRowProps {
 export function SystemHealthRow({ subsystem }: SystemHealthRowProps) {
   const color = statusColor(subsystem.status);
   return (
-    <div className="flex items-center justify-between py-1.5 border-b last:border-b-0" style={{ borderColor: '#1c1c1f' }}>
-      <span className="text-[10px] font-mono tracking-widest uppercase text-muted">{subsystem.name}</span>
+    <div className="flex items-center justify-between py-1.5 border-b last:border-b-0" style={{ borderColor: '#E2E8F0' }}>
+      <span className="text-[10px] font-mono tracking-wider uppercase text-[#475569]">{subsystem.name}</span>
       <div className="flex items-center gap-2">
         <span className={`status-dot ${statusDotClass(subsystem.status)}`} />
-        <span className="text-[10px] font-mono tracking-wider font-medium" style={{ color }}>
+        <span className="text-[10px] font-mono tracking-wider font-semibold" style={{ color }}>
           {subsystem.status}
         </span>
       </div>
@@ -59,7 +59,7 @@ export function SystemHealthRow({ subsystem }: SystemHealthRowProps) {
   );
 }
 
-// ─── TelemetryValue ────────────────────────────────────────────
+// ─── TelemetryValue ───────────────────────────────────────────
 
 interface TelemetryValueProps {
   label: string;
@@ -69,14 +69,14 @@ interface TelemetryValueProps {
   highlighted?: boolean;
 }
 
-export function TelemetryValue({ label, value, unit, color = '#F4F4F5', highlighted }: TelemetryValueProps) {
+export function TelemetryValue({ label, value, unit, color = '#0F172A', highlighted }: TelemetryValueProps) {
   return (
     <div
       className="flex items-center justify-between py-1"
-      style={highlighted ? { background: 'rgba(0,240,255,0.04)', padding: '3px 6px', margin: '0 -6px' } : undefined}
+      style={highlighted ? { background: 'rgba(13,148,136,0.08)', padding: '3px 6px', margin: '0 -6px', borderRadius: 4 } : undefined}
     >
-      <span className="text-[10px] font-mono tracking-widest text-muted uppercase">{label}</span>
-      <span className="text-[12px] font-mono font-medium tabular-nums" style={{ color }}>
+      <span className="text-[10px] font-mono tracking-wider text-muted uppercase">{label}</span>
+      <span className="text-[12px] font-mono font-semibold tabular-nums" style={{ color }}>
         {value}{unit && <span className="text-muted ml-1 text-[10px] font-normal">{unit}</span>}
       </span>
     </div>
@@ -95,13 +95,13 @@ export function PanelHeader({ title, accent, right }: PanelHeaderProps) {
   return (
     <div
       className="flex items-center justify-between px-3 py-1.5 border-b"
-      style={{ borderColor: '#27272A', background: 'linear-gradient(180deg, #151517 0%, #111113 100%)' }}
+      style={{ borderColor: '#E2E8F0', background: '#F8FAFC' }}
     >
       <span className="flex items-center gap-2">
-        <span className="inline-block w-[3px] h-3 rounded-sm" style={{ background: accent || '#52525B', opacity: accent ? 0.9 : 0.6 }} />
+        <span className="inline-block w-[3px] h-3 rounded-sm" style={{ background: accent || '#0D9488' }} />
         <span
-          className="text-[10px] font-mono tracking-[0.18em] uppercase font-semibold"
-          style={{ color: accent || '#A1A1AA' }}
+          className="text-[10px] font-mono tracking-[0.14em] uppercase font-semibold"
+          style={{ color: '#0F172A' }}
         >
           {title}
         </span>
@@ -112,8 +112,6 @@ export function PanelHeader({ title, accent, right }: PanelHeaderProps) {
 }
 
 // ─── MissionStateTracker ──────────────────────────────────────
-
-import type { MissionPhase, MissionState } from '@/types';
 
 interface MissionStateTrackerProps {
   phases: MissionPhase[];
@@ -138,20 +136,17 @@ export function MissionStateTracker({ phases, current: _current }: MissionStateT
         const isActive = phase.status === 'ACTIVE';
         const isDone = phase.status === 'COMPLETE';
         const isFailed = phase.status === 'FAILED';
-        const color = isDone ? '#00FF41' : isActive ? '#FFB000' : isFailed ? '#FF003C' : '#52525B';
+        const color = isDone ? '#059669' : isActive ? '#0D9488' : isFailed ? '#DC2626' : '#94A3B8';
         const symbol = isDone ? '✓' : isActive ? '●' : isFailed ? '✗' : '○';
 
         return (
           <div key={phase.state} className="flex items-center gap-2 py-0.5">
-            <span
-              className="text-[10px] font-mono w-3 text-center"
-              style={{ color, ...(isActive ? { textShadow: `0 0 6px ${color}` } : {}) }}
-            >
+            <span className="text-[10px] font-mono w-3 text-center font-bold" style={{ color }}>
               {symbol}
             </span>
             <span
               className="text-[10px] font-mono tracking-wider uppercase"
-              style={{ color: isActive ? '#FFB000' : isDone ? '#A1A1AA' : '#52525B' }}
+              style={{ color: isActive ? '#0D9488' : isDone ? '#0F172A' : '#64748B', fontWeight: isActive ? 700 : 500 }}
             >
               {STATE_LABELS[phase.state] || phase.state}
             </span>
@@ -162,11 +157,10 @@ export function MissionStateTracker({ phases, current: _current }: MissionStateT
   );
 }
 
-// ─── EventTimeline ─────────────────────────────────────────────
-// Lives in ./EventTimeline.tsx (collapse of repeats, severity filter, search, live/pause).
 export { EventTimeline } from './EventTimeline';
 export { AttitudeHUD } from './AttitudeHUD';
 export { TelemetryCharts } from './TelemetryCharts';
+export { SlideToConfirm, type PendingConfirmation } from './SlideToConfirm';
 
 // ─── BatteryBar ───────────────────────────────────────────────
 
@@ -178,7 +172,7 @@ interface BatteryBarProps {
 
 export function BatteryBar({ percentage, voltage, current }: BatteryBarProps) {
   const isAvailable = percentage !== null && !isNaN(percentage);
-  const color = !isAvailable ? '#52525B' : percentage > 50 ? '#00FF41' : percentage > 20 ? '#FFB000' : '#FF003C';
+  const color = !isAvailable ? '#64748B' : percentage > 50 ? '#059669' : percentage > 20 ? '#D97706' : '#DC2626';
   const pctStr = isAvailable ? `${percentage.toFixed(0)}%` : '--';
   const voltStr = voltage !== null && !isNaN(voltage) ? `${voltage.toFixed(1)} V` : '-- V';
   const currStr = current !== null && current !== undefined && !isNaN(current) ? `${current.toFixed(1)} A` : '-- A';
@@ -191,7 +185,7 @@ export function BatteryBar({ percentage, voltage, current }: BatteryBarProps) {
           {pctStr}
         </span>
       </div>
-      <div className="h-1.5 w-full rounded-sm overflow-hidden" style={{ background: '#27272A' }}>
+      <div className="h-1.5 w-full rounded-sm overflow-hidden" style={{ background: '#E2E8F0' }}>
         <div
           className="h-full transition-all duration-1000"
           style={{ width: `${isAvailable ? Math.max(0, Math.min(100, percentage)) : 0}%`, background: color }}
@@ -219,14 +213,14 @@ export function TopBarBadge({ label, value, color, dot, dotStatus }: TopBarBadge
   return (
     <div
       className="flex items-center gap-2 px-3 py-1.5 border-l"
-      style={{ borderColor: '#27272A' }}
+      style={{ borderColor: '#E2E8F0' }}
     >
       {dot && <span className={`status-dot ${dotStatus || 'idle'}`} />}
       <div className="flex flex-col">
-        <span className="text-[8px] font-mono tracking-[0.2em] text-disabled uppercase">{label}</span>
+        <span className="text-[8px] font-mono tracking-[0.18em] text-muted uppercase">{label}</span>
         <span
           className="text-[11px] font-mono tracking-wider font-semibold uppercase tabular-nums"
-          style={{ color: color || '#E4E4E7' }}
+          style={{ color: color || '#0F172A' }}
         >
           {value}
         </span>
