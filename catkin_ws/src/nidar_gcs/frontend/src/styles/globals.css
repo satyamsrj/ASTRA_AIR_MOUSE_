@@ -15,24 +15,41 @@
 @tailwind utilities;
 
 :root {
-  /* Surfaces */
-  --c-bg: #09090B;
-  --c-surface: #111113;
-  --c-surface-2: #18181B;
-  --c-border: #27272A;
-  --c-border-soft: #1c1c1f;
-  /* Text */
-  --c-text: #F4F4F5;
-  --c-text-2: #D4D4D8;
-  --c-muted: #A1A1AA;
-  --c-dim: #71717A;
-  /* Status: ok / warn / critical (+ info) */
-  --c-ok: #00FF41;
-  --c-warn: #FFB000;
-  --c-critical: #FF003C;
-  --c-info: #00F0FF;
-  --c-waypoint: #E040FB;
-  /* Spacing and type scale */
+  /* Crisp Daylight Studio Tokens */
+  --bg-void: #F4F6F8;          /* App background & map void */
+  --bg-surface: #FFFFFF;       /* Top bar, right panel, cards */
+  --bg-subtle: #F8FAFC;        /* Grid cells, secondary inputs */
+  --bg-hover: #EEF2F6;         /* Hover state for buttons/cells */
+  --border-subtle: #E2E8F0;    /* Crisp 1px hairlines */
+  --border-strong: #CBD5E1;    /* Grid lines & active dividers */
+
+  /* Typography */
+  --text-primary: #0F172A;     /* Deep Ink for numbers & headings */
+  --text-secondary: #475569;   /* Body text & icons */
+  --text-muted: #64748B;       /* Labels & units */
+
+  /* Semantic Accents (Refreshing Alpine Teal + Clean Avionics) */
+  --accent-primary: #0D9488;   /* Active tab, drone icon, waypoints */
+  --accent-soft: rgba(13, 148, 136, 0.10);
+  --status-nominal: #059669;   /* Ready / VIO Lock / Connected */
+  --status-caution: #D97706;   /* Standby / Manual / Hold */
+  --status-critical: #DC2626;  /* Failsafe / Clear Mission / E-Stop */
+
+  /* Legacy aliases mapped smoothly onto Daylight Studio */
+  --c-bg: #F4F6F8;
+  --c-surface: #FFFFFF;
+  --c-surface-2: #F8FAFC;
+  --c-border: #E2E8F0;
+  --c-border-soft: #CBD5E1;
+  --c-text: #0F172A;
+  --c-text-2: #475569;
+  --c-muted: #64748B;
+  --c-dim: #64748B;
+  --c-ok: #059669;
+  --c-warn: #D97706;
+  --c-critical: #DC2626;
+  --c-info: #0D9488;
+  --c-waypoint: #0D9488;
   --sp-1: 4px; --sp-2: 8px; --sp-3: 12px;
   --fs-label: 10px; --fs-value: 12px; --fs-title: 10px;
 }
@@ -48,8 +65,8 @@ html, body, #root {
   height: 100%;
   margin: 0;
   padding: 0;
-  background-color: #09090B;
-  color: #E4E4E7;
+  background-color: var(--bg-void);
+  color: var(--text-primary);
   font-family: 'IBM Plex Sans', system-ui, sans-serif;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
@@ -57,65 +74,63 @@ html, body, #root {
 
 /* ─── Scrollbar ──────────────────────────────────────────────── */
 ::-webkit-scrollbar {
-  width: 4px;
-  height: 4px;
+  width: 5px;
+  height: 5px;
 }
 ::-webkit-scrollbar-track {
-  background: #111113;
+  background: var(--bg-subtle);
 }
 ::-webkit-scrollbar-thumb {
-  background: #27272A;
-  border-radius: 2px;
+  background: #CBD5E1;
+  border-radius: 3px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #3f3f46;
+  background: #94A3B8;
 }
 
-/* ─── Utility classes ────────────────────────────────────────── */
+/* ─── Electron Frameless Window Drag Regions ────────────────── */
+.app-drag {
+  -webkit-app-region: drag;
+}
+
+.no-drag,
+.app-drag button,
+.app-drag nav,
+.app-drag a,
+.app-drag input,
+.app-drag select {
+  -webkit-app-region: no-drag;
+}
+
+/* ─── Daylight Studio Containers ─────────────────────────────── */
 .font-mono {
   font-family: 'JetBrains Mono', monospace;
 }
 
-.glow-cyan {
-  box-shadow: 0 0 8px rgba(0, 240, 255, 0.3);
-}
-.glow-amber {
-  box-shadow: 0 0 8px rgba(255, 176, 0, 0.3);
-}
-.glow-green {
-  box-shadow: 0 0 8px rgba(0, 255, 65, 0.3);
-}
-.glow-red {
-  box-shadow: 0 0 12px rgba(255, 0, 60, 0.4);
+.glass-panel {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06);
 }
 
-.text-glow-cyan {
-  text-shadow: 0 0 8px rgba(0, 240, 255, 0.6);
-}
-.text-glow-amber {
-  text-shadow: 0 0 8px rgba(255, 176, 0, 0.6);
-}
-.text-glow-green {
-  text-shadow: 0 0 8px rgba(0, 255, 65, 0.6);
-}
-.text-glow-red {
-  text-shadow: 0 0 8px rgba(255, 0, 60, 0.8);
+.glass-bar {
+  background: var(--bg-surface);
+  border-color: var(--border-subtle);
 }
 
-/* ─── Panel containers ────────────────────────────────────────── */
 .panel {
-  background: #111113;
-  border: 1px solid #27272A;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
 }
 
 .panel-header {
   padding: 6px 12px;
-  border-bottom: 1px solid #27272A;
+  border-bottom: 1px solid var(--border-subtle);
   text-transform: uppercase;
   letter-spacing: 0.08em;
   font-size: 0.65rem;
   font-weight: 600;
-  color: #A1A1AA;
+  color: var(--text-secondary);
 }
 
 /* ─── Status dot ─────────────────────────────────────────────── */
@@ -126,13 +141,12 @@ html, body, #root {
   display: inline-block;
   flex-shrink: 0;
 }
-.status-dot.online  { background: #00FF41; box-shadow: 0 0 6px #00FF41; }
-.status-dot.offline { background: #FF003C; box-shadow: 0 0 6px #FF003C; }
-.status-dot.degraded{ background: #FFB000; box-shadow: 0 0 6px #FFB000; }
-.status-dot.idle    { background: #A1A1AA; }
-.status-dot.active  { background: #FFB000; box-shadow: 0 0 6px #FFB000; animation: pulse_slow 2s ease-in-out infinite; }
+.status-dot.online  { background: var(--status-nominal); }
+.status-dot.offline { background: var(--status-critical); }
+.status-dot.degraded{ background: var(--status-caution); }
+.status-dot.idle    { background: #94A3B8; }
+.status-dot.active  { background: var(--accent-primary); animation: pulse_slow 2s ease-in-out infinite; }
 
-/* ─── Scan line animation ─────────────────────────────────────── */
 @keyframes pulse_slow {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.4; }
