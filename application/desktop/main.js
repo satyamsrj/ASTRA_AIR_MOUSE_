@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog } = require('electron');
+const { app, BrowserWindow, Menu, dialog } = require('electron');
 const { spawn, execFile } = require('child_process');
 const fs = require('fs');
 const http = require('http');
@@ -6,6 +6,7 @@ const net = require('net');
 const path = require('path');
 
 let mainWindow = null;
+let splashWindow = null;
 let backendProc = null;
 let backendPort = null;
 let isQuitting = false;
@@ -14,6 +15,43 @@ let backendExitCode = null;
 const stderrTail = [];
 const MAX_STDERR_LINES = 20;
 const MAX_LOG_BYTES = 5 * 1024 * 1024;
+
+function sendSplashStatus(data) {
+  if (!splashWindow || splashWindow.isDestroyed()) return;
+  try {
+    splashWindow.webContents.send('boot-status', data);
+  } catch (_) {}
+}
+
+function closeSplashImmediate() {
+  if (splashWindow && !splashWindow.isDestroyed()) {
+    splashWindow.close();
+  }
+  splashWindow = null;
+}
+
+function createSplashWindow() {
+  splashWindow = new BrowserWindow({
+    width: 520,
+    height: 320,
+    frame: false,
+    resizable: false,
+    alwaysOnTop: true,
+    center: true,
+    show: true,
+    backgroundColor: '#FFFFFF',
+    title: 'OffGrid GCS — Starting',
+    webPreferences: {
+      preload: path.join(__dirname, 'splash-preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+  splashWindow.on('closed', () => {
+    splashWindow = null;
+  });
+  return splashWindow.loadFile(path.join(__dirname, 'splash.html'));
+}
 
 function recordStderrLine(line) {
   stderrTail.push(line);
@@ -222,6 +260,13 @@ function createWindow(port) {
     minWidth: 1024,
     minHeight: 700,
     show: false,
+    backgroundColor: '#F4F6F8',
+    titleBarStyle: 'hidden',
+    titleBarOverlay: {
+      color: '#FFFFFF',
+      symbolColor: '#0F172A',
+      height: 44,
+    },
     title: 'OffGrid GCS',
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
@@ -230,8 +275,15 @@ function createWindow(port) {
     },
   });
 
-  mainWindow.once('ready-to-show', () => {
-    if (mainWindow) mainWindow.show();
+  mainWindow.webContents.on('before-input-event', (event, input) => {
+    if (input.type === 'keyDown' && input.control && input.shift && input.key.toUpperCase() === 'I') {
+      event.preventDefault();
+      mainWindow?.webContents.toggleDevTools();
+    }
+  });
+
+  const readyPromise = new Promise((resolve) => {
+    mainWindow.once('ready-to-show', resolve);
   });
 
   mainWindow.webContents.once('did-finish-load', async () => {
@@ -262,15 +314,47 @@ function createWindow(port) {
 
   const initialPath = process.env.NIDAR_DESKTOP_INITIAL_PATH || '';
   mainWindow.loadURL(`http://127.0.0.1:${port}${initialPath}`);
+  return readyPromise;
 }
 
 app.whenReady().then(async () => {
+  Menu.setApplicationMenu(null);
+
   try {
+    await createSplashWindow();
+    const minSplash = new Promise((resolve) => setTimeout(resolve, 1800));
+
+    sendSplashStatus({ step: 1, progress: 22, text: 'Binding loopback port...' });
     backendPort = await findFreePort();
+
+    sendSplashStatus({
+      step: 2,
+      progress: 48,
+      detail: `127.0.0.1:${backendPort}`,
+      text: 'Starting FastAPI telemetry core...',
+    });
     startBackend(backendPort);
-    await waitForBackend(backendPort, 15000);
-    createWindow(backendPort);
+
+    sendSplashStatus({ step: 3, progress: 74, text: 'Waiting for /api/health...' });
+    await Promise.all([waitForBackend(backendPort, 15000), minSplash]);
+
+    sendSplashStatus({
+      step: 4,
+      progress: 96,
+      detail: 'READY',
+      text: 'Initializing OccupancyGridMap & MJPEG...',
+    });
+    await createWindow(backendPort);
+    sendSplashStatus({ step: 4, progress: 100, done: true, detail: 'ONLINE' });
+    sendSplashStatus({ fadeOut: true });
+    await new Promise((r) => setTimeout(r, 220));
+
+    closeSplashImmediate();
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.show();
+    }
   } catch (err) {
+    closeSplashImmediate();
     const tail = stderrTail.length ? `\n\nLast backend stderr:\n${stderrTail.join('\n')}` : '';
     dialog.showErrorBox('OffGrid GCS — Startup Error', `${err.message}${tail}`);
     isQuitting = true;
