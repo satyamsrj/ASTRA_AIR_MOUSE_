@@ -9,6 +9,7 @@
 # interpreter (Python 3.8 in the Noetic image).
 fastapi
 uvicorn[standard]
+orjson
 pydantic>=2
 pydantic-settings
 python-dotenv
