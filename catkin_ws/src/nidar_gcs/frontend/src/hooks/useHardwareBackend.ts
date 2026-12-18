@@ -4,7 +4,7 @@ import {
 } from '@/store';
 import { ManagedWebSocket } from '@/services/websocket';
 import { API_BASE, WS_BASE } from '@/services/apiBase';
-import { decodeMap, type MapPayload } from '@/hooks/useSimulationBackend';
+import { decodeBinaryMap, decodeMap, type MapPayload } from '@/hooks/useSimulationBackend';
 import type {
   AutonomyInfo, DroneState, MissionEvent, MissionPhase, MissionState, Survivor, SystemHealth,
   WallClearance,
@@ -60,7 +60,7 @@ export function useHardwareBackend() {
 
     const telemetry = new ManagedWebSocket(`${WS_BASE}/hardware`, 'Hardware');
     const events = new ManagedWebSocket(`${WS_BASE}/hardware/events`, 'HardwareEvents');
-    const mapWs = new ManagedWebSocket(`${WS_BASE}/hardware/map`, 'HardwareMap');
+    const mapWs = new ManagedWebSocket(`${WS_BASE}/hardware/map?format=binary`, 'HardwareMap');
 
     const unsubTelemetry = telemetry.subscribe((raw) => {
       const msg = raw as WsEnvelope<HardwarePayload>;
@@ -130,6 +130,11 @@ export function useHardwareBackend() {
     });
 
     const unsubMap = mapWs.subscribe((raw) => {
+      if (raw instanceof ArrayBuffer) {
+        const decoded = decodeBinaryMap(raw);
+        if (decoded) hw().setMap(decoded);
+        return;
+      }
       const msg = raw as WsEnvelope<MapPayload | null>;
       if (msg.type !== 'map') return;
       const data = msg.payload ? decodeMap(msg.payload) : null;
