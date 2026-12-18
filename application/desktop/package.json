@@ -2,7 +2,7 @@
   "name": "offgrid-gcs-desktop",
   "version": "1.0.0",
   "private": true,
-  "description": "OffGrid GCS — ASTRA AirMouse Ground Control Station Desktop Application",
+  "description": "OffGrid GCS — GPS-Denied Autonomous Search & Rescue Ground Control Station",
   "main": "main.js",
   "scripts": {
     "ensure-frontend": "node scripts/ensure-frontend.js",
@@ -15,7 +15,7 @@
     "electron-builder": "^26.18.0"
   },
   "build": {
-    "appId": "com.astra.offgrid.gcs",
+    "appId": "com.offgrid.gcs",
     "productName": "OffGrid GCS",
     "directories": {
       "output": "../dist"
@@ -23,6 +23,8 @@
     "files": [
       "main.js",
       "preload.js",
+      "splash.html",
+      "splash-preload.js",
       "package.json"
     ],
     "extraResources": [
